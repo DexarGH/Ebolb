@@ -1,0 +1,350 @@
+//! Background runtime.
+//!
+//! The C++ Osiris initializes from the game thread through SDL hooks. This
+//! rewrite has two modes:
+//!
+//! * **game-thread mode** — after startup, `CViewRender::OnRenderStart` is
+//!   hooked ([`crate::render_hook`]) and [`on_game_frame`] runs the features
+//!   from the render thread, like upstream. This is the safe mode: pointers
+//!   are read while the game is using them.
+//! * **polling fallback** — if the hook cannot be installed, a 60 Hz thread
+//!   reads the world instead. Pointers may go stale between reads; see
+//!   `.ai.readme`.
+//!
+//! Startup is always done from the injected thread: wait for the client
+//! module, resolve signatures, then hand the state to the hook.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use crate::build;
+use crate::config::ConfigStore;
+use crate::cs2::{Diagnostics, Offsets};
+use crate::features::{default_features, Feature, Frame};
+use crate::game::Game;
+use crate::logging;
+use crate::overlay::{OverlayRenderer, Renderer};
+use crate::paths;
+use crate::pattern::MemSegment;
+use crate::platform::{self, Module};
+use crate::render_hook;
+
+static STARTED: AtomicBool = AtomicBool::new(false);
+static STOP: AtomicBool = AtomicBool::new(false);
+
+/// State shared between the startup/polling thread and the render hook.
+/// `None` before startup completes and after shutdown, so a hook that fires
+/// during either window is a no-op.
+static SHARED: Mutex<Option<Shared>> = Mutex::new(None);
+
+struct Shared {
+    offsets: Offsets,
+    config: ConfigStore,
+    features: Vec<Box<dyn Feature>>,
+    renderer: Box<dyn Renderer>,
+    frame: Frame,
+    last_tick: Instant,
+    last_status_log: Instant,
+    /// True once the game-thread hook is responsible for ticking.
+    hooked: bool,
+}
+
+impl Shared {
+    fn tick(&mut self) {
+        self.config.reload_if_changed();
+        let settings = self.config.get();
+
+        // Disjoint field borrows: the game only borrows the offsets, while
+        // features and the frame are mutated below.
+        let game = Game {
+            offsets: &self.offsets,
+        };
+        let snapshot = unsafe { game.snapshot() };
+
+        self.frame.clear();
+        for feature in &mut self.features {
+            feature.update(&settings, &snapshot, &mut self.frame);
+        }
+        self.renderer.render(&self.frame);
+
+        if self.last_status_log.elapsed() >= Duration::from_secs(10) {
+            logging::debug(format!(
+                "in_game={} players={} bomb={} model_glow={} outline_glow={}",
+                snapshot.in_game,
+                snapshot.players.len(),
+                self.frame.bomb_timer.is_some(),
+                self.frame.model_glow.len(),
+                self.frame.outline_glow.len()
+            ));
+            self.last_status_log = Instant::now();
+        }
+    }
+}
+
+/// Starts the runtime once. Subsequent calls are ignored.
+pub fn start() {
+    if STARTED.swap(true, Ordering::SeqCst) {
+        logging::debug("runtime already started");
+        return;
+    }
+    STOP.store(false, Ordering::SeqCst);
+
+    let spawned = std::thread::Builder::new()
+        .name("osiris".to_owned())
+        .stack_size(1 << 20)
+        .spawn(run);
+
+    if let Err(error) = spawned {
+        STARTED.store(false, Ordering::SeqCst);
+        logging::error(format!("cannot spawn runtime thread: {error}"));
+    }
+}
+
+/// Signals the runtime thread to stop. It is **not** joined: on Windows this
+/// is typically called from `DllMain` under the loader lock.
+pub fn stop() {
+    STOP.store(true, Ordering::SeqCst);
+}
+
+/// Called from the `OnRenderStart` hook on the game thread. Throttled to
+/// [`build::TICK_HZ`] because CS2 renders faster than the features need.
+pub fn on_game_frame() {
+    let Ok(mut guard) = SHARED.try_lock() else {
+        return;
+    };
+    let Some(shared) = guard.as_mut() else {
+        return;
+    };
+    if !shared.hooked {
+        return;
+    }
+
+    let tick = Duration::from_millis(1000 / build::TICK_HZ);
+    if shared.last_tick.elapsed() < tick {
+        return;
+    }
+    shared.last_tick = Instant::now();
+    shared.tick();
+}
+
+fn stopping() -> bool {
+    STOP.load(Ordering::SeqCst)
+}
+
+/// Sleeps while remaining responsive to [`stop`]. Returns false if stopping.
+fn sleep(duration: Duration) -> bool {
+    let deadline = Instant::now() + duration;
+    loop {
+        if stopping() {
+            return false;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return true;
+        }
+        std::thread::sleep((deadline - now).min(Duration::from_millis(50)));
+    }
+}
+
+fn wait_for_module(name: &str, timeout: Duration) -> Option<Module> {
+    let start = Instant::now();
+    let mut warned = false;
+
+    while start.elapsed() < timeout {
+        if stopping() {
+            return None;
+        }
+        if let Some(module) = platform::find_module(name) {
+            return Some(module);
+        }
+        if !warned {
+            logging::info(format!("waiting for {name} to be loaded"));
+            warned = true;
+        }
+        if !sleep(Duration::from_millis(250)) {
+            return None;
+        }
+    }
+
+    None
+}
+
+fn with_shared(mut update: impl FnMut(&mut Shared)) {
+    let mut guard = SHARED.lock().unwrap_or_else(|error| error.into_inner());
+    if let Some(shared) = guard.as_mut() {
+        update(shared);
+    }
+}
+
+/// Scans every signature a second time to report duplicates and log the
+/// resolved table. Runs once at startup.
+fn log_diagnostics(client: &Module) {
+    let segments: Vec<MemSegment<'_>> = client
+        .segments()
+        .iter()
+        .map(|segment| MemSegment {
+            start: segment.start,
+            bytes: unsafe { client.segment_bytes(segment) },
+        })
+        .collect();
+
+    let diagnostics =
+        Diagnostics::collect(client.name(), client.base(), &segments, |address| unsafe {
+            platform::read_ptr(address)
+        });
+
+    let duplicates = diagnostics.duplicates();
+    if !duplicates.is_empty() {
+        logging::warn(format!(
+            "ambiguous signatures (first match is used): {}",
+            duplicates.join(", ")
+        ));
+    }
+
+    logging::info(format!(
+        "signatures: {}/{} resolved",
+        diagnostics.resolved_count(),
+        diagnostics.reports.len()
+    ));
+    if logging::enabled(logging::Level::Debug) {
+        logging::debug(format!("\n{}", diagnostics.table()));
+    }
+}
+
+fn shutdown(message: &str) {
+    logging::info(message);
+    *SHARED.lock().unwrap_or_else(|error| error.into_inner()) = None;
+}
+
+fn run() {
+    logging::init();
+    logging::info(format!(
+        "Osiris {} starting ({})",
+        build::VERSION,
+        std::env::consts::OS
+    ));
+
+    let Some(client) = wait_for_module(build::CLIENT_MODULE, Duration::from_secs(120)) else {
+        logging::error(format!(
+            "{} not found after 120s; giving up",
+            build::CLIENT_MODULE
+        ));
+        return;
+    };
+    logging::info(format!(
+        "{} loaded at {:#x} ({} readable segment(s))",
+        client.name(),
+        client.base(),
+        client.segments().len()
+    ));
+
+    let offsets = loop {
+        if stopping() {
+            return;
+        }
+        match Offsets::resolve(&client) {
+            Ok(offsets) => break offsets,
+            Err(missing) => {
+                logging::warn(format!("{missing}; retrying in 5s"));
+                if !sleep(Duration::from_secs(5)) {
+                    return;
+                }
+            }
+        }
+    };
+    logging::info(format!("offsets resolved: {}", offsets.summary()));
+    if offsets.view_render == 0 {
+        logging::warn("view_render signature not found; using the polling thread");
+    }
+    log_diagnostics(&client);
+
+    let config = ConfigStore::open(paths::config_file());
+    let features = default_features();
+    let feature_count = features.len();
+    let renderer: Box<dyn Renderer> = Box::new(OverlayRenderer::default());
+    let shared = Shared {
+        offsets: offsets.clone(),
+        config,
+        features,
+        renderer,
+        frame: Frame::default(),
+        last_tick: Instant::now(),
+        last_status_log: Instant::now(),
+        hooked: false,
+    };
+
+    *SHARED.lock().unwrap_or_else(|error| error.into_inner()) = Some(shared);
+
+    let tick = Duration::from_millis(1000 / build::TICK_HZ);
+    let mut last_status_log = Instant::now();
+    let mut last_module_check = Instant::now();
+    let mut last_hook_attempt = Instant::now();
+    let mut hook_instance = 0usize;
+
+    logging::info(format!(
+        "runtime started: {feature_count} feature(s), {} Hz",
+        build::TICK_HZ
+    ));
+
+    loop {
+        if stopping() {
+            shutdown("runtime stopped");
+            return;
+        }
+
+        // The game unloads the client module on shutdown; stop scanning then.
+        // `/proc/self/maps` parsing is not free, so check every 5 seconds.
+        if last_module_check.elapsed() >= Duration::from_secs(5) {
+            if platform::find_module(build::CLIENT_MODULE).is_none() {
+                shutdown("client module unloaded; stopping runtime");
+                return;
+            }
+            last_module_check = Instant::now();
+        }
+
+        // Install the game-thread hook, or re-install it when the
+        // `CViewRender` instance changed (new map / reconnect).
+        if last_hook_attempt.elapsed() >= Duration::from_secs(2) {
+            if let Some(instance) = render_hook::instance(offsets.view_render) {
+                if instance != hook_instance && unsafe { render_hook::install(offsets.view_render) }
+                {
+                    hook_instance = instance;
+                    with_shared(|shared| shared.hooked = true);
+                    logging::info(format!(
+                        "render hook installed at {instance:#x}; ticking on the game thread"
+                    ));
+                }
+            }
+            last_hook_attempt = Instant::now();
+        }
+
+        let mut hooked = false;
+        {
+            let mut guard = SHARED.lock().unwrap_or_else(|error| error.into_inner());
+            if let Some(shared) = guard.as_mut() {
+                hooked = shared.hooked;
+                if !hooked {
+                    shared.tick();
+                }
+            }
+        }
+
+        if last_status_log.elapsed() >= Duration::from_secs(10) {
+            logging::debug(format!(
+                "runtime mode: {}",
+                if hooked {
+                    "game thread"
+                } else {
+                    "polling thread"
+                }
+            ));
+            last_status_log = Instant::now();
+        }
+
+        if !sleep(tick) {
+            shutdown("runtime stopped");
+            return;
+        }
+    }
+}

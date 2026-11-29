@@ -1,0 +1,258 @@
+//! Linux implementation of the platform layer.
+
+use std::ffi::c_void;
+use std::fs::File;
+use std::os::unix::fs::FileExt;
+use std::sync::OnceLock;
+
+use super::{Module, Protection, Segment};
+
+extern "C" {
+    fn mprotect(addr: *mut c_void, len: usize, prot: i32) -> i32;
+    fn sysconf(name: i32) -> i64;
+}
+
+const PROT_READ: i32 = 0x1;
+const PROT_WRITE: i32 = 0x2;
+const PROT_EXEC: i32 = 0x4;
+const SC_PAGESIZE: i32 = 30;
+
+struct Mapping {
+    start: usize,
+    end: usize,
+    readable: bool,
+}
+
+fn parse_maps() -> Option<Vec<Mapping>> {
+    let maps = std::fs::read_to_string("/proc/self/maps").ok()?;
+    let mut mappings = Vec::new();
+
+    for line in maps.lines() {
+        // start-end perms offset device inode [path]
+        let mut fields = line.split_whitespace();
+        let Some(range) = fields.next() else { continue };
+        let Some(perms) = fields.next() else { continue };
+        let Some((start, end)) = range.split_once('-') else {
+            continue;
+        };
+        let (Ok(start), Ok(end)) = (
+            usize::from_str_radix(start, 16),
+            usize::from_str_radix(end, 16),
+        ) else {
+            continue;
+        };
+
+        mappings.push(Mapping {
+            start,
+            end,
+            readable: perms.starts_with('r'),
+        });
+    }
+
+    Some(mappings)
+}
+
+/// Splits a maps line into path and mapping range (used by `find_module`).
+fn split_maps_line(line: &str) -> Option<(Mapping, Option<String>)> {
+    let mut fields = line.split_whitespace();
+    let range = fields.next()?;
+    let perms = fields.next()?;
+    let _offset = fields.next()?;
+    let _device = fields.next()?;
+    let _inode = fields.next()?;
+    let path = fields.collect::<Vec<_>>().join(" ");
+    let path = path
+        .strip_suffix(" (deleted)")
+        .map(str::to_owned)
+        .unwrap_or(path);
+
+    let (start, end) = range.split_once('-')?;
+    let start = usize::from_str_radix(start, 16).ok()?;
+    let end = usize::from_str_radix(end, 16).ok()?;
+
+    Some((
+        Mapping {
+            start,
+            end,
+            readable: perms.starts_with('r'),
+        },
+        if path.is_empty() { None } else { Some(path) },
+    ))
+}
+
+fn module_from_maps(name: &str, maps: &str) -> Option<Module> {
+    let mut segments = Vec::new();
+    let mut path = None;
+
+    for line in maps.lines() {
+        let Some((mapping, file)) = split_maps_line(line) else {
+            continue;
+        };
+        let Some(file) = file else { continue };
+
+        let file_path = std::path::Path::new(&file);
+        if file_path.file_name().and_then(|name| name.to_str()) != Some(name) {
+            continue;
+        }
+
+        if mapping.readable {
+            segments.push(Segment {
+                start: mapping.start,
+                end: mapping.end,
+            });
+        }
+        path.get_or_insert_with(|| file_path.to_path_buf());
+    }
+
+    if segments.is_empty() {
+        None
+    } else {
+        Some(Module::new(
+            name.to_owned(),
+            path.unwrap_or_else(|| std::path::PathBuf::from(name)),
+            segments,
+        ))
+    }
+}
+
+pub(super) fn find_module(name: &str) -> Option<Module> {
+    let maps = std::fs::read_to_string("/proc/self/maps").ok()?;
+    module_from_maps(name, &maps)
+}
+
+/// Another process on the same machine, read through `/proc/<pid>/mem`.
+///
+/// Opening `/proc/<pid>/mem` and reading other processes requires the same
+/// user (and ptrace permissions, depending on `kernel.yama.ptrace_scope`).
+pub(super) struct Process {
+    pid: u32,
+    mem: File,
+}
+
+impl Process {
+    pub(super) fn current() -> Option<Self> {
+        Self::attach(std::process::id()).ok()
+    }
+
+    pub(super) fn attach(pid: u32) -> Result<Self, String> {
+        if pid == 0 {
+            return Err("invalid pid 0".to_owned());
+        }
+        let process_dir = format!("/proc/{pid}");
+        if !std::path::Path::new(&process_dir).exists() {
+            return Err(format!("process {pid} does not exist"));
+        }
+
+        let mem_path = format!("{process_dir}/mem");
+        let mem = File::open(&mem_path).map_err(|error| {
+            format!("cannot open {mem_path}: {error} (same user? check kernel.yama.ptrace_scope)")
+        })?;
+
+        Ok(Self { pid, mem })
+    }
+
+    pub(super) fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    pub(super) fn read(&self, address: usize, buffer: &mut [u8]) -> bool {
+        if buffer.is_empty() {
+            return true;
+        }
+        match self.mem.read_at(buffer, address as u64) {
+            Ok(read) => read == buffer.len(),
+            Err(_) => false,
+        }
+    }
+
+    pub(super) fn find_module(&self, name: &str) -> Option<Module> {
+        let maps = std::fs::read_to_string(format!("/proc/{}/maps", self.pid)).ok()?;
+        module_from_maps(name, &maps)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remote_reads_own_module() {
+        let executable = std::fs::canonicalize(std::env::current_exe().unwrap()).unwrap();
+        let name = executable.file_name().unwrap().to_str().unwrap();
+
+        let process = Process::attach(std::process::id()).unwrap();
+        let module = process
+            .find_module(name)
+            .expect("test binary should be mapped in its own process");
+
+        let mut magic = [0u8; 4];
+        assert!(process.read(module.base(), &mut magic));
+        assert_eq!(&magic, b"\x7fELF");
+        assert!(!module.segments().is_empty());
+    }
+}
+
+pub(super) fn is_readable(address: usize, len: usize) -> bool {
+    if address == 0 {
+        return false;
+    }
+    let end = match address.checked_add(len) {
+        Some(end) => end,
+        None => return false,
+    };
+
+    let Some(mappings) = parse_maps() else {
+        return false;
+    };
+
+    let mut cursor = address;
+    for mapping in &mappings {
+        if cursor >= end {
+            return true;
+        }
+        if cursor < mapping.start || cursor >= mapping.end {
+            continue;
+        }
+        if !mapping.readable {
+            return false;
+        }
+        cursor = mapping.end;
+    }
+
+    cursor >= end
+}
+
+pub(super) fn page_size() -> usize {
+    static PAGE_SIZE: OnceLock<usize> = OnceLock::new();
+    *PAGE_SIZE.get_or_init(|| unsafe {
+        let size = sysconf(SC_PAGESIZE);
+        if size > 0 {
+            size as usize
+        } else {
+            4096
+        }
+    })
+}
+
+pub(super) fn protect(address: usize, len: usize, protection: Protection) -> bool {
+    if address == 0 || len == 0 {
+        return false;
+    }
+
+    let page = page_size();
+    let start = address & !(page - 1);
+    let end = match address.checked_add(len) {
+        Some(end) => end,
+        None => return false,
+    };
+    let end = (end + page - 1) & !(page - 1);
+
+    let prot = match protection {
+        Protection::ReadOnly => PROT_READ,
+        Protection::ReadWrite => PROT_READ | PROT_WRITE,
+        Protection::ReadExecute => PROT_READ | PROT_EXEC,
+        Protection::ReadWriteExecute => PROT_READ | PROT_WRITE | PROT_EXEC,
+    };
+
+    unsafe { mprotect(start as *mut c_void, end - start, prot) == 0 }
+}

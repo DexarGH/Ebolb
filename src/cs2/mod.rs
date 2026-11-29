@@ -1,0 +1,581 @@
+//! Knowledge about the CS2 module layout.
+//!
+//! Only the subset needed by the ported features lives here: global vars,
+//! entity system / entity list, player pawn fields, carried C4 and planted C4.
+//! See `patterns.rs` for the signatures and `.ai.readme` for how to add more.
+
+use std::fmt;
+
+use crate::pattern::{self, MemSegment, Pattern, PatternSpec, Resolved};
+use crate::platform::Module;
+
+pub mod patterns;
+
+pub use crate::build::CLIENT_MODULE;
+
+/// `GlobalVars::curtime` (after 48 bytes of padding in the original struct).
+pub const GLOBAL_VARS_CURTIME: usize = 0x30;
+
+/// `sizeof(cs2::CEntityIdentity)`.
+pub const ENTITY_IDENTITY_SIZE: usize = 112;
+/// `CEntityIdentity::entity`.
+pub const IDENTITY_ENTITY: usize = 0;
+/// `CEntityIdentity::handle`.
+pub const IDENTITY_HANDLE: usize = 16;
+
+pub const ENTITY_CHUNKS: usize = 32;
+pub const IDENTITIES_PER_CHUNK: usize = 512;
+
+/// `INVALID_EHANDLE_INDEX`.
+pub const INVALID_ENTITY_HANDLE: u32 = u32::MAX;
+
+/// Number of competitive teammate colors (`cs2::kPlayerColorIndexCount`).
+pub const PLAYER_COLOR_COUNT: u8 = 5;
+
+/// Maximum plausible struct-field offset; guards against a broken signature
+/// silently producing garbage.
+const MAX_FIELD_OFFSET: i32 = 0x4000;
+
+/// One signature plus the name used in logs and diagnostics.
+#[derive(Clone, Copy, Debug)]
+pub struct SpecEntry {
+    pub name: &'static str,
+    pub spec: PatternSpec,
+}
+
+/// Every signature the runtime needs, in resolution order.
+///
+/// Keep this in sync with [`Offsets::resolve`]; `osiris-diag` and the startup
+/// diagnostics iterate this table.
+pub const SPECS: &[SpecEntry] = &[
+    SpecEntry {
+        name: "global_vars",
+        spec: patterns::GLOBAL_VARS,
+    },
+    SpecEntry {
+        name: "local_player_controller",
+        spec: patterns::LOCAL_PLAYER_CONTROLLER,
+    },
+    SpecEntry {
+        name: "planted_c4",
+        spec: patterns::PLANTED_C4,
+    },
+    SpecEntry {
+        name: "entity_system",
+        spec: patterns::ENTITY_SYSTEM,
+    },
+    SpecEntry {
+        name: "world_to_projection",
+        spec: patterns::WORLD_TO_PROJECTION,
+    },
+    SpecEntry {
+        name: "view_render",
+        spec: patterns::VIEW_RENDER,
+    },
+    SpecEntry {
+        name: "abs_origin",
+        spec: patterns::ENTITY_ABS_ORIGIN,
+    },
+    SpecEntry {
+        name: "entity_list",
+        spec: patterns::ENTITY_LIST,
+    },
+    SpecEntry {
+        name: "health",
+        spec: patterns::ENTITY_HEALTH,
+    },
+    SpecEntry {
+        name: "life_state",
+        spec: patterns::ENTITY_LIFE_STATE,
+    },
+    SpecEntry {
+        name: "team",
+        spec: patterns::ENTITY_TEAM,
+    },
+    SpecEntry {
+        name: "weapon_services",
+        spec: patterns::PLAYER_WEAPON_SERVICES,
+    },
+    SpecEntry {
+        name: "active_weapon",
+        spec: patterns::WEAPON_SERVICES_ACTIVE_WEAPON,
+    },
+    SpecEntry {
+        name: "pawn_handle",
+        spec: patterns::PLAYER_CONTROLLER_PAWN_HANDLE,
+    },
+    SpecEntry {
+        name: "player_controller_handle",
+        spec: patterns::PLAYER_CONTROLLER_HANDLE,
+    },
+    SpecEntry {
+        name: "player_color_index",
+        spec: patterns::PLAYER_COLOR_INDEX,
+    },
+    SpecEntry {
+        name: "c4_planting",
+        spec: patterns::C4_IS_PLANTING,
+    },
+    SpecEntry {
+        name: "c4_arming_end",
+        spec: patterns::C4_ARMING_END,
+    },
+    SpecEntry {
+        name: "bomb_site",
+        spec: patterns::BOMB_SITE,
+    },
+    SpecEntry {
+        name: "bomb_ticking",
+        spec: patterns::BOMB_TICKING,
+    },
+    SpecEntry {
+        name: "bomb_blow_time",
+        spec: patterns::BOMB_BLOW_TIME,
+    },
+    SpecEntry {
+        name: "bomb_defuser",
+        spec: patterns::BOMB_DEFUSER,
+    },
+    SpecEntry {
+        name: "bomb_defuse_end",
+        spec: patterns::BOMB_DEFUSE_END,
+    },
+];
+
+/// Field and pointer offsets resolved from the game's code section.
+#[derive(Clone, Debug)]
+pub struct Offsets {
+    // Addresses of global variables (read the pointer at the address).
+    pub global_vars: usize,
+    pub local_player_controller: usize,
+    pub planted_c4: usize,
+    pub entity_system: usize,
+    pub world_to_projection: usize,
+    /// Global variable holding the `CViewRender*` used for the render hook.
+    pub view_render: usize,
+
+    // Function pointers.
+    pub abs_origin: usize,
+
+    // Struct field offsets.
+    pub entity_list: i32,
+    pub health: i32,
+    pub life_state: i32,
+    pub team: i32,
+    pub weapon_services: i32,
+    pub active_weapon: i32,
+    pub pawn_handle: i32,
+    pub player_controller_handle: i32,
+    pub player_color_index: i32,
+    pub c4_planting: i32,
+    pub c4_arming_end: i32,
+    pub bomb_site: i32,
+    pub bomb_ticking: i32,
+    pub bomb_blow_time: i32,
+    pub bomb_defuser: i32,
+    pub bomb_defuse_end: i32,
+}
+
+/// Names of the signatures that could not be resolved.
+#[derive(Debug, Clone, Default)]
+pub struct MissingPatterns {
+    pub names: Vec<&'static str>,
+}
+
+impl MissingPatterns {
+    fn push(&mut self, name: &'static str) {
+        self.names.push(name);
+    }
+
+    fn is_empty(&self) -> bool {
+        self.names.is_empty()
+    }
+}
+
+impl fmt::Display for MissingPatterns {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "missing patterns: {}", self.names.join(", "))
+    }
+}
+
+impl std::error::Error for MissingPatterns {}
+
+struct Resolver<'module> {
+    module: &'module Module,
+    missing: MissingPatterns,
+}
+
+impl<'module> Resolver<'module> {
+    fn address(&mut self, name: &'static str, spec: &PatternSpec) -> Option<usize> {
+        match pattern::resolve(self.module, spec) {
+            Ok(Resolved::Address(address)) if address != 0 => Some(address),
+            _ => {
+                self.missing.push(name);
+                None
+            }
+        }
+    }
+
+    fn offset(&mut self, name: &'static str, spec: &PatternSpec) -> Option<i32> {
+        match pattern::resolve(self.module, spec) {
+            Ok(Resolved::Offset(value)) if value > 0 && value < MAX_FIELD_OFFSET => Some(value),
+            _ => {
+                self.missing.push(name);
+                None
+            }
+        }
+    }
+
+    fn offset_i8(&mut self, name: &'static str, spec: &PatternSpec) -> Option<i32> {
+        let parsed = Pattern::parse(spec.text).ok()?;
+        let result = pattern::scan(self.module, &parsed)?.add(spec.add);
+        match result.byte() {
+            Some(value) if value > 0 => Some(value as i32),
+            _ => {
+                self.missing.push(name);
+                None
+            }
+        }
+    }
+}
+
+impl Offsets {
+    /// Scans the client module and resolves every required signature.
+    ///
+    /// Returns all missing pattern names so the caller can log them at once
+    /// and retry after the game finishes loading.
+    pub fn resolve(client: &Module) -> Result<Self, MissingPatterns> {
+        let mut resolver = Resolver {
+            module: client,
+            missing: MissingPatterns::default(),
+        };
+
+        let global_vars = resolver.address("global_vars", &patterns::GLOBAL_VARS);
+        let local_player_controller = resolver.address(
+            "local_player_controller",
+            &patterns::LOCAL_PLAYER_CONTROLLER,
+        );
+        let planted_c4 = resolver.address("planted_c4", &patterns::PLANTED_C4);
+        let entity_system = resolver.address("entity_system", &patterns::ENTITY_SYSTEM);
+        let world_to_projection =
+            resolver.address("world_to_projection", &patterns::WORLD_TO_PROJECTION);
+        let view_render = resolver.address("view_render", &patterns::VIEW_RENDER);
+        let abs_origin = resolver.address("abs_origin", &patterns::ENTITY_ABS_ORIGIN);
+
+        let entity_list = resolver.offset_i8("entity_list", &patterns::ENTITY_LIST);
+        let health = resolver.offset("health", &patterns::ENTITY_HEALTH);
+        let life_state = resolver.offset("life_state", &patterns::ENTITY_LIFE_STATE);
+        let team = resolver.offset("team", &patterns::ENTITY_TEAM);
+
+        let weapon_services = resolver.offset("weapon_services", &patterns::PLAYER_WEAPON_SERVICES);
+        let active_weapon =
+            resolver.offset("active_weapon", &patterns::WEAPON_SERVICES_ACTIVE_WEAPON);
+        let pawn_handle = resolver.offset("pawn_handle", &patterns::PLAYER_CONTROLLER_PAWN_HANDLE);
+        let player_controller_handle = resolver.offset(
+            "player_controller_handle",
+            &patterns::PLAYER_CONTROLLER_HANDLE,
+        );
+        let player_color_index =
+            resolver.offset("player_color_index", &patterns::PLAYER_COLOR_INDEX);
+
+        let c4_planting = resolver.offset("c4_planting", &patterns::C4_IS_PLANTING);
+        let c4_arming_end = resolver.offset("c4_arming_end", &patterns::C4_ARMING_END);
+
+        let bomb_site = resolver.offset("bomb_site", &patterns::BOMB_SITE);
+        let bomb_ticking = resolver.offset("bomb_ticking", &patterns::BOMB_TICKING);
+        let bomb_blow_time = resolver.offset("bomb_blow_time", &patterns::BOMB_BLOW_TIME);
+        let bomb_defuser = resolver.offset("bomb_defuser", &patterns::BOMB_DEFUSER);
+        let bomb_defuse_end = resolver.offset("bomb_defuse_end", &patterns::BOMB_DEFUSE_END);
+
+        // `view_render` only enables the game-thread hook; the player-color
+        // pair only refines `player_or_team`. Without them the runtime still
+        // runs, falling back to polling and team colors respectively.
+        resolver.missing.names.retain(|name| {
+            !matches!(
+                *name,
+                "view_render" | "player_controller_handle" | "player_color_index"
+            )
+        });
+
+        if !resolver.missing.is_empty() {
+            return Err(resolver.missing);
+        }
+
+        Ok(Self {
+            global_vars: global_vars.unwrap(),
+            local_player_controller: local_player_controller.unwrap(),
+            planted_c4: planted_c4.unwrap(),
+            entity_system: entity_system.unwrap(),
+            world_to_projection: world_to_projection.unwrap(),
+            view_render: view_render.unwrap_or(0),
+            abs_origin: abs_origin.unwrap(),
+            entity_list: entity_list.unwrap(),
+            health: health.unwrap(),
+            life_state: life_state.unwrap(),
+            team: team.unwrap(),
+            weapon_services: weapon_services.unwrap(),
+            active_weapon: active_weapon.unwrap(),
+            pawn_handle: pawn_handle.unwrap(),
+            player_controller_handle: player_controller_handle.unwrap_or(0),
+            player_color_index: player_color_index.unwrap_or(0),
+            c4_planting: c4_planting.unwrap(),
+            c4_arming_end: c4_arming_end.unwrap(),
+            bomb_site: bomb_site.unwrap(),
+            bomb_ticking: bomb_ticking.unwrap(),
+            bomb_blow_time: bomb_blow_time.unwrap(),
+            bomb_defuser: bomb_defuser.unwrap(),
+            bomb_defuse_end: bomb_defuse_end.unwrap(),
+        })
+    }
+
+    pub fn summary(&self) -> String {
+        format!(
+            "global_vars={:#x} local_player={:#x} planted_c4={:#x} entity_system={:#x} \
+             view_render={:#x} entity_list=+{:#x} health=+{:#x} team=+{:#x} \
+             weapon_services=+{:#x}",
+            self.global_vars,
+            self.local_player_controller,
+            self.planted_c4,
+            self.entity_system,
+            self.view_render,
+            self.entity_list,
+            self.health,
+            self.team,
+            self.weapon_services
+        )
+    }
+}
+
+/// One signature's diagnostic result.
+#[derive(Clone, Debug)]
+pub struct PatternReport {
+    pub name: &'static str,
+    pub text: &'static str,
+    pub matches: usize,
+    pub resolved: Option<Resolved>,
+    pub error: Option<String>,
+}
+
+/// Signature report for a module image.
+///
+/// The runtime logs this once at startup and `osiris-diag` prints it for a
+/// running game process. A signature matching more than once is ambiguous:
+/// the first match is used, but after a game update it may be the wrong one.
+#[derive(Clone, Debug)]
+pub struct Diagnostics {
+    pub module: String,
+    pub base: usize,
+    pub reports: Vec<PatternReport>,
+}
+
+impl Diagnostics {
+    /// Scans every entry of [`SPECS`] against `segments`.
+    /// `read_ptr` resolves pointers for [`pattern::Op::Get`].
+    pub fn collect(
+        module: &str,
+        base: usize,
+        segments: &[MemSegment<'_>],
+        read_ptr: impl Fn(usize) -> Option<usize>,
+    ) -> Self {
+        let reports = SPECS
+            .iter()
+            .map(|entry| {
+                let scan =
+                    pattern::scan_segments(segments, &entry.spec, |address| read_ptr(address));
+                PatternReport {
+                    name: entry.name,
+                    text: entry.spec.text,
+                    matches: scan.matches,
+                    resolved: scan.resolved,
+                    error: scan.error,
+                }
+            })
+            .collect();
+
+        Self {
+            module: module.to_owned(),
+            base,
+            reports,
+        }
+    }
+
+    pub fn resolved_count(&self) -> usize {
+        self.reports
+            .iter()
+            .filter(|report| report.resolved.is_some())
+            .count()
+    }
+
+    pub fn is_complete(&self) -> bool {
+        self.reports.iter().all(|report| report.resolved.is_some())
+    }
+
+    /// Names of signatures that did not resolve.
+    pub fn missing(&self) -> Vec<&'static str> {
+        self.reports
+            .iter()
+            .filter(|report| report.resolved.is_none())
+            .map(|report| report.name)
+            .collect()
+    }
+
+    /// Names of signatures that matched more than once.
+    pub fn duplicates(&self) -> Vec<&'static str> {
+        self.reports
+            .iter()
+            .filter(|report| report.matches > 1)
+            .map(|report| report.name)
+            .collect()
+    }
+
+    /// Human-readable table for the log and the CLI.
+    pub fn table(&self) -> String {
+        let mut output = format!(
+            "module {} (base {:#x}, {} signature(s), {} resolved)\n",
+            self.module,
+            self.base,
+            self.reports.len(),
+            self.resolved_count()
+        );
+        output.push_str(&format!(
+            "{:<24} {:>7}  {:<18} {}\n",
+            "name", "matches", "result", "status"
+        ));
+
+        for report in &self.reports {
+            let result = match report.resolved {
+                Some(Resolved::Address(address)) => format!("{address:#x}"),
+                Some(Resolved::Offset(offset)) => format!("+{offset:#x}"),
+                None => "-".to_owned(),
+            };
+            let status = if let Some(error) = &report.error {
+                error.clone()
+            } else if report.matches > 1 {
+                "ambiguous (multiple matches)".to_owned()
+            } else if report.resolved.is_some() {
+                "ok".to_owned()
+            } else {
+                "not found".to_owned()
+            };
+
+            output.push_str(&format!(
+                "{:<24} {:>7}  {:<18} {}\n",
+                report.name, report.matches, result, status
+            ));
+        }
+        output
+    }
+
+    /// Machine-readable report used by `osiris-diag --json`.
+    pub fn json(&self) -> String {
+        let mut output = format!(
+            "{{\"module\":\"{}\",\"base\":{},\"resolved\":{},\"total\":{},\"patterns\":[",
+            json_escape(&self.module),
+            self.base,
+            self.resolved_count(),
+            self.reports.len()
+        );
+
+        for (index, report) in self.reports.iter().enumerate() {
+            if index > 0 {
+                output.push(',');
+            }
+            let resolved = match report.resolved {
+                Some(Resolved::Address(address)) => format!("\"{address:#x}\""),
+                Some(Resolved::Offset(offset)) => format!("\"+{offset:#x}\""),
+                None => "null".to_owned(),
+            };
+            let error = report
+                .error
+                .as_deref()
+                .map(|error| format!("\"{}\"", json_escape(error)))
+                .unwrap_or_else(|| "null".to_owned());
+
+            output.push_str(&format!(
+                "{{\"name\":\"{}\",\"pattern\":\"{}\",\"matches\":{},\"result\":{},\"error\":{}}}",
+                report.name, report.text, report.matches, resolved, error
+            ));
+        }
+
+        output.push_str("]}");
+        output
+    }
+}
+
+fn json_escape(value: &str) -> String {
+    let mut output = String::with_capacity(value.len());
+    for character in value.chars() {
+        match character {
+            '"' => output.push_str("\\\""),
+            '\\' => output.push_str("\\\\"),
+            '\n' => output.push_str("\\n"),
+            '\r' => output.push_str("\\r"),
+            '\t' => output.push_str("\\t"),
+            character if character.is_control() => {
+                output.push_str(&format!("\\u{:04x}", character as u32));
+            }
+            character => output.push(character),
+        }
+    }
+    output
+}
+
+#[cfg(test)]
+mod diagnostics_tests {
+    use super::*;
+
+    fn report(name: &'static str, matches: usize, resolved: Option<Resolved>) -> PatternReport {
+        PatternReport {
+            name,
+            text: "AA BB",
+            matches,
+            resolved,
+            error: None,
+        }
+    }
+
+    #[test]
+    fn classifies_missing_and_duplicates() {
+        let diagnostics = Diagnostics {
+            module: "client.dll".to_owned(),
+            base: 0x1000,
+            reports: vec![
+                report("global_vars", 1, Some(Resolved::Address(0x1010))),
+                report("health", 2, Some(Resolved::Offset(0x1A8))),
+                report("team", 0, None),
+            ],
+        };
+
+        assert_eq!(diagnostics.resolved_count(), 2);
+        assert_eq!(diagnostics.missing(), vec!["team"]);
+        assert_eq!(diagnostics.duplicates(), vec!["health"]);
+        assert!(!diagnostics.is_complete());
+
+        let table = diagnostics.table();
+        assert!(table.contains("health"));
+        assert!(table.contains("+0x1a8"));
+        assert!(table.contains("ambiguous"));
+        assert!(table.contains("not found"));
+    }
+
+    #[test]
+    fn json_report_is_escaped() {
+        let diagnostics = Diagnostics {
+            module: "C:\\game\\client.dll".to_owned(),
+            base: 16,
+            reports: vec![PatternReport {
+                name: "global_vars",
+                text: "48 8B ? ?",
+                matches: 1,
+                resolved: Some(Resolved::Address(0x20)),
+                error: Some("quote \" here".to_owned()),
+            }],
+        };
+
+        let json = diagnostics.json();
+        assert!(json.contains("C:\\\\game\\\\client.dll"));
+        assert!(json.contains("\"result\":\"0x20\""));
+        assert!(json.contains("quote \\\" here"));
+        assert!(json.starts_with('{') && json.ends_with('}'));
+    }
+}

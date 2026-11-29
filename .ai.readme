@@ -1,0 +1,259 @@
+# Osiris Rust — agent notes
+
+Read this before changing anything. It is the compressed state of the rewrite.
+
+## Verified state (2026-11-29)
+
+- `cargo test` → **35/35 pass**.
+- `cargo build --release` → `.so` + `osiris-diag` built on Linux.
+- `cargo check --target x86_64-pc-windows-gnu` → passes (type-check only).
+- CLI smoke test: `OSIRIS_DIAG=1 osiris-diag --self --module libc.so.6`
+   prints 23 signatures, JSON parses, exit code 2 (patterns absent in libc).
+- Windows runtime and actual in-game behavior are **not tested**.
+- CI: `.github/workflows/rust.yml` (Linux test+build, Windows MSVC check).
+
+Rerun `cargo test` after touching `pattern`, `cs2`, `config`, `game`,
+`features`, `hooks`, `render_hook`, `overlay` or `platform`. For Windows-only
+edits also run the cross `cargo check`.
+
+## Module map
+
+```
+src/lib.rs          crate root; modules; #![allow(dead_code)] is intentional
+src/build.rs        names/constants: OSIRIS_DIR_NAME, CONFIG_FILE_NAME, TICK_HZ,
+                    CLIENT_MODULE ("libclient.so" / "client.dll"), VERSION
+src/entry.rs        Linux .init_array constructor; Windows DllMain export.
+                    Gated with `not(test)`; skipped in osiris-diag (exe name or
+                    OSIRIS_DIAG env var).
+src/runtime.rs      startup thread + Shared state + on_game_frame() + fallback
+src/render_hook.rs  VMT hook on CViewRender::OnRenderStart (index 4)
+src/platform/mod.rs Module/Segment/Protection/Process; read/write/protect
+src/platform/linux.rs   /proc/self/maps, mprotect, /proc/<pid>/mem (FileExt)
+src/platform/windows.rs kernel32/psapi: modules, VirtualQueryEx,
+                        OpenProcess/ReadProcessMemory
+src/pattern/mod.rs  Pattern, find/count, MemSegment, scan_segments, SpecScan,
+                    PatternSpec, Resolved, ScanResult
+src/cs2/mod.rs      constants, Offsets (23 signatures), SPECS, Diagnostics
+src/cs2/patterns.rs signatures, split by cfg(target_os)/cfg(windows)
+src/game/mod.rs     Game<'offsets>, entity list/handles, players, bomb, C4
+src/game/w2s.rs     clip_space + world_to_screen (pure math)
+src/config/mod.rs   Config, GlowSettings, GlowColorMode, ConfigStore
+src/features/mod.rs Frame + Feature trait + default_features()
+src/features/glow.rs ModelGlow/OutlineGlow decision + color layer
+src/hooks.rs        VmtHook (copy table; hook/install/uninstall)
+src/overlay.rs      Renderer, NullRenderer, DrawList, OverlayRenderer
+src/logging.rs      file logger, OSIRIS_LOG level override
+src/paths.rs        ~/OsirisCS2 (Linux), %APPDATA%\OsirisCS2 (Windows)
+src/bin/osiris-diag.rs read-only signature report for a PID
+```
+
+`Feature` and `Renderer` are `Send` because their objects live in
+`static Mutex<Option<Shared>>` and are used from the render thread.
+
+## Runtime data flow
+
+1. `entry::*` calls `runtime::start()` unless this is a diagnostics process.
+2. Startup thread waits for the client module (120 s).
+3. `Offsets::resolve(&client)` — retries every 5 s, reports all missing names
+   at once. Optional names (`view_render`, player-color pair) are stripped
+   from the missing list; their consumers fall back to polling / team hues.
+4. `log_diagnostics` rescans the module once, counts matches, warns about
+   duplicates, logs the full table at debug level.
+5. `Shared { offsets, config, features, renderer, frame }` is stored in
+   `static SHARED: Mutex<Option<Shared>>`.
+6. Every 2 s the runtime checks `view_render` → instance. When the instance is
+   new, `render_hook::install` hooks vtable entry 4 and sets `shared.hooked`.
+7. Hook mode: `on_render_start` → `runtime::on_game_frame()` (throttled to
+   60 Hz) → `Shared::tick()` → original `OnRenderStart`.
+   Fallback mode: the startup thread calls `Shared::tick()` at 60 Hz itself.
+8. `Shared::tick`: config reload → `Game::snapshot()` → all features →
+   `Renderer::render(&Frame)`.
+
+`runtime::start()` is latched by `STARTED`; `stop()` cannot be followed by a
+restart in the same process and does not join the thread. Shutdown sets
+`SHARED = None`, so a late hook call is a no-op but still chains the original.
+
+## Signatures
+
+`PatternSpec::op` semantics (upstream `CodePatternOperation`):
+
+- `Op::None` (default) → match address (`Resolved::Address`).
+- `Op::Read` → little-endian `i32` at `match + add` (`Resolved::Offset`).
+- `Op::Abs(n)` → `match + add + n + i32` (RIP-relative).
+- `Op::Get` → dereference pointer at `match + add`.
+
+`Offsets::resolve` rejects resolved offsets `<= 0` or `>= 0x4000`.
+`entity_list` is an **int8** offset (`Resolver::offset_i8`, reads one byte).
+All others are int32. Optional signatures: `view_render` (game-thread hook),
+`player_controller_handle` and `player_color_index` (player hue in
+`player_or_team` mode); the runtime falls back to polling / team colors when
+they are absent.
+
+`SPECS` is the single table used by diagnostics and must be kept in sync with
+`Offsets::resolve`. Adding a signature means: pattern const in both cfgs,
+`SpecEntry`, `Offsets` field, resolve call, diagnostics table, optional
+consumer.
+
+## Diagnostics
+
+`pattern::scan_segments(&[MemSegment], &spec, read_ptr)` scans all segments,
+counts matches and resolves the first. `SpecScan { matches, resolved, error }`.
+`Diagnostics::collect` runs every `SPECS` entry and exposes `missing()`,
+`duplicates()`, `resolved_count()`, `is_complete()`, `table()`, `json()`.
+
+`osiris-diag` attaches read-only to a PID:
+
+- Linux: `/proc/<pid>/maps` for modules, `/proc/<pid>/mem` via `FileExt::read_at`.
+  Requires same user and ptrace permission (`kernel.yama.ptrace_scope`).
+- Windows: `OpenProcess(PROCESS_QUERY_INFORMATION|PROCESS_VM_READ)`,
+  `EnumProcessModulesEx`, `ReadProcessMemory`, `VirtualQueryEx`.
+- Copies each readable module segment into memory once, then scans with the
+  same `MemSegment` logic as the in-process runtime.
+- Exit codes: 0 complete, 2 missing, 1 usage/IO/module error.
+- `--self` inspects its own process (works with any module, e.g. `libc.so.6`)
+  and is the smoke test used in CI-less development.
+- Entry point is suppressed for this binary; keep that guard if the binary is
+  renamed (it also checks `OSIRIS_DIAG`).
+
+## Glow (ModelGlow / OutlineGlow)
+
+Ported from upstream `Features/Visuals/ModelGlow` + `OutlineGlow`:
+
+- `GlowSettings` per pass: enabled, players, only_enemies, color_mode, T/CT/
+  low-health/high-health/ally/enemy hues (defaults match upstream).
+- Color modes: `player_or_team`, `team`, `health`, `enemy_ally`.
+  `player_or_team` reads `CCSPlayerController::m_iCompTeammateColor` through the
+  pawn's controller handle (indices 0..4) and falls back to the team hue when
+  the index is missing or the optional signatures do not resolve.
+- HSB→RGB ported 1:1 from `Utils/ColorUtils.h` (6 hue segments).
+- Model: saturation 1.0, alpha 255, fallback white.
+  Outline: saturation 0.5, alpha 102, fallback (191,191,191,102).
+- Filters: not local, health > 0, team 2/3, and `only_enemies` treats an
+  unknown enemy relation as enemy (`value_or(true)` upstream).
+- `health_hue` mirrors `healthFraction` (1..100) and the low/high direction.
+- Player entities now carry `entity` (address) and `is_enemy`;
+  `Snapshot` carries `local_team`.
+
+**Not applied to the game yet.** Upstream applies glow through scene object
+updaters / scene-object attributes (`applyGlow` / `applySpawnProtectionEffect`),
+which requires render component traversal, attribute-list allocation, and calls
+into `SetSceneObjectAttributeFloat4`/`ManageGlowSceneObject`. Those calls are
+unverified against the current build and unsafe off the render thread; hooking
+and applying them is the next step. `Frame.model_glow` / `outline_glow` hold
+`GlowTarget { entity, team, color, style }` with final RGBA.
+
+Only players are supported. Weapons, bombs, grenades, defuse kits and hostages
+need entity-class classification, which is not ported.
+
+## Render hook
+
+- `CViewRender` instance comes from the `view_render` global.
+- Vtable index 4 (`OnRenderStart`), 16-entry copied table via `VmtHook`.
+- The hook object is **leaked** (`mem::forget`) so the replacement table stays
+  alive; there is no uninstall. The runtime installs a new one when the
+  instance pointer changes (map load/reconnect).
+- `ORIGINAL` is a single global atomic. A second install overwrites it, so an
+  old, still-live object would chain the new original. In practice the old
+  object is gone; do not install two hooks concurrently.
+- Installation happens from the startup thread; writing the vtable pointer is
+  atomic on x86 but ideally this should run on the game thread.
+- The trampoline updates features *before* calling the original so glow/ESP see
+  the current frame.
+- If `view_render` is missing or the install fails, polling mode remains.
+
+## ImGui / overlay status
+
+`overlay.rs` defines `Renderer: Send` and produces backend-neutral
+`DrawCommand::{Rectangle, Text}` in `OverlayRenderer::draw_list`. The runtime
+uses `OverlayRenderer`; nothing is displayed.
+
+A real Dear ImGui backend still requires:
+
+1. a graphics-API hook (Vulkan `vkQueuePresentKHR` on Linux; D3D11/Vulkan on
+   Windows) and access to the game's device/swap chain;
+2. descriptor/render-pass setup for ImGui, plus input handling;
+3. driving ImGui from `on_game_frame` on the render thread.
+
+Do not add a `imgui` crate dependency until that backend exists: it would
+require a C++ toolchain for the Windows cross-check and would still not draw
+anything. Keep features free of window/backend types; map `DrawList` to ImGui
+in the backend.
+
+## Config schema
+
+Flat `key = value`; `#`/`;` comments; booleans `1/true/yes/on`.
+Existing keys:
+
+```
+bomb_timer.enabled (false)
+bomb_timer.show_defuse_countdown (true)
+bomb_plant_alert.enabled (false)
+esp.enabled (false)
+esp.screen_width (1920)
+esp.screen_height (1080)
+glow.model.* / glow.outline.*:
+  enabled (false), players (true), only_enemies (true),
+  player_color_mode (player_or_team), player_blue_hue (215),
+  player_green_hue (125), player_yellow_hue (53), player_orange_hue (15),
+  player_purple_hue (265), team_t_hue (35), team_ct_hue (220),
+  low_health_hue (0), high_health_hue (120), ally_hue (120), enemy_hue (0)
+```
+
+Hues accept `0..=359`; invalid values keep the previous value. Unknown keys are
+reported once. Reload is mtime-based (no watcher). Save is temp file + rename.
+`ConfigStore::open(None)` keeps the config in memory.
+
+## Threading and safety
+
+- Game-thread mode is safe by construction; polling mode is not. Pointers
+  (planted C4, entity chunks, weapon services) can be freed between reads.
+- Entity iteration assumes chunk memory is valid; `platform::is_readable` is
+  not used in the hot loop (it re-parses maps on Linux).
+- `abs_origin` is a scanned function pointer called as
+  `extern "C" fn(usize) -> *const Vec3`; it must live inside the client module.
+- On Windows the whole module image is one segment for in-process scanning;
+  a gap inside `SizeOfImage` would fault. Remote scanning uses `VirtualQueryEx`
+  and is fine.
+- Release uses `panic = "abort"`: a panic kills the game. Avoid `unwrap` in
+  runtime paths.
+- The render hook runs arbitrary feature code on the render thread; keep ticks
+  short and never block on IO except the config mtime check.
+
+## Tests (what they cover)
+
+- `pattern`: parse, invalid bytes, first match, end-of-buffer, count,
+  `scan_segments` counts/offset/missing, `ScanResult` abs/offset/address.
+- `config`: round-trip incl. glow settings, comments/unknown keys, hue clamp,
+  color-mode names, atomic save.
+- `cs2`: diagnostics classification and JSON escaping.
+- `game`: offset add, w2s center/behind/NDC corners.
+- `hooks`: VMT swap/restore and range check.
+- `render_hook`: installs a replacement on a fake vtable and chains the original.
+- `features`: bomb timer, plant alert, ESP gating, glow filters/colors,
+  HSB primaries, health interpolation, player hue with team fallback,
+  fallback for unknown enemy.
+- `overlay`: empty frame, ESP box, timer/alert text.
+- `platform::linux`: attaches to self, reads its own ELF magic.
+
+Nothing tests real game memory, the Windows runtime, or the glow application.
+
+## Gotchas
+
+- `Pattern::find` anchors on the first concrete byte and searches only up to
+  `last_start`; a previous off-by-one caused a slice panic.
+- `ScanResult` can only read `add` bytes inside the matched pattern; a spec
+  must include the bytes it reads after `add`.
+- Patterns are not checked for uniqueness at resolution time; diagnostics warn.
+- Offsets resolve once; restart after a game update.
+- `Module::segment_bytes` ties a borrowed slice to the module reference.
+- `Player::entity_index` is the raw handle index, not an array index.
+- Release strips symbols.
+- There is no `LICENSE` file (deleted before the rewrite); upstream Osiris is
+  MIT and `Cargo.toml` declares MIT. Restore the license if publishing.
+
+## Remaining upstream features (not ported)
+
+Model/outline glow for non-player entities, glow application (scene objects),
+ImGui/overlay rendering, entity class lookup/names, ConVars, client mode hooks,
+inline hooks, SDL PeepEvents, DefusingAlert, PostRoundTimer, KillfeedPreserver,
+PlayerInfoInWorld, SniperRifles, Windows syscall/CRT layer, custom allocator.
