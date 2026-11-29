@@ -4,29 +4,25 @@
   <img src="logo.jpg" width="380" alt="Osiris CS2 logo">
 </p>
 
-# Osiris (Rust)
+# VibeKill
 
-<img src="https://img.shields.io/badge/version-1.0.0-blue?style=for-the-badge" alt="Version 1.0.0">
+<img src="https://img.shields.io/badge/version-1.0.0-blue?style=for-the-badge" alt="Version 0.0.0">
 <img src="https://img.shields.io/badge/CS2-Source%202-brightgreen?style=for-the-badge" alt="Counter-Strike 2">
-<img src="https://img.shields.io/badge/build-Rust%20stable-orange?style=for-the-badge" alt="Build Rust stable">
-<img src="https://img.shields.io/badge/loaders-LD__PRELOAD%20%7C%20DLL%20inject-9cf?style=for-the-badge" alt="LD_PRELOAD / DLL inject">
+<img src="https://img.shields.io/badge/build-Rust%20stable-orange?style=for-the-badge" alt="Build Rust">
+<img src="https://img.shields.io/badge/loaders-LD__PRELOAD%20%7C%20DLL%20inject-9cf?style=for-the-badge" alt="GDB | LD Preload">
 <img src="https://img.shields.io/badge/Linux-FCC624?style=for-the-badge&logo=linux&logoColor=black" alt="Linux">
-<img src="https://img.shields.io/badge/Windows-0078D6?style=for-the-badge&logo=windows&logoColor=white" alt="Windows">
 <img src="https://img.shields.io/badge/license-MIT-blue?style=for-the-badge" alt="License MIT">
 <img src="https://img.shields.io/badge/vibecode-100%25-ff69b4?style=for-the-badge" alt="100% vibecode">
 <img src="https://img.shields.io/badge/selfcode-0%25-lightgrey?style=for-the-badge" alt="0% selfcode">
 
-**Injection base for Counter-Strike 2** — Rust-переписывание Osiris без C++,
-Panorama-UI и внешних зависимостей: сигнатурный сканер, VMT-хук, чтение мира, конфиг,
-диагностика сигнатур и слой фич с нейтральными командами отрисовки.
-
 <br>
 
 > [!WARNING]
-> Osiris пишет в память процесса игры и работает в игровом потоке. Серверные
+> VibeKill пишет в память процесса игры и работает в игровом потоке. Серверные
 > античиты могут детектить и забанить — используйте только на своих / тестовых
 > серверах и только там, где вы принимаете последствия.
 
+<div align="left">
 <br>
 
 ## Developers
@@ -34,12 +30,9 @@ Panorama-UI и внешних зависимостей: сигнатурный �
 Developed by such legends as:
 
 *   **OpenCode**:
-    *   **Big Pickle** — архитектура Rust-порта, runtime, VMT-хук, сигнатуры
-    *   **DeepSeek V4 Flash** — фичи, конфиг, overlay-слой, тесты
-    *   **Mimo Code v2.6-flash** — инъекция, диагностика, документация
-*   **Chat AI**:
-    *   **DeepSeek** — дизайн, разделение задач, идеи
-    *   **Gemini** — логотип, ревью README
+    *   **Big Pickle** — Основной кодер
+*   **FreeBuff**
+    *   **DeepSeek v4.1 flash** - Перепись на rust + доп кодер
 
 **0% selfcode, 100% vibecode.**
 
@@ -75,7 +68,6 @@ Linux (`inject.sh` использует `gdb` и `dlopen` в уже запуще
 LD_PRELOAD=/absolute/path/to/target/release/libosiris.so %command%
 ```
 
-Windows — любой DLL-инжектор для `osiris.dll`.
 
 **4. Edit the config — no menu needed**
 
