@@ -23,12 +23,14 @@ use crate::config::ConfigStore;
 use crate::cs2::{Diagnostics, Offsets};
 use crate::features::{default_features, Feature, Frame};
 use crate::game::Game;
+use crate::ingame_ui;
 use crate::logging;
 use crate::overlay::{OverlayRenderer, Renderer};
 use crate::paths;
 use crate::pattern::MemSegment;
 use crate::platform::{self, Module};
 use crate::render_hook;
+use crate::ui::{self, UiStatus};
 
 static STARTED: AtomicBool = AtomicBool::new(false);
 static STOP: AtomicBool = AtomicBool::new(false);
@@ -48,10 +50,21 @@ struct Shared {
     last_status_log: Instant,
     /// True once the game-thread hook is responsible for ticking.
     hooked: bool,
+    ticks: u64,
+    /// One-shot: logs the first tick that ran on the game thread.
+    logged_game_tick: bool,
 }
 
 impl Shared {
-    fn tick(&mut self) {
+    /// One feature tick.
+    ///
+    /// `game_thread` is false for the polling fallback: that thread must not
+    /// call game functions (see [`Game::game_thread`]), so positions are
+    /// skipped until the render hook takes over.
+    fn tick(&mut self, game_thread: bool) {
+        if let Some(config) = ui::take_pending_config() {
+            self.config.replace(config);
+        }
         self.config.reload_if_changed();
         let settings = self.config.get();
 
@@ -59,6 +72,7 @@ impl Shared {
         // features and the frame are mutated below.
         let game = Game {
             offsets: &self.offsets,
+            game_thread,
         };
         let snapshot = unsafe { game.snapshot() };
 
@@ -67,6 +81,37 @@ impl Shared {
             feature.update(&settings, &snapshot, &mut self.frame);
         }
         self.renderer.render(&self.frame);
+        self.ticks = self.ticks.wrapping_add(1);
+
+        if game_thread && !self.logged_game_tick {
+            self.logged_game_tick = true;
+            logging::info(format!(
+                "game-thread tick ok: players={} boxes={} hooked={}",
+                snapshot.players.len(),
+                self.frame.player_boxes.len(),
+                self.hooked
+            ));
+        }
+
+        ui::publish_status(UiStatus {
+            hooked: self.hooked,
+            in_game: snapshot.in_game,
+            players: snapshot.players.len(),
+            player_boxes: self.frame.player_boxes.len(),
+            model_glow: self.frame.model_glow.len(),
+            outline_glow: self.frame.outline_glow.len(),
+            bomb_seconds: self
+                .frame
+                .bomb_timer
+                .as_ref()
+                .map(|timer| timer.seconds_left),
+            plant_seconds: self
+                .frame
+                .plant_alert
+                .as_ref()
+                .map(|alert| alert.seconds_to_arming_end),
+            ticks: self.ticks,
+        });
 
         if self.last_status_log.elapsed() >= Duration::from_secs(10) {
             logging::debug(format!(
@@ -101,8 +146,8 @@ pub fn start() {
     }
 }
 
-/// Signals the runtime thread to stop. It is **not** joined: on Windows this
-/// is typically called from `DllMain` under the loader lock.
+/// Signals the runtime thread to stop. It is **not** joined; there is no clean
+/// unload, the game process restarts.
 pub fn stop() {
     STOP.store(true, Ordering::SeqCst);
 }
@@ -125,7 +170,7 @@ pub fn on_game_frame() {
         return;
     }
     shared.last_tick = Instant::now();
-    shared.tick();
+    shared.tick(true);
 }
 
 fn stopping() -> bool {
@@ -239,25 +284,47 @@ fn run() {
         client.segments().len()
     ));
 
-    let offsets = loop {
-        if stopping() {
-            return;
+    // The in-game menu only needs `libscenesystem.so`, not the client
+    // signatures. Start it now so INSERT works while offsets are still being
+    // resolved (and even if a non-essential signature never resolves).
+    ingame_ui::start(paths::config_file());
+
+    let (offsets, from_dump) = match Offsets::from_dump(client.base()) {
+        Some(offsets) => {
+            logging::info(format!(
+                "offsets loaded from build-time dump ({})",
+                crate::cs2::DUMP_SOURCE
+            ));
+            (offsets, true)
         }
-        match Offsets::resolve(&client) {
-            Ok(offsets) => break offsets,
-            Err(missing) => {
-                logging::warn(format!("{missing}; retrying in 5s"));
-                if !sleep(Duration::from_secs(5)) {
+        None => {
+            let offsets = loop {
+                if stopping() {
                     return;
                 }
-            }
+                ingame_ui::start(paths::config_file());
+                match Offsets::resolve(&client) {
+                    Ok(offsets) => break offsets,
+                    Err(missing) => {
+                        logging::warn(format!("{missing}; retrying in 5s"));
+                        if !sleep(Duration::from_secs(5)) {
+                            return;
+                        }
+                    }
+                }
+            };
+            (offsets, false)
         }
     };
-    logging::info(format!("offsets resolved: {}", offsets.summary()));
+    logging::info(format!("offsets ready: {}", offsets.summary()));
     if offsets.view_render == 0 {
-        logging::warn("view_render signature not found; using the polling thread");
+        logging::warn("view_render not available; using the polling thread");
     }
-    log_diagnostics(&client);
+    if from_dump {
+        logging::info("signature scan skipped; rerun osiris-dumper after a game update");
+    } else {
+        log_diagnostics(&client);
+    }
 
     let config = ConfigStore::open(paths::config_file());
     let features = default_features();
@@ -272,6 +339,8 @@ fn run() {
         last_tick: Instant::now(),
         last_status_log: Instant::now(),
         hooked: false,
+        ticks: 0,
+        logged_game_tick: false,
     };
 
     *SHARED.lock().unwrap_or_else(|error| error.into_inner()) = Some(shared);
@@ -279,13 +348,21 @@ fn run() {
     let tick = Duration::from_millis(1000 / build::TICK_HZ);
     let mut last_status_log = Instant::now();
     let mut last_module_check = Instant::now();
-    let mut last_hook_attempt = Instant::now();
+    // Try the game-thread hook right away: the polling tick must not call
+    // game code, so in-game positions only appear once the hook is in.
+    let mut last_hook_attempt = Instant::now()
+        .checked_sub(Duration::from_secs(5))
+        .unwrap_or_else(Instant::now);
+    let mut last_ui_attempt = Instant::now();
     let mut hook_instance = 0usize;
 
     logging::info(format!(
         "runtime started: {feature_count} feature(s), {} Hz",
         build::TICK_HZ
     ));
+    logging::info(
+        "polling fallback is read-only (no C_BaseEntity calls); positions need the render hook",
+    );
 
     loop {
         if stopping() {
@@ -319,15 +396,30 @@ fn run() {
             last_hook_attempt = Instant::now();
         }
 
+        if last_ui_attempt.elapsed() >= Duration::from_secs(2) {
+            ingame_ui::start(paths::config_file());
+            last_ui_attempt = Instant::now();
+        }
+
         let mut hooked = false;
+        let mut stalled = false;
         {
             let mut guard = SHARED.lock().unwrap_or_else(|error| error.into_inner());
             if let Some(shared) = guard.as_mut() {
+                if shared.hooked && shared.last_tick.elapsed() > Duration::from_secs(2) {
+                    shared.hooked = false;
+                    stalled = true;
+                }
                 hooked = shared.hooked;
                 if !hooked {
-                    shared.tick();
+                    // Polling fallback: read-only, no game functions.
+                    shared.tick(false);
                 }
             }
+        }
+        if stalled {
+            hook_instance = 0;
+            logging::warn("render hook stalled; falling back to polling");
         }
 
         if last_status_log.elapsed() >= Duration::from_secs(10) {

@@ -1,11 +1,10 @@
 //! Osiris — a Rust rewrite of the Osiris CS2 cheat.
 //!
-//! The crate builds as a shared library that is injected into the game
-//! process (LD_PRELOAD on Linux, DLL injection on Windows). It does **not**
-//! contain any user interface: the Panorama code of the original project was
-//! removed on purpose. Features publish plain data through [`features::Frame`]
-//! and an [`overlay::Renderer`] is expected to display it (Dear ImGui will be
-//! plugged in there later).
+//! The crate builds as a Linux shared library that is injected into the game
+//! process (LD_PRELOAD). Features publish plain data through
+//! [`features::Frame`]; [`ingame_ui`] hosts the menu window, drawn with the
+//! in-process software rasterizer (the game's own ImGui is never rendered in
+//! the live CS2 build).
 //!
 //! See `README.md` for usage and `.ai.readme` for the architecture map.
 
@@ -13,12 +12,16 @@
 // Several public items exist for the future ImGui overlay and for tests only.
 #![allow(dead_code)]
 
+#[cfg(not(target_os = "linux"))]
+compile_error!("Osiris is Linux-only; Windows support was removed.");
+
 pub mod build;
 pub mod config;
 pub mod cs2;
 pub mod features;
 pub mod game;
 pub mod hooks;
+pub mod ingame_ui;
 pub mod logging;
 pub mod overlay;
 pub mod paths;
@@ -26,5 +29,6 @@ pub mod pattern;
 pub mod platform;
 pub mod render_hook;
 pub mod runtime;
+pub mod ui;
 
 mod entry;

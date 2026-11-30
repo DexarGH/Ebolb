@@ -12,11 +12,3 @@ jobs:
         run: cargo test
       - name: build shared library
         run: cargo build --release
-
-  windows-check:
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - name: check
-        run: cargo check --target x86_64-pc-windows-msvc

@@ -9,12 +9,22 @@ use super::{Module, Protection, Segment};
 
 extern "C" {
     fn mprotect(addr: *mut c_void, len: usize, prot: i32) -> i32;
+    fn mmap(
+        addr: *mut c_void,
+        len: usize,
+        prot: i32,
+        flags: i32,
+        fd: i32,
+        offset: i64,
+    ) -> *mut c_void;
     fn sysconf(name: i32) -> i64;
 }
 
 const PROT_READ: i32 = 0x1;
 const PROT_WRITE: i32 = 0x2;
 const PROT_EXEC: i32 = 0x4;
+const MAP_PRIVATE: i32 = 0x02;
+const MAP_ANONYMOUS: i32 = 0x20;
 const SC_PAGESIZE: i32 = 30;
 
 struct Mapping {
@@ -192,6 +202,26 @@ mod tests {
     }
 }
 
+/// Sorted, merged readable ranges of the current process.
+pub(super) fn readable_ranges() -> Option<Vec<(usize, usize)>> {
+    let mappings = parse_maps()?;
+    let mut ranges: Vec<(usize, usize)> = mappings
+        .iter()
+        .filter(|mapping| mapping.readable)
+        .map(|mapping| (mapping.start, mapping.end))
+        .collect();
+    ranges.sort_unstable();
+
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+    for (start, end) in ranges {
+        match merged.last_mut() {
+            Some(last) if start <= last.1 => last.1 = last.1.max(end),
+            _ => merged.push((start, end)),
+        }
+    }
+    Some(merged)
+}
+
 pub(super) fn is_readable(address: usize, len: usize) -> bool {
     if address == 0 {
         return false;
@@ -232,6 +262,27 @@ pub(super) fn page_size() -> usize {
             4096
         }
     })
+}
+
+pub(super) fn alloc_executable(len: usize) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    let address = unsafe {
+        mmap(
+            std::ptr::null_mut(),
+            len,
+            PROT_READ | PROT_WRITE,
+            MAP_PRIVATE | MAP_ANONYMOUS,
+            -1,
+            0,
+        )
+    };
+    if address.is_null() || address as isize == -1 {
+        None
+    } else {
+        Some(address as usize)
+    }
 }
 
 pub(super) fn protect(address: usize, len: usize, protection: Protection) -> bool {

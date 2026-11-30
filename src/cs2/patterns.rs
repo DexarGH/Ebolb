@@ -7,13 +7,8 @@
 
 use crate::pattern::PatternSpec;
 
-#[cfg(target_os = "linux")]
 pub use linux::*;
 
-#[cfg(windows)]
-pub use windows::*;
-
-#[cfg(target_os = "linux")]
 mod linux {
     use super::PatternSpec;
 
@@ -45,7 +40,7 @@ mod linux {
     pub const ENTITY_LIST: PatternSpec =
         PatternSpec::new("4C 8D 6F ? 41 54 53 48 89 FB 48 83 EC ? 48 89 07 48")
             .add(3)
-            .read();
+            .read_i8();
     pub const ENTITY_HEALTH: PatternSpec = PatternSpec::new("EC ? 8B ? ? ? ? ? 85 ? 7F ? 48")
         .add(4)
         .read();
@@ -63,7 +58,7 @@ mod linux {
             .add(3)
             .read();
     pub const WEAPON_SERVICES_ACTIVE_WEAPON: PatternSpec =
-        PatternSpec::new("09 D0 89 43 ? 48 85").add(4).read();
+        PatternSpec::new("09 D0 89 43 ? 48 85").add(4).read_i8();
     pub const PLAYER_CONTROLLER_PAWN_HANDLE: PatternSpec =
         PatternSpec::new("84 C0 75 ? 8B 8F ? ? ? ?").add(6).read();
     pub const PLAYER_CONTROLLER_HANDLE: PatternSpec =
@@ -91,82 +86,5 @@ mod linux {
     pub const BOMB_DEFUSER: PatternSpec = PatternSpec::new("41 8B BE ? ? ? ? 45 8B").add(3).read();
     pub const BOMB_DEFUSE_END: PatternSpec = PatternSpec::new("74 ? F3 0F 10 80 ? ? ? ? 4C")
         .add(6)
-        .read();
-}
-
-#[cfg(windows)]
-mod windows {
-    use super::PatternSpec;
-
-    // client.dll
-    pub const GLOBAL_VARS: PatternSpec = PatternSpec::new("48 8B 05 ? ? ? ? 0F 57 C0 8B 48")
-        .add(3)
-        .abs(4);
-    pub const LOCAL_PLAYER_CONTROLLER: PatternSpec =
-        PatternSpec::new("48 83 3D ? ? ? ? 00 0F 95").add(3).abs(5);
-    pub const PLANTED_C4: PatternSpec = PatternSpec::new("8B 0E 48 8B 1D ? ? ? ?").add(5).abs(4);
-    pub const ENTITY_SYSTEM: PatternSpec =
-        PatternSpec::new("48 89 ? ? ? ? ? 4C 63 ? ? ? ? ? 44 3B ? ? ? ? ? 0F")
-            .add(3)
-            .abs(4);
-    pub const WORLD_TO_PROJECTION: PatternSpec = PatternSpec::new("48 8D 0D ? ? ? ? 48 C1 E0 06")
-        .add(3)
-        .abs(4);
-    /// Global variable holding the `CViewRender*` instance.
-    pub const VIEW_RENDER: PatternSpec = PatternSpec::new("48 89 05 ? ? ? ? 48 8B C8 48 85 C0")
-        .add(3)
-        .abs(4);
-
-    pub const ENTITY_LIST: PatternSpec =
-        PatternSpec::new("48 8D ? ? E8 ? ? ? ? 8D 85").add(3).read();
-    pub const ENTITY_HEALTH: PatternSpec = PatternSpec::new("01 48 8B D9 ? ? C7 81 ? ? ? ?")
-        .add(8)
-        .read();
-    pub const ENTITY_LIFE_STATE: PatternSpec =
-        PatternSpec::new("0F B6 81 ? ? ? ? 3B C2").add(3).read();
-    pub const ENTITY_TEAM: PatternSpec =
-        PatternSpec::new("44 0F B6 89 ? ? ? ? 41 3B").add(4).read();
-    pub const ENTITY_ABS_ORIGIN: PatternSpec =
-        PatternSpec::new("F8 ? 75 ? E8 ? ? ? ? F3").add(5).abs(4);
-
-    pub const PLAYER_WEAPON_SERVICES: PatternSpec =
-        PatternSpec::new("48 8B 88 ? ? ? ? 48 8D 15 ? ? ? ? E8 ? ? ? ? 48")
-            .add(3)
-            .read();
-    pub const WEAPON_SERVICES_ACTIVE_WEAPON: PatternSpec =
-        PatternSpec::new("C0 0F 85 ? ? ? ? 8B 4F ? 83")
-            .add(9)
-            .read();
-    pub const PLAYER_CONTROLLER_PAWN_HANDLE: PatternSpec =
-        PatternSpec::new("0F B6 81 ? ? ? ? 84 C0 75 ? 8B ? ? ? ? ?")
-            .add(13)
-            .read();
-    pub const PLAYER_CONTROLLER_HANDLE: PatternSpec =
-        PatternSpec::new("8B 8B ? ? ? ? 44 88 7C").add(2).read();
-    pub const PLAYER_COLOR_INDEX: PatternSpec =
-        PatternSpec::new("74 08 8B ? ? ? ? ? EB 05").add(4).read();
-
-    pub const C4_IS_PLANTING: PatternSpec =
-        PatternSpec::new("? ? ? ? 00 74 ? F3 0F 10 05 ? ? ? ? C3").read();
-    pub const C4_ARMING_END: PatternSpec = PatternSpec::new("05 ? ? ? ? F3 0F 11 87 ? ? ? ? 44 38")
-        .add(9)
-        .read();
-
-    pub const BOMB_SITE: PatternSpec = PatternSpec::new("41 0F 2F C2 0F 86 ? ? ? ? 8B ? ? ? ? ?")
-        .add(12)
-        .read();
-    pub const BOMB_TICKING: PatternSpec =
-        PatternSpec::new("44 38 ? ? ? ? ? 74 ? 49 8B ? E8 ? ? ? ? 83")
-            .add(3)
-            .read();
-    pub const BOMB_BLOW_TIME: PatternSpec = PatternSpec::new("F3 0F 10 87 ? ? ? ? F3 0F 11 06")
-        .add(4)
-        .read();
-    pub const BOMB_DEFUSER: PatternSpec =
-        PatternSpec::new("EC ? ? ? ? 48 8B ? E8 ? ? ? ? 8B ? ? ? ? ? 45 33 ? 4C")
-            .add(15)
-            .read();
-    pub const BOMB_DEFUSE_END: PatternSpec = PatternSpec::new("8D 3D ? ? ? ? 48 8D 8B ? ? ? ?")
-        .add(9)
         .read();
 }

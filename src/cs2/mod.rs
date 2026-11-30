@@ -9,9 +9,21 @@ use std::fmt;
 use crate::pattern::{self, MemSegment, Pattern, PatternSpec, Resolved};
 use crate::platform::Module;
 
+pub mod imgui;
 pub mod patterns;
 
 pub use crate::build::CLIENT_MODULE;
+
+/// Offsets embedded at build time from the dumper output.
+///
+/// `build.rs` parses `dumper/offsets.txt` (or `$OSIRIS_OFFSETS`) and writes
+/// this module into `OUT_DIR`. `DUMPED` holds `(name, value, is_address)`:
+/// addresses are relative to the module base, offsets are raw struct fields.
+mod dump {
+    include!(concat!(env!("OUT_DIR"), "/offsets.rs"));
+}
+
+pub use dump::{DUMPED, DUMP_SOURCE, IMGUI_DUMPED};
 
 /// `GlobalVars::curtime` (after 48 bytes of padding in the original struct).
 pub const GLOBAL_VARS_CURTIME: usize = 0x30;
@@ -23,7 +35,9 @@ pub const IDENTITY_ENTITY: usize = 0;
 /// `CEntityIdentity::handle`.
 pub const IDENTITY_HANDLE: usize = 16;
 
-pub const ENTITY_CHUNKS: usize = 32;
+/// The game indexes the chunk table with `(handle >> 9) & 0x3F`, i.e. 64
+/// chunks of 512 identities (`1 << 15` entity slots).
+pub const ENTITY_CHUNKS: usize = 64;
 pub const IDENTITIES_PER_CHUNK: usize = 512;
 
 /// `INVALID_EHANDLE_INDEX`.
@@ -240,11 +254,88 @@ impl<'module> Resolver<'module> {
 }
 
 impl Offsets {
+    /// Builds offsets from the values embedded at build time.
+    ///
+    /// Returns `None` when no dump was present or the dump is incomplete, so
+    /// the caller can fall back to [`Self::scan`]. `base` is the client
+    /// module's load base; dumped addresses are stored relative to it.
+    pub fn from_dump(base: usize) -> Option<Self> {
+        if DUMPED.is_empty() {
+            return None;
+        }
+        Self::from_entries(DUMPED, base)
+    }
+
+    fn from_entries(entries: &[(&'static str, i64, bool)], base: usize) -> Option<Self> {
+        let lookup = |name: &str| {
+            entries
+                .iter()
+                .find(|(entry, _, _)| *entry == name)
+                .map(|(_, value, is_address)| (*value, *is_address))
+        };
+
+        let address = |name: &str| -> Option<usize> {
+            match lookup(name)? {
+                (value, true) if value > 0 => base.checked_add(value as usize),
+                _ => None,
+            }
+        };
+
+        let offset = |name: &str| -> Option<i32> {
+            match lookup(name)? {
+                (value, false) => {
+                    let value = i32::try_from(value).ok()?;
+                    if value > 0 && value < MAX_FIELD_OFFSET {
+                        Some(value)
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            }
+        };
+
+        Some(Self {
+            global_vars: address("global_vars")?,
+            local_player_controller: address("local_player_controller")?,
+            planted_c4: address("planted_c4")?,
+            entity_system: address("entity_system")?,
+            world_to_projection: address("world_to_projection")?,
+            view_render: address("view_render").unwrap_or(0),
+            abs_origin: address("abs_origin")?,
+            entity_list: offset("entity_list")?,
+            health: offset("health")?,
+            life_state: offset("life_state")?,
+            team: offset("team")?,
+            weapon_services: offset("weapon_services")?,
+            active_weapon: offset("active_weapon").unwrap_or(0),
+            pawn_handle: offset("pawn_handle")?,
+            player_controller_handle: offset("player_controller_handle").unwrap_or(0),
+            player_color_index: offset("player_color_index").unwrap_or(0),
+            c4_planting: offset("c4_planting")?,
+            c4_arming_end: offset("c4_arming_end")?,
+            bomb_site: offset("bomb_site")?,
+            bomb_ticking: offset("bomb_ticking")?,
+            bomb_blow_time: offset("bomb_blow_time")?,
+            bomb_defuser: offset("bomb_defuser")?,
+            bomb_defuse_end: offset("bomb_defuse_end")?,
+        })
+    }
+
+    /// Uses the build-time dump when it is complete, otherwise scans the
+    /// client module for every signature.
+    pub fn resolve(client: &Module) -> Result<Self, MissingPatterns> {
+        if let Some(offsets) = Self::from_dump(client.base()) {
+            return Ok(offsets);
+        }
+        Self::scan(client)
+    }
+
     /// Scans the client module and resolves every required signature.
     ///
     /// Returns all missing pattern names so the caller can log them at once
     /// and retry after the game finishes loading.
-    pub fn resolve(client: &Module) -> Result<Self, MissingPatterns> {
+    pub fn scan(client: &Module) -> Result<Self, MissingPatterns> {
         let mut resolver = Resolver {
             module: client,
             missing: MissingPatterns::default(),
@@ -269,7 +360,7 @@ impl Offsets {
 
         let weapon_services = resolver.offset("weapon_services", &patterns::PLAYER_WEAPON_SERVICES);
         let active_weapon =
-            resolver.offset("active_weapon", &patterns::WEAPON_SERVICES_ACTIVE_WEAPON);
+            resolver.offset_i8("active_weapon", &patterns::WEAPON_SERVICES_ACTIVE_WEAPON);
         let pawn_handle = resolver.offset("pawn_handle", &patterns::PLAYER_CONTROLLER_PAWN_HANDLE);
         let player_controller_handle = resolver.offset(
             "player_controller_handle",
@@ -293,7 +384,7 @@ impl Offsets {
         resolver.missing.names.retain(|name| {
             !matches!(
                 *name,
-                "view_render" | "player_controller_handle" | "player_color_index"
+                "view_render" | "active_weapon" | "player_controller_handle" | "player_color_index"
             )
         });
 
@@ -314,7 +405,7 @@ impl Offsets {
             life_state: life_state.unwrap(),
             team: team.unwrap(),
             weapon_services: weapon_services.unwrap(),
-            active_weapon: active_weapon.unwrap(),
+            active_weapon: active_weapon.unwrap_or(0),
             pawn_handle: pawn_handle.unwrap(),
             player_controller_handle: player_controller_handle.unwrap_or(0),
             player_color_index: player_color_index.unwrap_or(0),
@@ -377,7 +468,21 @@ impl Diagnostics {
         segments: &[MemSegment<'_>],
         read_ptr: impl Fn(usize) -> Option<usize>,
     ) -> Self {
-        let reports = SPECS
+        Self::collect_with(module, base, segments, SPECS, read_ptr)
+    }
+
+    /// Same as [`Diagnostics::collect`], for an arbitrary signature table.
+    ///
+    /// The dumper uses this for [`imgui::SPECS`], which lives in
+    /// `libscenesystem.so` instead of the client module.
+    pub fn collect_with(
+        module: &str,
+        base: usize,
+        segments: &[MemSegment<'_>],
+        specs: &[SpecEntry],
+        read_ptr: impl Fn(usize) -> Option<usize>,
+    ) -> Self {
+        let reports = specs
             .iter()
             .map(|entry| {
                 let scan =
@@ -537,7 +642,7 @@ mod diagnostics_tests {
     #[test]
     fn classifies_missing_and_duplicates() {
         let diagnostics = Diagnostics {
-            module: "client.dll".to_owned(),
+            module: "libclient.so".to_owned(),
             base: 0x1000,
             reports: vec![
                 report("global_vars", 1, Some(Resolved::Address(0x1010))),
@@ -558,10 +663,81 @@ mod diagnostics_tests {
         assert!(table.contains("not found"));
     }
 
+    fn dump_entries() -> Vec<(&'static str, i64, bool)> {
+        vec![
+            ("global_vars", 0x100, true),
+            ("local_player_controller", 0x200, true),
+            ("planted_c4", 0x300, true),
+            ("entity_system", 0x400, true),
+            ("world_to_projection", 0x500, true),
+            ("abs_origin", 0x600, true),
+            ("entity_list", 0x10, false),
+            ("health", 0x1a8, false),
+            ("life_state", 0x1b0, false),
+            ("team", 0x1c0, false),
+            ("weapon_services", 0x1d0, false),
+            ("pawn_handle", 0x1e0, false),
+            ("c4_planting", 0x1f0, false),
+            ("c4_arming_end", 0x200, false),
+            ("bomb_site", 0x210, false),
+            ("bomb_ticking", 0x220, false),
+            ("bomb_blow_time", 0x230, false),
+            ("bomb_defuser", 0x240, false),
+            ("bomb_defuse_end", 0x250, false),
+        ]
+    }
+
+    #[test]
+    fn builds_offsets_from_dump_entries() {
+        let entries = dump_entries();
+        let offsets = Offsets::from_entries(&entries, 0x1000).expect("complete dump");
+
+        assert_eq!(offsets.global_vars, 0x1100);
+        assert_eq!(offsets.abs_origin, 0x1600);
+        assert_eq!(offsets.health, 0x1a8);
+        assert_eq!(offsets.entity_list, 0x10);
+        // Optional entries are absent and fall back to zero.
+        assert_eq!(offsets.view_render, 0);
+        assert_eq!(offsets.active_weapon, 0);
+        assert_eq!(offsets.player_color_index, 0);
+    }
+
+    #[test]
+    fn rejects_incomplete_or_invalid_dump_entries() {
+        let mut entries = dump_entries();
+        entries.retain(|(name, _, _)| *name != "health");
+        assert!(Offsets::from_entries(&entries, 0x1000).is_none());
+
+        let mut entries = dump_entries();
+        entries.retain(|(name, _, _)| *name != "global_vars");
+        assert!(Offsets::from_entries(&entries, 0x1000).is_none());
+
+        let mut entries = dump_entries();
+        for entry in &mut entries {
+            if entry.0 == "health" {
+                entry.1 = MAX_FIELD_OFFSET as i64;
+            }
+        }
+        assert!(Offsets::from_entries(&entries, 0x1000).is_none());
+    }
+
+    #[test]
+    fn embedded_dump_is_complete_when_present() {
+        // The dumper can write a partial file while the game is still loading;
+        // such a file must not be embedded by the build.
+        if DUMPED.is_empty() {
+            return;
+        }
+        assert!(
+            Offsets::from_dump(0x1000).is_some(),
+            "embedded dump is incomplete; rerun osiris-dumper"
+        );
+    }
+
     #[test]
     fn json_report_is_escaped() {
         let diagnostics = Diagnostics {
-            module: "C:\\game\\client.dll".to_owned(),
+            module: "/home/user/Osiris \"CS2\"/libclient.so".to_owned(),
             base: 16,
             reports: vec![PatternReport {
                 name: "global_vars",
@@ -573,7 +749,7 @@ mod diagnostics_tests {
         };
 
         let json = diagnostics.json();
-        assert!(json.contains("C:\\\\game\\\\client.dll"));
+        assert!(json.contains("/home/user/Osiris \\\"CS2\\\"/libclient.so"));
         assert!(json.contains("\"result\":\"0x20\""));
         assert!(json.contains("quote \\\" here"));
         assert!(json.starts_with('{') && json.ends_with('}'));

@@ -393,6 +393,25 @@ impl ConfigStore {
         self.config.clone()
     }
 
+    /// Applies a config from the menu and writes it to disk atomically.
+    pub fn replace(&mut self, config: Config) {
+        if self.config == config {
+            return;
+        }
+        self.config = config;
+        if let Some(path) = &self.path {
+            match self.config.save(path) {
+                Ok(()) => {
+                    self.modified = mtime(path);
+                    crate::logging::info("menu settings saved");
+                }
+                Err(error) => {
+                    crate::logging::warn(format!("cannot save menu settings: {error}"));
+                }
+            }
+        }
+    }
+
     /// Reloads if the file was changed on disk. Returns true when reloaded.
     pub fn reload_if_changed(&mut self) -> bool {
         let Some(path) = &self.path else {

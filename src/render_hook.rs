@@ -10,21 +10,19 @@
 //! resolved from signatures. The instance changes when a map is loaded, so the
 //! runtime re-installs the hook when the pointer changes.
 //!
-//! Installed hooks are intentionally leaked: the replacement vtable has to
-//! outlive the process' use of the object, and unloading happens only when the
-//! library is unloaded anyway.
+//! The hook patches the `OnRenderStart` slot of the real vtable in place, so
+//! every other virtual method of `CViewRender` keeps working. Swapping in a
+//! short copy of the table instead made the game jump to address 0.
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use crate::hooks::VmtHook;
 use crate::platform;
 
 /// `CViewRender::OnRenderStart` vtable index (upstream `ViewRenderHook`).
 pub const ON_RENDER_START_INDEX: usize = 4;
 
-/// The copied table only needs to cover the hooked index. 16 entries is well
-/// below the real `CViewRender` vtable length and keeps the copy cheap.
+/// Number of entries the test allocates for its fake table.
 const VTABLE_ENTRIES: usize = 16;
 
 type OnRenderStart = unsafe extern "system" fn(*mut c_void);
@@ -39,11 +37,17 @@ pub fn instance(view_render_address: usize) -> Option<usize> {
 /// Installs the `OnRenderStart` hook on the current `CViewRender` instance.
 /// Returns false when the instance or its vtable cannot be read.
 ///
+/// The vtable entry is patched **in place** (the `.data.rel.ro` page is made
+/// writable for the single store and restored afterwards). Copying the table
+/// and pointing the object at the copy used to truncate it at 16 entries: the
+/// game called a virtual method past that point, read a NULL out of our short
+/// array and jumped to address 0 (`segfault at 0 ip 0`). Patching one entry
+/// keeps every other slot of the real table intact.
+///
 /// # Safety
 ///
 /// `view_render_address` must be a valid address of a `CViewRender*` global
-/// resolved from the client module. The caller must not call this twice for
-/// the same instance (the runtime only calls it when the pointer changes).
+/// resolved from the client module.
 pub unsafe fn install(view_render_address: usize) -> bool {
     let Some(instance) = instance(view_render_address) else {
         return false;
@@ -55,19 +59,35 @@ pub unsafe fn install(view_render_address: usize) -> bool {
         return false;
     }
 
-    let mut hook = VmtHook::new(vtable as *mut usize, VTABLE_ENTRIES);
-    let Some(original) = hook.hook(ON_RENDER_START_INDEX, on_render_start as *mut c_void) else {
+    let entry = (vtable as *mut usize).add(ON_RENDER_START_INDEX);
+    let Some(original) = platform::read::<usize>(entry as usize) else {
         return false;
     };
-    ORIGINAL.store(original as usize, Ordering::SeqCst);
-
-    if !hook.install(instance as *mut *mut usize) {
+    if original == 0 {
         return false;
     }
 
-    // Keep the replacement table alive for the rest of the process; dropping
-    // the hook would restore the original vtable while the game still runs.
-    std::mem::forget(hook);
+    let replacement = on_render_start as *mut c_void as usize;
+    if original == replacement {
+        // A new `CViewRender` instance reuses the table we already patched.
+        return true;
+    }
+
+    if !platform::protect(
+        entry as usize,
+        std::mem::size_of::<usize>(),
+        platform::Protection::ReadWrite,
+    ) {
+        return false;
+    }
+    *entry = replacement;
+    let _ = platform::protect(
+        entry as usize,
+        std::mem::size_of::<usize>(),
+        platform::Protection::ReadOnly,
+    );
+
+    ORIGINAL.store(original, Ordering::SeqCst);
     true
 }
 
@@ -98,23 +118,39 @@ mod tests {
     }
 
     #[test]
-    fn installs_replacement_and_chains_original() {
-        let original_address = original as *const () as usize;
-        let mut table = [original_address; VTABLE_ENTRIES];
-        let mut object = FakeObject {
-            vtable: table.as_mut_ptr(),
-        };
+    fn patches_the_entry_in_place_and_chains_original() {
+        // A dedicated page: `install` changes the page protection and restores
+        // it, which is only safe on memory we own alone.
+        let table = platform::alloc_executable(VTABLE_ENTRIES * std::mem::size_of::<usize>())
+            .expect("page");
+        let entries = table as *mut usize;
 
-        let mut instance = &mut object as *mut FakeObject as *mut c_void;
-        let global = &mut instance as *mut *mut c_void as usize;
+        unsafe {
+            for index in 0..VTABLE_ENTRIES {
+                entries.add(index).write(original as *const () as usize);
+            }
+            // A neighbouring slot must survive the patch untouched.
+            entries.add(1).write(0x1234_5678);
 
-        assert!(unsafe { install(global) });
-        assert_ne!(object.vtable, table.as_mut_ptr());
+            let mut object = FakeObject { vtable: entries };
+            let mut instance = &mut object as *mut FakeObject as *mut c_void;
+            let global = &mut instance as *mut *mut c_void as usize;
 
-        let hook: unsafe extern "system" fn(*mut c_void) =
-            unsafe { std::mem::transmute(*object.vtable.add(ON_RENDER_START_INDEX)) };
-        unsafe { hook(&mut object as *mut FakeObject as *mut c_void) };
+            assert!(install(global));
+            // The object keeps its original table; only one entry changed.
+            assert_eq!(object.vtable, entries);
+            assert_ne!(*entries.add(ON_RENDER_START_INDEX), original as *const () as usize);
 
-        assert_eq!(CALLS.load(Ordering::SeqCst), 1);
+            let hook: unsafe extern "system" fn(*mut c_void) =
+                std::mem::transmute(*entries.add(ON_RENDER_START_INDEX));
+            hook(&mut object as *mut FakeObject as *mut c_void);
+
+            assert_eq!(CALLS.load(Ordering::SeqCst), 1);
+            assert_eq!(*entries.add(1), 0x1234_5678);
+
+            // Installing again for the same table is a no-op, not a
+            // self-referencing patch.
+            assert!(install(global));
+        }
     }
 }

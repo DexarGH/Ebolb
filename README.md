@@ -9,7 +9,7 @@
 <img src="https://img.shields.io/badge/version-1.0.0-blue?style=for-the-badge" alt="Version 0.0.0">
 <img src="https://img.shields.io/badge/CS2-Source%202-brightgreen?style=for-the-badge" alt="Counter-Strike 2">
 <img src="https://img.shields.io/badge/build-Rust%20stable-orange?style=for-the-badge" alt="Build Rust">
-<img src="https://img.shields.io/badge/loaders-LD__PRELOAD%20%7C%20DLL%20inject-9cf?style=for-the-badge" alt="GDB | LD Preload">
+<img src="https://img.shields.io/badge/loader-LD__PRELOAD-9cf?style=for-the-badge" alt="LD Preload">
 <img src="https://img.shields.io/badge/Linux-FCC624?style=for-the-badge&logo=linux&logoColor=black" alt="Linux">
 <img src="https://img.shields.io/badge/license-MIT-blue?style=for-the-badge" alt="License MIT">
 <img src="https://img.shields.io/badge/vibecode-100%25-ff69b4?style=for-the-badge" alt="100% vibecode">
@@ -48,7 +48,6 @@ Produces:
 
 ```
 target/release/libosiris.so       # Linux
-target/release/osiris.dll         # Windows
 target/release/osiris-diag        # CLI-отчёт по сигнатурам
 ```
 
@@ -69,10 +68,23 @@ LD_PRELOAD=/absolute/path/to/target/release/libosiris.so %command%
 ```
 
 
-**4. Edit the config — no menu needed**
+**4. Open the menu with `INSERT`**
 
-В игре меню нет: настройки лежат в текстовом файле и подхватываются
-горячо. Правки сигнатур требуют перезапуска игры.
+Меню открывается отдельным X11-окном поверх игры. Встроенный в
+`libscenesystem.so` Dear ImGui в этой сборке CS2 не рендерится (игра ни разу
+не вызывает `ImGui::Render` — это тулзовый путь движка), поэтому меню рисует
+само себя: свой поток, свой `X11`-оверлей, программный растеризатор. Вкладки
+`Features`, `Glow` и `Status` покрывают все настройки конфига и показывают
+живые данные рантайма. Изменения сразу сохраняются в
+`~/OsirisCS2/configs/default.cfg` и подхватываются hot-reload'ом. Закрыть
+меню — `INSERT` или крестик.
+
+Чтобы запустить сеть без меню (CI, headless), установите `OSIRIS_NO_UI=1`.
+
+> [!NOTE]
+> `INSERT` читается из физического состояния клавиатуры SDL внутри процесса
+> игры (плюс пассивный X11-grab), поэтому работает и когда фокус у игры.
+> Правки сигнатур требуют перезапуска игры.
 
 > [!NOTE]
 > Никаких модов, загрузчиков и изменений файлов игры — библиотека живёт
@@ -85,13 +97,12 @@ LD_PRELOAD=/absolute/path/to/target/release/libosiris.so %command%
 Prerequisites:
 
 * **Rust stable** (edition 2021)
+* **Linux x86_64** — Windows не поддерживается
 * **no external crates** — весь код на `std`
-* для Windows-кросс-проверки с Linux: `rustup target add x86_64-pc-windows-gnu`
 
 ```bash
 cargo test                 # 35 unit-тестов, игра не нужна
 cargo build --release
-cargo check --target x86_64-pc-windows-gnu
 ```
 
 <br>
@@ -104,15 +115,45 @@ cargo check --target x86_64-pc-windows-gnu
 |---------|-------------|
 | `./inject.sh` | Найти `cs2` через `pidof` и `dlopen` библиотеку |
 | `LD_PRELOAD=... %command%` | Загрузить библиотеку при запуске игры (Linux) |
-| DLL injector | Загрузить `osiris.dll` в запущенный процесс (Windows) |
 | `./target/release/osiris-diag --pid <pid>` | Отчёт по 23 сигнатурам чужого процесса |
 | `./target/release/osiris-diag --pid <pid> --json` | То же, но JSON для скриптов |
 | `OSIRIS_DIAG=1 ./target/release/osiris-diag --self --module libc.so.6` | Smoke-test механизма чтения |
 
 Коды выхода `osiris-diag`: `0` — все сигнатуры найдены, `2` — есть
-отсутствующие, `1` — ошибка аргументов/чтения. На Linux чтение чужого
-процесса требует того же пользователя и разрешений ptrace
-(`kernel.yama.ptrace_scope`); на Windows может потребоваться администратор.
+отсутствующие, `1` — ошибка аргументов/чтения. Чтение чужого процесса
+требует того же пользователя и разрешений ptrace
+(`kernel.yama.ptrace_scope`).
+
+<br>
+
+## Offsets Dumper
+
+`dumper/` — отдельный крейт. Он ждёт запуска `cs2`, цепляется к процессу
+read-only, прогоняет все сигнатуры из `cs2::SPECS` по `libclient.so` и
+пишет `dumper/offsets.txt`. Адреса сохраняются как RVA от базы модуля,
+поэтому переживают перезапуск игры; в файл также попадают отчёт по
+сигнатурам и сами паттерны.
+
+Если игра уже загрузила `libscenesystem.so`, дампер дополнительно прогоняет
+`cs2::imgui::SPECS` по этому модулю и пишет шесть адресов ImGui
+(`GImGui`, `ImGui::Render`, `GetForegroundDrawList`, `AddRect`, `AddText`,
+`IsKeyPressed`) с типом `imgui_address`. Они вшиваются в бинарник
+(`IMGUI_DUMPED`) и используются внутриигровым меню вместо констант;
+если секции нет, меню падает обратно на константы в `ingame_ui.rs`.
+
+```bash
+cd dumper
+cargo build --release
+./target/release/osiris-dumper            # ждать cs2 и сдампить
+./target/release/osiris-dumper --pid 123 # или конкретный процесс
+./target/release/osiris-dumper --timeout 300 --output /tmp/offsets.txt
+```
+
+`build.rs` основного крейта читает `dumper/offsets.txt` (путь можно
+переопределить через `OSIRIS_OFFSETS`) и вшивает значения в бинарник.
+В рантайме `Offsets` берёт вшитую таблицу и не сканирует сигнатуры; если
+файла нет или он неполный — падает обратно на скан. После обновления игры
+перезапустите дампер и пересоберите проект.
 
 <br>
 
@@ -120,8 +161,8 @@ cargo check --target x86_64-pc-windows-gnu
 
 ### Runtime
 
-* Точка входа без возни с загрузчиком: `.init_array` на Linux, `DllMain` на Windows
-* Ждёт `libclient.so` / `client.dll` до 120 секунд
+* Точка входа без возни с загрузчиком: `.init_array`
+* Ждёт `libclient.so` до 120 секунд
 * Разрешает 23 сигнатуры, все промахи сообщает одним списком и повторяет каждые 5 с
 * VMT-хук `CViewRender::OnRenderStart` (индекс 4) — фичи тикают в игровом
   потоке 60 раз в секунду
@@ -150,7 +191,8 @@ cargo check --target x86_64-pc-windows-gnu
 * Фильтр эвристический: жив, команда T/CT, здоровье `1..100`
 * Размер экрана берётся из конфига (`esp.screen_width`, `esp.screen_height`)
 * `Frame.player_boxes` содержит позицию, размер, здоровье, команду и флаг local
-* Реальная отрисовка требует ImGui-бэкенда — сейчас данных нет на экране
+* Команды отрисовки публикуются в `overlay::DrawList`; встроенного оверлея
+  поверх игры пока нет (см. `Overlay status` в `.ai.readme`)
 
 ### Model Glow / Outline Glow
 
@@ -172,8 +214,7 @@ cargo check --target x86_64-pc-windows-gnu
 
 * `PatternSpec` поддерживает `read`, `abs` (RIP-relative) и `get`
 * `Offsets::resolve` проверяет диапазон полей и пакетно сообщает промахи
-* `osiris-diag` читает память по `/proc/<pid>/maps` + `/proc/<pid>/mem` (Linux)
-  или `OpenProcess` + `ReadProcessMemory` (Windows)
+* `osiris-diag` читает память по `/proc/<pid>/maps` + `/proc/<pid>/mem`
 * Каждый паттерн: имя, число совпадений, адрес/смещение, статус `ok` /
   `not found` / `ambiguous`
 * `view_render`, `player_controller_handle`, `player_color_index` — опциональные:
@@ -181,13 +222,12 @@ cargo check --target x86_64-pc-windows-gnu
 
 ### Config
 
-* Один плоский файл `~/OsirisCS2/configs/default.cfg` (Linux) или
-  `%APPDATA%\OsirisCS2\configs\default.cfg` (Windows)
+* Один плоский файл `~/OsirisCS2/configs/default.cfg`
 * `#` / `;` комментарии, булевы `1/true/yes/on`
 * Оттенки `0..=359`, невалидные значения сохраняют предыдущее
 * Неизвестные ключи игнорируются и пишутся в лог
-* Журнал: `~/OsirisCS2/osiris.log` / `%APPDATA%\OsirisCS2\osiris.log`,
-  уровень задаётся `OSIRIS_LOG=error|warn|info|debug|trace`
+* Журнал: `~/OsirisCS2/osiris.log`, уровень задаётся
+  `OSIRIS_LOG=error|warn|info|debug|trace`
 
 ```ini
 bomb_timer.enabled = true
@@ -217,15 +257,16 @@ glow.outline.player_color_mode = team
 ## Technical features
 
 * Rust, `edition 2021`, **zero dependencies**, `panic = "abort"` в release
-* Кроссплатформенный слой: `libclient.so` / `client.dll`, `mprotect` /
-  `VirtualProtect`, `/proc` / Win32 APIs
+* Linux-слой: `libclient.so`, `mprotect`, `/proc/<pid>/maps` + `/proc/<pid>/mem`
 * Сканер сигнатур с wildcard-байтами и тремя операциями разрешения
 * VMT hook с копией таблицы; установка из отдельного потока, атомарная на x86
 * Тик в игровом потоке через `OnRenderStart` + polling fallback
 * `Snapshot` отделён от фич: `Game` читает память, фичи только обновляют `Frame`
-* `Renderer` / `DrawList` не знают о GPU — место под будущий Dear ImGui бэкенд
+* Меню — собственное X11-окно из процесса игры, программный растеризатор
+* `INSERT` — SDL `GetKeyboardState` + пассивный X11-grab (работает с фокусом игры)
+* `Renderer` / `DrawList` не знают о GPU и пока не имеют in-game бэкенда
 * `osiris-diag` переиспользует тот же сканер, что и рантайм
-* CI: `.github/workflows/rust.yml` (Linux test + build, Windows MSVC check)
+* CI: `.github/workflows/rust.yml` (Linux test + build)
 * Файлы игры не трогаются — всё происходит в памяти процесса
 
 ## Maybe soon
@@ -233,13 +274,12 @@ glow.outline.player_color_mode = team
 Текущий todo — довести наблюдаемую часть до реального вида:
 
 * **Render**:
-  * Dear ImGui бэкенд: Vulkan `vkQueuePresentKHR` (Linux), D3D11/Vulkan
-    (Windows), ввод, дескрипторы и render pass
   * Применение glow через scene objects и игровые функции
+  * Масштабирование меню/ESP под нестандартный DPI
 * **New**:
   * Glow для оружия, бомбы, гранат, дефьюз-китов и заложников
   * DefusingAlert, PostRoundTimer, KillfeedPreserver, ConVars
-  * Inline-хуки, SDL `PeepEvents`, Windows syscall/CRT layer
+  * Inline-хуки, SDL `PeepEvents`
 * **Refactor**:
   * Перенести установку VMT-хука в игровой поток
   * Реальная проекция ESP по 8 углам и размер viewport из бэкенда
@@ -249,7 +289,7 @@ glow.outline.player_color_mode = team
 ```
 libosiris.so / osiris.dll
           │
-          ├─ entry        .init_array / DllMain → runtime::start()
+          ├─ entry        .init_array → runtime::start()
           ├─ runtime      wait for client module → resolve 23 signatures
           ├─ render_hook  CViewRender::OnRenderStart, vtable[4]
           │               ├─ game thread: on_game_frame() → Shared::tick()
@@ -257,7 +297,8 @@ libosiris.so / osiris.dll
           ├─ game         entity list, players, C4, view matrix → Snapshot
           ├─ features     BombTimer / PlantAlert / Esp / Glow → Frame
           ├─ config       mtime reload, atomic save
-          └─ overlay      Frame → DrawList (ImGui backend не подключён)
+          ├─ overlay      Frame → DrawList
+          └─ ingame_ui    X11 menu window thread + INSERT detection
 ```
 
 Unload пока нет: процесс игры перезапускается, состояние живёт в static-ах.
@@ -280,10 +321,10 @@ Unload пока нет: процесс игры перезапускается, 
 VibeKill
 ├── src/
 │   ├── lib.rs              # корень крейта, список модулей
-│   ├── entry.rs            # .init_array / DllMain (не в osiris-diag)
+│   ├── entry.rs            # .init_array (не в osiris-diag)
 │   ├── runtime.rs          # startup, game-thread tick, polling fallback
 │   ├── render_hook.rs      # VMT-хук CViewRender::OnRenderStart
-│   ├── platform/           # Linux и Windows: модули, память, защита страниц
+│   ├── platform/           # Linux: модули, память, защита страниц
 │   ├── pattern/            # парсер/сканер паттернов, PatternSpec, Diagnostics
 │   ├── cs2/                # константы, Offsets, сигнатуры
 │   ├── game/               # чтение мира, world-to-screen
@@ -291,8 +332,10 @@ VibeKill
 │   ├── config/             # Config, GlowSettings, ConfigStore
 │   ├── overlay.rs          # Renderer, OverlayRenderer, DrawList
 │   ├── logging.rs          # файловый лог с OSIRIS_LOG
-│   ├── paths.rs            # ~/OsirisCS2 / %APPDATA%\OsirisCS2
+│   ├── paths.rs            # ~/OsirisCS2
 │   └── bin/osiris-diag.rs  # CLI-отчёт по сигнатурам
+├── dumper/                 # отдельный крейт: ждёт cs2 и пишет offsets.txt
+├── build.rs                # читает dumper/offsets.txt и вшивает оффсеты
 ├── .ai.readme              # полная карта архитектуры для агентов
 ├── Cargo.toml
 ├── inject.sh               # gdb + dlopen в запущенный cs2
@@ -307,8 +350,8 @@ VibeKill
 <details>
 <summary>Where are my configs and logs?</summary>
 
-`~/OsirisCS2` on Linux and `%APPDATA%\OsirisCS2` on Windows:
-`configs/default.cfg`, `osiris.log`. Файл создаётся при первом запуске.
+`~/OsirisCS2`: `configs/default.cfg`, `osiris.log`. Файл создаётся при первом
+запуске.
 Если домашний каталог недоступен, конфиг остаётся только в памяти.
 
 </details>
@@ -318,8 +361,8 @@ VibeKill
 <details>
 <summary>Injection fails / no effect in game</summary>
 
-Check that CS2 is fully loaded, `libclient.so` / `client.dll` is present, and
-the library architecture matches the game (x86_64). On Linux `inject.sh`
+Check that CS2 is fully loaded, `libclient.so` is present, and
+the library architecture matches the game (x86_64). `inject.sh`
 needs `sudo` and `gdb`; alternatively use `LD_PRELOAD` at launch. Log level
 `OSIRIS_LOG=debug` shows the full signature table.
 
@@ -363,9 +406,8 @@ game.
 <details>
 <summary>Which game / Rust versions are needed?</summary>
 
-Counter-Strike 2 (Source 2), x86_64. Build: Rust stable, edition 2021, no
-external crates. Windows cross-check from Linux uses
-`x86_64-pc-windows-gnu`.
+Counter-Strike 2 (Source 2), Linux x86_64. Build: Rust stable, edition 2021,
+no external crates.
 
 </details>
 

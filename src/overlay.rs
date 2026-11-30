@@ -4,16 +4,16 @@
 //! UI. That code is gone. Features publish a [`Frame`], a [`Renderer`] turns it
 //! into draw commands, and a graphics backend displays them.
 //!
-//! [`OverlayRenderer`] produces a backend-neutral [`DrawList`]. It is the
-//! exact command set a Dear ImGui backend needs (rectangles and text); the
-//! GPU-side backend is not implemented yet because CS2 uses Vulkan on Linux
-//! and D3D11/Vulkan on Windows and needs a swap-chain hook plus its own
-//! descriptor/render-pass setup. That work belongs in `overlay/`, behind the
-//! [`Renderer`] trait, and must not leak into features.
+//! [`OverlayRenderer`] produces a backend-neutral [`DrawList`]. Nothing consumes
+//! it yet: CS2 renders with Vulkan and Panorama owns the UI, and its bundled
+//! ImGui is never rendered, so there is no draw list to append to. The menu in
+//! [`crate::ingame_ui`] draws through the software rasterizer instead.
 //!
 //! The runtime ticks from the game thread (`render_hook`) when the
-//! `CViewRender::OnRenderStart` hook installs successfully, so ImGui draw
-//! calls can safely be made from there later.
+//! `CViewRender::OnRenderStart` hook installs successfully, which is where a
+//! future in-game renderer (Vulkan present hook) would read feature data.
+
+use std::sync::Mutex;
 
 use crate::features::Frame;
 
@@ -51,6 +51,20 @@ pub enum DrawCommand {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct DrawList {
     pub commands: Vec<DrawCommand>,
+}
+
+static LATEST_DRAW_LIST: Mutex<DrawList> = Mutex::new(DrawList {
+    commands: Vec::new(),
+});
+
+pub fn publish_draw_list(draw_list: &DrawList) {
+    if let Ok(mut guard) = LATEST_DRAW_LIST.lock() {
+        *guard = draw_list.clone();
+    }
+}
+
+pub fn current_draw_list() -> Option<DrawList> {
+    LATEST_DRAW_LIST.lock().ok().map(|guard| guard.clone())
 }
 
 /// Turns feature data into draw commands. A future ImGui backend consumes the
@@ -116,6 +130,7 @@ impl Renderer for OverlayRenderer {
 
         // Model/outline glow are world effects, not screen-space commands;
         // their targets are applied through the game glow pipeline instead.
+        publish_draw_list(&self.draw_list);
     }
 }
 

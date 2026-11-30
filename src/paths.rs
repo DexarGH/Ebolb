@@ -4,11 +4,8 @@ use std::path::PathBuf;
 
 use crate::build;
 
-/// `%APPDATA%/OsirisCS2` on Windows, `$HOME/OsirisCS2` on Linux.
+/// `$HOME/OsirisCS2`.
 pub fn osiris_dir() -> Option<PathBuf> {
-    #[cfg(windows)]
-    let base = std::env::var_os("APPDATA")?;
-    #[cfg(target_os = "linux")]
     let base = std::env::var_os("HOME")?;
 
     Some(PathBuf::from(base).join(build::OSIRIS_DIR_NAME))

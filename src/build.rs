@@ -1,8 +1,7 @@
 //! Compile-time constants that are shared between the runtime, the config
 //! layer and the documentation.
 
-/// Directory created inside the user profile (Linux: `$HOME`, Windows:
-/// `%APPDATA%`).
+/// Directory created inside the user profile (`$HOME`).
 pub const OSIRIS_DIR_NAME: &str = "OsirisCS2";
 
 /// Sub-directory of [`OSIRIS_DIR_NAME`] holding config files.
@@ -20,7 +19,4 @@ pub const TICK_HZ: u64 = 60;
 /// Crate version reported in the log.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-#[cfg(target_os = "linux")]
 pub const CLIENT_MODULE: &str = "libclient.so";
-#[cfg(windows)]
-pub const CLIENT_MODULE: &str = "client.dll";

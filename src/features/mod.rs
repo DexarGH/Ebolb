@@ -11,7 +11,7 @@ mod plant_alert;
 
 pub use bomb_timer::BombTimer;
 pub use esp::Esp;
-pub use glow::{GlowColor, GlowStyle, GlowTarget, ModelGlow, OutlineGlow};
+pub use glow::{hsb_to_rgb, GlowColor, GlowStyle, GlowTarget, ModelGlow, OutlineGlow};
 pub use plant_alert::BombPlantAlert;
 
 use crate::config::Config;

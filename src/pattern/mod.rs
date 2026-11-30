@@ -159,6 +159,9 @@ pub enum Op {
     /// The result is the little-endian `i32` stored at the located bytes
     /// (used for struct field offsets).
     Read,
+    /// The result is the single byte stored at the located bytes (used for
+    /// `disp8` field offsets).
+    ReadI8,
     /// Resolve a RIP-relative `i32` displacement. The argument is the distance
     /// from the displacement to the next instruction.
     Abs(usize),
@@ -190,6 +193,11 @@ impl PatternSpec {
 
     pub const fn read(mut self) -> Self {
         self.op = Op::Read;
+        self
+    }
+
+    pub const fn read_i8(mut self) -> Self {
+        self.op = Op::ReadI8;
         self
     }
 
@@ -300,7 +308,7 @@ pub fn scan<'module>(module: &'module Module, pattern: &Pattern) -> Option<ScanR
         if let Some(index) = find(bytes, pattern) {
             return Some(ScanResult {
                 address: segment.start + index,
-                found: &bytes[index..index + pattern.len()],
+                found: &bytes[index..],
                 extra: 0,
             });
         }
@@ -341,7 +349,7 @@ pub fn scan_segments(
             if let Some(index) = find(segment.bytes, &pattern) {
                 first = Some(ScanResult {
                     address: segment.start + index,
-                    found: &segment.bytes[index..index + pattern.len()],
+                    found: &segment.bytes[index..],
                     extra: 0,
                 });
             }
@@ -359,6 +367,10 @@ pub fn scan_segments(
             .offset()
             .map(Resolved::Offset)
             .ok_or_else(|| "pattern result is too short for a read".to_owned()),
+        Op::ReadI8 => result
+            .byte()
+            .map(|value| Resolved::Offset(value as i32))
+            .ok_or_else(|| "pattern result is too short for a byte read".to_owned()),
         Op::Abs(next_instruction) => result
             .abs(next_instruction)
             .map(Resolved::Address)
@@ -462,6 +474,11 @@ mod tests {
         let offset_spec = PatternSpec::new("AA BB 10 00 00 00").add(2).read();
         let scan = scan_segments(&segments, &offset_spec, |_| None);
         assert_eq!(scan.matches, 1);
+        assert_eq!(scan.resolved, Some(Resolved::Offset(0x10)));
+
+        // Byte reads may point past the end of the signature itself.
+        let byte_spec = PatternSpec::new("AA BB").add(2).read_i8();
+        let scan = scan_segments(&segments, &byte_spec, |_| None);
         assert_eq!(scan.resolved, Some(Resolved::Offset(0x10)));
 
         let missing = PatternSpec::new("CC DD");

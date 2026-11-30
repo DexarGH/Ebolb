@@ -1,9 +1,10 @@
 //! Reads the CS2 world through the offsets resolved from signatures.
 //!
 //! Everything here runs inside the game process, so addresses are dereferenced
-//! directly. All reads are null-checked, but pointer lifetime cannot be
-//! validated from a non-game thread — see `.ai.readme` ("threading") for the
-//! caveat and the plan to move this into an ImGui render hook.
+//! directly. Global pointers are null-checked, and every pointer read out of
+//! game data (chunks, identities, entities, the C4) is first checked against
+//! [`platform::readable_ranges`]: a stale pointer or a layout change after a
+//! game update used to raise SIGSEGV and make the game dump core for minutes.
 
 pub mod w2s;
 
@@ -64,7 +65,20 @@ pub struct Snapshot {
 
 pub struct Game<'offsets> {
     pub offsets: &'offsets Offsets,
+    /// True when this runs on the game's own thread (the `CViewRender` hook).
+    ///
+    /// `C_BaseEntity` helpers such as
+    /// `GetAbsOrigin` may only be called there: from a foreign thread they race
+    /// with the engine while it updates the same scene node, which locks the
+    /// game up (the polling thread froze CS2 on its first tick).
+    pub game_thread: bool,
 }
+
+/// Largest span of an entity we touch, starting at its `C_BaseEntity`
+/// pointer. Every dereference below is checked against the process mapping
+/// first: game pointers can be stale or follow a layout that changed with an
+/// update, and a bad one must be skipped instead of faulting the game.
+const ENTITY_READ_SPAN: usize = 0x1800;
 
 fn add(base: usize, offset: i32) -> Option<usize> {
     let address = base as i64 + offset as i64;
@@ -76,13 +90,25 @@ fn add(base: usize, offset: i32) -> Option<usize> {
 }
 
 impl<'offsets> Game<'offsets> {
+    /// True when `[address, address + len)` is mapped readable.
+    fn readable(&self, address: usize, len: usize) -> bool {
+        platform::contains_readable(&platform::readable_ranges(), address, len)
+    }
+
     pub unsafe fn curtime(&self) -> Option<f32> {
         let global_vars = platform::read_ptr(self.offsets.global_vars)?;
-        platform::read::<f32>(global_vars + cs2::GLOBAL_VARS_CURTIME)
+        let address = global_vars + cs2::GLOBAL_VARS_CURTIME;
+        if !self.readable(address, std::mem::size_of::<f32>()) {
+            return None;
+        }
+        platform::read::<f32>(address)
     }
 
     pub unsafe fn view_matrix(&self) -> Option<Matrix> {
         let matrix = platform::read_ptr(self.offsets.world_to_projection)?;
+        if !self.readable(matrix, std::mem::size_of::<Matrix>()) {
+            return None;
+        }
         platform::read::<Matrix>(matrix)
     }
 
@@ -113,8 +139,21 @@ impl<'offsets> Game<'offsets> {
         }
 
         let list = self.entity_list()?;
+        let readable = platform::readable_ranges();
+        if !platform::contains_readable(
+            &readable,
+            list,
+            cs2::ENTITY_CHUNKS * std::mem::size_of::<usize>(),
+        ) {
+            return None;
+        }
+
         let chunk = platform::read::<usize>(list + chunk_index * std::mem::size_of::<usize>())?;
-        if chunk == 0 {
+        if !platform::contains_readable(
+            &readable,
+            chunk,
+            cs2::IDENTITIES_PER_CHUNK * cs2::ENTITY_IDENTITY_SIZE,
+        ) {
             return None;
         }
 
@@ -124,7 +163,11 @@ impl<'offsets> Game<'offsets> {
             return None;
         }
 
-        platform::read_ptr(identity + cs2::IDENTITY_ENTITY)
+        let entity = platform::read_ptr(identity + cs2::IDENTITY_ENTITY)?;
+        if !platform::contains_readable(&readable, entity, ENTITY_READ_SPAN) {
+            return None;
+        }
+        Some(entity)
     }
 
     pub unsafe fn local_pawn(&self) -> Option<usize> {
@@ -134,17 +177,22 @@ impl<'offsets> Game<'offsets> {
     }
 
     unsafe fn abs_origin(&self, entity: usize) -> Option<Vec3> {
-        if self.offsets.abs_origin == 0 {
+        if self.offsets.abs_origin == 0 || !self.game_thread {
             return None;
         }
         let get_abs_origin: unsafe extern "C" fn(usize) -> *const Vec3 =
             std::mem::transmute(self.offsets.abs_origin);
-        let position = get_abs_origin(entity);
-        if position.is_null() {
-            None
-        } else {
-            Some(*position)
+        let position = get_abs_origin(entity) as usize;
+        // The helper returns `&scene_node->m_vecAbsOrigin`; validate it before
+        // dereferencing, a stale entity would otherwise fault the game.
+        if !platform::contains_readable(
+            &platform::readable_ranges(),
+            position,
+            std::mem::size_of::<Vec3>(),
+        ) {
+            return None;
         }
+        Some(std::ptr::read_unaligned(position as *const Vec3))
     }
 
     unsafe fn player_color_index(&self, pawn: usize) -> Option<u8> {
@@ -164,6 +212,9 @@ impl<'offsets> Game<'offsets> {
 
     unsafe fn bomb(&self) -> Option<Bomb> {
         let c4 = platform::read_ptr(self.offsets.planted_c4)?;
+        if !platform::contains_readable(&platform::readable_ranges(), c4, ENTITY_READ_SPAN) {
+            return None;
+        }
 
         let ticking = platform::read::<u8>(add(c4, self.offsets.bomb_ticking)?)? != 0;
         let blow_time = platform::read::<f32>(add(c4, self.offsets.bomb_blow_time)?)?;
@@ -185,6 +236,9 @@ impl<'offsets> Game<'offsets> {
     }
 
     unsafe fn carried_c4(&self, pawn: usize, curtime: f32) -> Option<CarriedC4> {
+        if self.offsets.active_weapon == 0 {
+            return None;
+        }
         let weapon_services = platform::read_ptr(add(pawn, self.offsets.weapon_services)?)?;
         let handle = platform::read::<u32>(add(weapon_services, self.offsets.active_weapon)?)?;
         let weapon = self.entity_from_handle(handle)?;
@@ -212,11 +266,27 @@ impl<'offsets> Game<'offsets> {
         let Some(list) = self.entity_list() else {
             return players;
         };
+        let readable = platform::readable_ranges();
+        if !platform::contains_readable(
+            &readable,
+            list,
+            cs2::ENTITY_CHUNKS * std::mem::size_of::<usize>(),
+        ) {
+            return players;
+        }
 
         for chunk_index in 0..cs2::ENTITY_CHUNKS {
             let chunk =
                 match platform::read::<usize>(list + chunk_index * std::mem::size_of::<usize>()) {
-                    Some(chunk) if chunk != 0 => chunk,
+                    Some(chunk)
+                        if platform::contains_readable(
+                            &readable,
+                            chunk,
+                            cs2::IDENTITIES_PER_CHUNK * cs2::ENTITY_IDENTITY_SIZE,
+                        ) =>
+                    {
+                        chunk
+                    }
                     _ => continue,
                 };
 
@@ -225,6 +295,9 @@ impl<'offsets> Game<'offsets> {
                 let Some(entity) = platform::read_ptr(identity + cs2::IDENTITY_ENTITY) else {
                     continue;
                 };
+                if !platform::contains_readable(&readable, entity, ENTITY_READ_SPAN) {
+                    continue;
+                }
                 let Some(handle) = platform::read::<u32>(identity + cs2::IDENTITY_HANDLE) else {
                     continue;
                 };
@@ -259,7 +332,11 @@ impl<'offsets> Game<'offsets> {
                     entity,
                     health,
                     team,
-                    position: self.abs_origin(entity),
+                    position: if self.game_thread {
+                        self.abs_origin(entity)
+                    } else {
+                        None
+                    },
                     is_local: local_pawn == Some(entity),
                     is_enemy: local_team.map(|local_team| local_team != team),
                     player_color_index: self.player_color_index(entity),
@@ -275,13 +352,14 @@ impl<'offsets> Game<'offsets> {
         let local_pawn = self.local_pawn();
         let local_team =
             local_pawn.and_then(|pawn| platform::read::<u8>(add(pawn, self.offsets.team)?));
+        let players = self.players(local_pawn);
 
         Snapshot {
             curtime,
-            in_game: local_pawn.is_some() && curtime > 0.0,
+            in_game: curtime > 0.0 && (local_pawn.is_some() || !players.is_empty()),
             local_pawn,
             local_team,
-            players: self.players(local_pawn),
+            players,
             bomb: self.bomb(),
             carried_c4: local_pawn.and_then(|pawn| self.carried_c4(pawn, curtime)),
             view_matrix: self.view_matrix(),

@@ -1,0 +1,18 @@
+[package]
+name = "osiris-dumper"
+version = "0.1.0"
+edition = "2021"
+description = "Waits for CS2, scans libclient.so signatures and dumps offsets for the main crate"
+license = "MIT"
+
+[[bin]]
+name = "osiris-dumper"
+path = "src/main.rs"
+
+[dependencies]
+osiris = { path = ".." }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1

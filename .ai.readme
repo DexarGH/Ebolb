@@ -2,39 +2,38 @@
 
 Read this before changing anything. It is the compressed state of the rewrite.
 
-## Verified state (2026-11-29)
+## Verified state (2026-11-30)
 
-- `cargo test` → **35/35 pass**.
+- `cargo test` → **46/46 pass**.
 - `cargo build --release` → `.so` + `osiris-diag` built on Linux.
-- `cargo check --target x86_64-pc-windows-gnu` → passes (type-check only).
 - CLI smoke test: `OSIRIS_DIAG=1 osiris-diag --self --module libc.so.6`
    prints 23 signatures, JSON parses, exit code 2 (patterns absent in libc).
-- Windows runtime and actual in-game behavior are **not tested**.
-- CI: `.github/workflows/rust.yml` (Linux test+build, Windows MSVC check).
+- The game's ImGui is dead code in this build: `ImGui::Render` was never called
+  (checked in-game). The menu is its own X11 window, see "Overlay status".
+- CI: `.github/workflows/rust.yml` (Linux test+build only).
 
+Linux-only crate: non-Linux targets fail with a `compile_error!` in `lib.rs`.
 Rerun `cargo test` after touching `pattern`, `cs2`, `config`, `game`,
-`features`, `hooks`, `render_hook`, `overlay` or `platform`. For Windows-only
-edits also run the cross `cargo check`.
+`features`, `hooks`, `render_hook`, `overlay` or `platform`.
 
 ## Module map
 
 ```
 src/lib.rs          crate root; modules; #![allow(dead_code)] is intentional
+build.rs            parses dumper/offsets.txt ($OSIRIS_OFFSETS) into
+                    OUT_DIR/offsets.rs: DUMP_SOURCE + DUMPED table
 src/build.rs        names/constants: OSIRIS_DIR_NAME, CONFIG_FILE_NAME, TICK_HZ,
-                    CLIENT_MODULE ("libclient.so" / "client.dll"), VERSION
-src/entry.rs        Linux .init_array constructor; Windows DllMain export.
-                    Gated with `not(test)`; skipped in osiris-diag (exe name or
-                    OSIRIS_DIAG env var).
+                    CLIENT_MODULE ("libclient.so"), VERSION
+src/entry.rs        .init_array constructor. Gated with `not(test)`; skipped in
+                    osiris-diag (exe name or OSIRIS_DIAG env var).
 src/runtime.rs      startup thread + Shared state + on_game_frame() + fallback
 src/render_hook.rs  VMT hook on CViewRender::OnRenderStart (index 4)
 src/platform/mod.rs Module/Segment/Protection/Process; read/write/protect
 src/platform/linux.rs   /proc/self/maps, mprotect, /proc/<pid>/mem (FileExt)
-src/platform/windows.rs kernel32/psapi: modules, VirtualQueryEx,
-                        OpenProcess/ReadProcessMemory
 src/pattern/mod.rs  Pattern, find/count, MemSegment, scan_segments, SpecScan,
                     PatternSpec, Resolved, ScanResult
 src/cs2/mod.rs      constants, Offsets (23 signatures), SPECS, Diagnostics
-src/cs2/patterns.rs signatures, split by cfg(target_os)/cfg(windows)
+src/cs2/patterns.rs Linux signatures
 src/game/mod.rs     Game<'offsets>, entity list/handles, players, bomb, C4
 src/game/w2s.rs     clip_space + world_to_screen (pure math)
 src/config/mod.rs   Config, GlowSettings, GlowColorMode, ConfigStore
@@ -42,8 +41,14 @@ src/features/mod.rs Frame + Feature trait + default_features()
 src/features/glow.rs ModelGlow/OutlineGlow decision + color layer
 src/hooks.rs        VmtHook (copy table; hook/install/uninstall)
 src/overlay.rs      Renderer, NullRenderer, DrawList, OverlayRenderer
+src/ingame_ui.rs    menu host: X11 window thread + INSERT detection (X11 + SDL)
+src/ui/mod.rs       status/pending config/status helpers
+src/ui/x11.rs       dlopen libX11, override-redirect window, input grabs
+src/ui/draw.rs      software rasterizer + Surface trait
+src/ui/font.rs      embedded bitmap font (ASCII + Cyrillic)
+src/ui/menu.rs      immediate-mode layout, all config bindings
 src/logging.rs      file logger, OSIRIS_LOG level override
-src/paths.rs        ~/OsirisCS2 (Linux), %APPDATA%\OsirisCS2 (Windows)
+src/paths.rs        ~/OsirisCS2
 src/bin/osiris-diag.rs read-only signature report for a PID
 ```
 
@@ -67,7 +72,21 @@ src/bin/osiris-diag.rs read-only signature report for a PID
    60 Hz) → `Shared::tick()` → original `OnRenderStart`.
    Fallback mode: the startup thread calls `Shared::tick()` at 60 Hz itself.
 8. `Shared::tick`: config reload → `Game::snapshot()` → all features →
-   `Renderer::render(&Frame)`.
+   `Renderer::render(&Frame)`; `OverlayRenderer` publishes its `DrawList`.
+9. Every 2 s the runtime calls `ingame_ui::start()`: a dedicated thread opens
+   an override-redirect X11 window (780x700, `ui/x11.rs`) and rasterizes
+   `ui::menu::Menu` with `ui::draw::Canvas`. The menu edits the same config
+   file, saves it, and hands a copy back through `ui::take_pending_config()`;
+   the runtime applies it on the next tick. `OSIRIS_NO_UI=1` disables it.
+   INSERT is edge-detected from two sources: SDL's physical keyboard state
+   (`SDL_GetKeyboardState`, SDL3 then SDL2, resolved lazily) and the passive X11
+   grab on the root window. SDL is primary — CS2 keeps the keyboard, and under a
+   Wayland session XWayland never sees keys the game owns. Both feed one toggle
+   per loop pass, so a press is never applied twice (`Hotkey::sync`).
+   Never poll the key with `XQueryKeymap`/a second `XOpenDisplay` from the render
+   thread: that stalled CS2 at injection. The menu has its own thread.
+   `GRAB_MODE_ASYNC` in `ui/x11.rs` must stay `1` — `0` is `GrabModeSync`
+   and freezes all further pointer/keyboard events.
 
 `runtime::start()` is latched by `STARTED`; `stop()` cannot be followed by a
 restart in the same process and does not join the thread. Shutdown sets
@@ -94,6 +113,37 @@ they are absent.
 `SpecEntry`, `Offsets` field, resolve call, diagnostics table, optional
 consumer.
 
+## Offsets dump (build-time)
+
+`dumper/` is a **separate package** (not a workspace member) depending on the
+`osiris` rlib. `osiris-dumper` waits for a process whose `/proc/<pid>/comm` is
+`cs2`, attaches read-only, waits for `libclient.so`, runs `Diagnostics::collect`
+over every `SPECS` entry and writes `dumper/offsets.txt`.
+
+Dump format: non-comment lines are `<name> <kind> <value>`; `kind` is
+`address` (value is an RVA from the module base, so ASLR-safe), `offset`
+(raw struct field) or `imgui_address` (RVA from the `libscenesystem.so` base).
+Comments carry the signature table and pattern bytes.
+
+The same run also scans `cs2::imgui::SPECS` against `libscenesystem.so`
+(`Diagnostics::collect_with`, not `collect`) and writes six `imgui_address`
+lines. `build.rs` puts them into `IMGUI_DUMPED`, and
+`ingame_ui.rs` resolves `base + imgui::rva(name, fallback)` once in `start()`.
+The constants there are the fallback for dumps without that section. The
+`AddRect` RVA is `0x6b1dd0`; `0x6b2dd0` (used earlier) is the middle of an
+unrelated vector helper and hung the game. `AddRect`'s ABI is
+`(this, p_min, p_max, col, rounding, flags, thickness)`.
+
+`build.rs` embeds the file; `Offsets::from_dump(base)` builds a complete
+`Offsets` (optional entries may be absent -> 0) and `Offsets::resolve` uses it
+before falling back to `Offsets::scan`. `Offsets::scan` is the old resolve
+body. A missing/incomplete file logs a cargo warning and leaves `DUMPED`
+empty. Re-run the dumper + rebuild after a game update.
+
+`entry.rs::diagnostic_process` also skips `osiris-dumper*` by exe stem, so the
+dumper never starts the game runtime. Dumper target dir is `/dumper/target/`
+(gitignored).
+
 ## Diagnostics
 
 `pattern::scan_segments(&[MemSegment], &spec, read_ptr)` scans all segments,
@@ -103,10 +153,8 @@ counts matches and resolves the first. `SpecScan { matches, resolved, error }`.
 
 `osiris-diag` attaches read-only to a PID:
 
-- Linux: `/proc/<pid>/maps` for modules, `/proc/<pid>/mem` via `FileExt::read_at`.
+- Uses `/proc/<pid>/maps` for modules, `/proc/<pid>/mem` via `FileExt::read_at`.
   Requires same user and ptrace permission (`kernel.yama.ptrace_scope`).
-- Windows: `OpenProcess(PROCESS_QUERY_INFORMATION|PROCESS_VM_READ)`,
-  `EnumProcessModulesEx`, `ReadProcessMemory`, `VirtualQueryEx`.
 - Copies each readable module segment into memory once, then scans with the
   same `MemSegment` logic as the in-process runtime.
 - Exit codes: 0 complete, 2 missing, 1 usage/IO/module error.
@@ -148,36 +196,66 @@ need entity-class classification, which is not ported.
 ## Render hook
 
 - `CViewRender` instance comes from the `view_render` global.
-- Vtable index 4 (`OnRenderStart`), 16-entry copied table via `VmtHook`.
-- The hook object is **leaked** (`mem::forget`) so the replacement table stays
-  alive; there is no uninstall. The runtime installs a new one when the
-  instance pointer changes (map load/reconnect).
-- `ORIGINAL` is a single global atomic. A second install overwrites it, so an
-  old, still-live object would chain the new original. In practice the old
-  object is gone; do not install two hooks concurrently.
-- Installation happens from the startup thread; writing the vtable pointer is
-  atomic on x86 but ideally this should run on the game thread.
+- Vtable index 4 (`OnRenderStart`). The entry is patched **in place**: the
+  `.data.rel.ro` page is made writable for one 8-byte store (`platform::protect`)
+  and restored to read-only. The object keeps its real vtable, so every other
+  virtual method still works.
+- Do **not** swap the object's vtable for a copied table. That was the old
+  design (16 entries) and it crashed the game with `segfault at 0 ip 0`:
+  `libclient+0x19a0410` does `call *0xa0(%rax)` (index 20) on the same object,
+  which read past our 128-byte copy and jumped to NULL. A core dump shows
+  `$rax` = the copy, `$rdi` = `[view_render]`, `$rip` = 0. Any fixed-size copy
+  is wrong; the real table is longer than 16 entries.
+- `ORIGINAL` is a single global atomic; it holds the real `OnRenderStart`
+  read from the table before patching. Re-installing on an already patched
+  entry is a no-op (`original == replacement`), which is what happens when a new
+  instance reuses the same vtable after a map load.
+- Installation happens from the startup thread; the entry write is atomic on
+  x86 (single aligned store).
 - The trampoline updates features *before* calling the original so glow/ESP see
   the current frame.
 - If `view_render` is missing or the install fails, polling mode remains.
 
-## ImGui / overlay status
+## Overlay status
 
 `overlay.rs` defines `Renderer: Send` and produces backend-neutral
 `DrawCommand::{Rectangle, Text}` in `OverlayRenderer::draw_list`. The runtime
-uses `OverlayRenderer`; nothing is displayed.
+uses `OverlayRenderer`; it publishes the latest list through
+`overlay::publish_draw_list()`.
 
-A real Dear ImGui backend still requires:
+Nothing consumes the list yet; it is kept for a future in-game backend.
 
-1. a graphics-API hook (Vulkan `vkQueuePresentKHR` on Linux; D3D11/Vulkan on
-   Windows) and access to the game's device/swap chain;
-2. descriptor/render-pass setup for ImGui, plus input handling;
-3. driving ImGui from `on_game_frame` on the render thread.
+The menu does **not** use the game's ImGui. Verified live: `ImGui::Render`
+(`libscenesystem.so` vaddr `0x661b00`) is only reachable from the
+`CImGuiWrapper` tool path and the game called it **zero times** in 20 s
+(`in-game ImGui: Render hook installed but never called yet`). CS2 draws with
+Vulkan only (`librendersystemvulkan.so`, no GL module) and Panorama owns the
+UI, so there is no draw list an injected library can append to. The menu is its
+own X11 window (`ingame_ui.rs`), drawn by the software rasterizer.
 
-Do not add a `imgui` crate dependency until that backend exists: it would
-require a C++ toolchain for the Windows cross-check and would still not draw
-anything. Keep features free of window/backend types; map `DrawList` to ImGui
-in the backend.
+The dump section (`imgui_address`, `src/cs2/imgui.rs`, `IMGUI_DUMPED`) stays as
+reference data — the offsets are correct — but nothing patches
+`libscenesystem.so` anymore. Restoring in-game drawing needs a Vulkan
+`vkQueuePresentKHR` hook or the engine's `CSceneViewDebugOverlays` API.
+
+Reference addresses, verified against this build (unused at runtime):
+
+- `GImGui` global: `0xaf2110`;
+- `GetForegroundDrawList`: `0x62bbc0`;
+- `ImDrawList::AddRect`: `0x6b1dd0` (custom internal ABI: draw list,
+  `p_min` pointer, color, flags, `p_max` by value, thickness). There is no
+  separate filled-rect entry point wired up; `IngameCanvas::fill_rect_f32`
+  fills by stroking with a thickness close to the short side and insetting
+  the path by half of it. Rounded corners are therefore not supported here.
+- `ImDrawList::AddText`: `0x6c4390`;
+- `ImGui::IsKeyPressed`: `0x632600`;
+- font/font size: `GImGui+0x12d0` / `GImGui+0x12e0`;
+- `ImGuiIO`: `GImGui+0x28`; mouse position `+0xd8`, buttons `+0xe0`,
+  `WantCaptureMouse` `+0xa8`, `WantCaptureKeyboard` `+0xa9`,
+  `MouseDrawCursor` `+0x50`.
+
+Do not add an `imgui` crate dependency for a window backend: the menu is
+rasterized in-process. Keep features free of window/backend types.
 
 ## Config schema
 
@@ -207,17 +285,36 @@ reported once. Reload is mtime-based (no watcher). Save is temp file + rename.
 
 - Game-thread mode is safe by construction; polling mode is not. Pointers
   (planted C4, entity chunks, weapon services) can be freed between reads.
-- Entity iteration assumes chunk memory is valid; `platform::is_readable` is
-  not used in the hot loop (it re-parses maps on Linux).
+- Every pointer read out of game data is validated with
+  `platform::contains_readable(&platform::readable_ranges(), ...)` before it is
+  dereferenced. `readable_ranges()` caches `/proc/self/maps` for one second, so
+  this is cheap enough for the 60 Hz loop. Do not drop these checks: a single
+  bad identity pointer raised SIGSEGV in the game, which then wrote a multi-GB
+  core dump for minutes and looked like a dead freeze.
+- `CEntityIdentity` layout is confirmed from the game's own handle resolver:
+  `index = handle & 0x7FFF`, chunk `= index >> 9` masked by `0x3F` (64 chunks),
+  identity stride `0x70`, entity pointer at `+0x0`, handle (u32) at `+0x10`.
+  The handle itself is a 16-bit value at controller `+0xc8`.
 - `abs_origin` is a scanned function pointer called as
   `extern "C" fn(usize) -> *const Vec3`; it must live inside the client module.
-- On Windows the whole module image is one segment for in-process scanning;
-  a gap inside `SizeOfImage` would fault. Remote scanning uses `VirtualQueryEx`
-  and is fine.
+  It is `C_BaseEntity::GetAbsOrigin`-like: it reads `m_CBodyComponent` at
+  `+0x4a0` and may call into the engine to refresh the scene node. **Never call
+  it (or any other game function) from the polling thread** — `Game::game_thread`
+  is false there and `players()` then reports `position: None`. Calling it from
+  the polling thread froze CS2 on the first tick: `~/OsirisCS2/osiris.log`
+  ended ~0.2 s after `runtime started`, before the ImGui detour had ever been
+  entered (`DETOUR_ENTRIES == 0`) and before the `CViewRender` hook installed.
 - Release uses `panic = "abort"`: a panic kills the game. Avoid `unwrap` in
   runtime paths.
+- A SIGSEGV in `libosiris.so` does not "hang" the game: CS2 then dumps core
+  (`CoreDumping: 1`, all threads in `do_exit`). Check `coredumpctl list` /
+  `journalctl -k | grep segfault` before blaming the render hook.
 - The render hook runs arbitrary feature code on the render thread; keep ticks
   short and never block on IO except the config mtime check.
+- Only the game thread may call game functions. The polling tick is read-only:
+  it builds the snapshot without positions. The render hook is therefore
+  attempted on the first loop iteration, not after 2 s, so in-game positions
+  appear immediately.
 
 ## Tests (what they cover)
 
@@ -235,7 +332,7 @@ reported once. Reload is mtime-based (no watcher). Save is temp file + rename.
 - `overlay`: empty frame, ESP box, timer/alert text.
 - `platform::linux`: attaches to self, reads its own ELF magic.
 
-Nothing tests real game memory, the Windows runtime, or the glow application.
+Nothing tests real game memory or the glow application.
 
 ## Gotchas
 
@@ -256,4 +353,4 @@ Nothing tests real game memory, the Windows runtime, or the glow application.
 Model/outline glow for non-player entities, glow application (scene objects),
 ImGui/overlay rendering, entity class lookup/names, ConVars, client mode hooks,
 inline hooks, SDL PeepEvents, DefusingAlert, PostRoundTimer, KillfeedPreserver,
-PlayerInfoInWorld, SniperRifles, Windows syscall/CRT layer, custom allocator.
+PlayerInfoInWorld, SniperRifles, custom allocator.

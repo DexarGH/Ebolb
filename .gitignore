@@ -334,3 +334,4 @@ ASALocalRun/
 .localhistory/
 # Rust build output
 /target/
+/dumper/target/

@@ -4,8 +4,8 @@
 //! raw pointers into our own address space plus the OS helpers needed to find
 //! modules and change page protections.
 //!
-//! The module is split into `linux.rs` / `windows.rs`; everything else uses
-//! the small API below.
+//! `linux.rs` implements the OS-specific part; everything else uses the small
+//! API below.
 
 use std::path::{Path, PathBuf};
 
@@ -13,11 +13,6 @@ use std::path::{Path, PathBuf};
 mod linux;
 #[cfg(target_os = "linux")]
 use linux as imp;
-
-#[cfg(windows)]
-mod windows;
-#[cfg(windows)]
-use windows as imp;
 
 /// Requested page protection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -132,7 +127,7 @@ impl Process {
     }
 }
 
-/// Finds a module by file name (`libclient.so`, `client.dll`, ...).
+/// Finds a module by file name (`libclient.so`, ...).
 pub fn find_module(name: &str) -> Option<Module> {
     imp::find_module(name)
 }
@@ -140,6 +135,45 @@ pub fn find_module(name: &str) -> Option<Module> {
 /// Checks that `[address, address + len)` is mapped readable.
 pub fn is_readable(address: usize, len: usize) -> bool {
     imp::is_readable(address, len)
+}
+
+/// Cached snapshot of the readable mappings (refreshed once per second).
+///
+/// Pointers read out of game structures can be stale, or come from a layout
+/// that changed with a game update. Validating them against this snapshot
+/// before dereferencing is what keeps a wrong pointer from raising SIGSEGV in
+/// the game process.
+pub fn readable_ranges() -> Vec<(usize, usize)> {
+    static CACHE: std::sync::Mutex<Option<(std::time::Instant, Vec<(usize, usize)>)>> =
+        std::sync::Mutex::new(None);
+
+    let mut guard = CACHE.lock().unwrap_or_else(|error| error.into_inner());
+    if let Some((at, ranges)) = guard.as_ref() {
+        if at.elapsed() < std::time::Duration::from_secs(1) {
+            return ranges.clone();
+        }
+    }
+
+    let ranges = imp::readable_ranges().unwrap_or_default();
+    *guard = Some((std::time::Instant::now(), ranges.clone()));
+    ranges
+}
+
+/// True when `[address, address + len)` is inside one readable range.
+/// `ranges` must be sorted and non-overlapping, as returned by
+/// [`readable_ranges`].
+pub fn contains_readable(ranges: &[(usize, usize)], address: usize, len: usize) -> bool {
+    let Some(end) = address.checked_add(len) else {
+        return false;
+    };
+    if address == 0 {
+        return false;
+    }
+    let index = ranges.partition_point(|(start, _)| *start <= address);
+    if index == 0 {
+        return false;
+    }
+    ranges[index - 1].1 >= end
 }
 
 pub fn page_size() -> usize {
@@ -172,4 +206,9 @@ pub unsafe fn write<T: Copy>(address: usize, value: T) -> bool {
 /// Changes page protection of the range covering `address..address + len`.
 pub unsafe fn protect(address: usize, len: usize, protection: Protection) -> bool {
     imp::protect(address, len, protection)
+}
+
+/// Anonymous RWX allocation for a small code trampoline.
+pub fn alloc_executable(len: usize) -> Option<usize> {
+    imp::alloc_executable(len)
 }
