@@ -8,15 +8,15 @@ use super::font::{self, GLYPH_BYTES, GLYPH_H, GLYPH_W};
 
 pub type Color = [u8; 3];
 
-pub const WINDOW_BG: Color = [15, 23, 42];
-pub const SURFACE: Color = [30, 41, 59];
-pub const SURFACE_HOVER: Color = [38, 51, 70];
-pub const SURFACE_ACTIVE: Color = [46, 61, 82];
-pub const BORDER: Color = [51, 65, 85];
+pub const WINDOW_BG: Color = [9, 9, 13];
+pub const SURFACE: Color = [24, 24, 34];
+pub const SURFACE_HOVER: Color = [32, 32, 46];
+pub const SURFACE_ACTIVE: Color = [139, 92, 246];
+pub const BORDER: Color = [40, 40, 55];
 pub const TEXT: Color = [226, 232, 240];
-pub const MUTED: Color = [148, 163, 184];
-pub const ACCENT: Color = [56, 189, 248];
-pub const TITLE_BG: Color = [11, 18, 32];
+pub const MUTED: Color = [107, 114, 128];
+pub const ACCENT: Color = [168, 85, 247];
+pub const TITLE_BG: Color = [12, 12, 17];
 pub const SUCCESS: Color = [74, 222, 128];
 
 /// Drawing primitives shared by the software canvas and the in-game ImGui

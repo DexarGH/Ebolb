@@ -389,6 +389,7 @@ const CURRENT_TIME: c_ulong = 0;
 const REVERT_TO_PARENT: c_int = 2;
 const Z_PIXMAP: c_int = 2;
 const PROP_MODE_REPLACE: c_int = 0;
+const PROP_MODE_APPEND: c_int = 1;
 const ATOM: c_ulong = 4;
 const XC_LEFT_PTR: c_uint = 68;
 
@@ -523,6 +524,20 @@ impl Window {
                     ATOM,
                     32,
                     PROP_MODE_REPLACE,
+                    values.as_ptr() as *const u8,
+                    1,
+                );
+            }
+            let skip_taskbar = (lib.intern_atom)(display, c"_NET_WM_STATE_SKIP_TASKBAR".as_ptr(), 0);
+            if state != 0 && skip_taskbar != 0 {
+                let values = [skip_taskbar];
+                (lib.change_property)(
+                    display,
+                    window,
+                    state,
+                    ATOM,
+                    32,
+                    PROP_MODE_APPEND,
                     values.as_ptr() as *const u8,
                     1,
                 );
