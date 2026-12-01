@@ -33,7 +33,7 @@ Developed by such legends as:
     *   **Big Pickle** — Основной кодер
 *   **FreeBuff**
     *   **DeepSeek v4.1 flash** - Перепись на rust + доп кодер
-    *   **Beam 1.0 (Freebuff)** - порт нового UI-меню из `overlay_menu.html` в софт-растеризатор (табы Combat/Visuals/Misc/Config, карточки, открепляемые окна настроек)
+    *   **Beam 1.0** - порт UI-меню
 
 **0% selfcode, 100% vibecode.**
 
