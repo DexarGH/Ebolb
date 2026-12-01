@@ -7,11 +7,13 @@
 mod bomb_timer;
 mod esp;
 mod glow;
+mod glow_boxes;
 mod plant_alert;
 
 pub use bomb_timer::BombTimer;
 pub use esp::Esp;
 pub use glow::{hsb_to_rgb, GlowColor, GlowStyle, GlowTarget, ModelGlow, OutlineGlow};
+pub use glow_boxes::GlowBoxes;
 pub use plant_alert::BombPlantAlert;
 
 use crate::config::Config;
@@ -45,6 +47,17 @@ pub struct PlayerBox {
     pub is_local: bool,
 }
 
+/// Screen-space outline for a glowing player (model/outline glow substitute).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScreenGlow {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub color: [u8; 4],
+    pub thickness: f32,
+}
+
 /// Everything a renderer needs for one frame.
 #[derive(Clone, Debug, Default)]
 pub struct Frame {
@@ -53,6 +66,7 @@ pub struct Frame {
     pub player_boxes: Vec<PlayerBox>,
     pub model_glow: Vec<GlowTarget>,
     pub outline_glow: Vec<GlowTarget>,
+    pub screen_glow: Vec<ScreenGlow>,
 }
 
 impl Frame {
@@ -62,6 +76,7 @@ impl Frame {
         self.player_boxes.clear();
         self.model_glow.clear();
         self.outline_glow.clear();
+        self.screen_glow.clear();
     }
 }
 
@@ -78,6 +93,7 @@ pub fn default_features() -> Vec<Box<dyn Feature>> {
         Box::new(Esp::default()),
         Box::new(ModelGlow::default()),
         Box::new(OutlineGlow::default()),
+        Box::new(GlowBoxes::default()),
     ]
 }
 

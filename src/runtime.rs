@@ -48,8 +48,13 @@ struct Shared {
     frame: Frame,
     last_tick: Instant,
     last_status_log: Instant,
+    last_entity_log: Instant,
     /// True once the game-thread hook is responsible for ticking.
     hooked: bool,
+    /// When the current hook went in. The stall check needs it: the polling
+    /// tick does not touch `last_tick`, so without this the hook was marked
+    /// stalled on the very iteration that installed it and never ticked at all.
+    hook_installed_at: Instant,
     ticks: u64,
     /// One-shot: logs the first tick that ran on the game thread.
     logged_game_tick: bool,
@@ -59,8 +64,8 @@ impl Shared {
     /// One feature tick.
     ///
     /// `game_thread` is false for the polling fallback: that thread must not
-    /// call game functions (see [`Game::game_thread`]), so positions are
-    /// skipped until the render hook takes over.
+    /// call game functions (see [`Game::game_thread`]); positions are read
+    /// straight from memory there.
     fn tick(&mut self, game_thread: bool) {
         if let Some(config) = ui::take_pending_config() {
             self.config.replace(config);
@@ -112,6 +117,14 @@ impl Shared {
                 .map(|alert| alert.seconds_to_arming_end),
             ticks: self.ticks,
         });
+
+        if snapshot.players.is_empty()
+            && logging::enabled(logging::Level::Debug)
+            && self.last_entity_log.elapsed() >= Duration::from_secs(5)
+        {
+            self.last_entity_log = Instant::now();
+            logging::debug(format!("entity walk: {}", unsafe { game.entity_walk_report() }));
+        }
 
         if self.last_status_log.elapsed() >= Duration::from_secs(10) {
             logging::debug(format!(
@@ -288,6 +301,7 @@ fn run() {
     // signatures. Start it now so INSERT works while offsets are still being
     // resolved (and even if a non-essential signature never resolves).
     ingame_ui::start(paths::config_file());
+    crate::overlay_window::start();
 
     let (offsets, from_dump) = match Offsets::from_dump(client.base()) {
         Some(offsets) => {
@@ -338,7 +352,9 @@ fn run() {
         frame: Frame::default(),
         last_tick: Instant::now(),
         last_status_log: Instant::now(),
+        last_entity_log: Instant::now(),
         hooked: false,
+        hook_installed_at: Instant::now(),
         ticks: 0,
         logged_game_tick: false,
     };
@@ -361,7 +377,7 @@ fn run() {
         build::TICK_HZ
     ));
     logging::info(
-        "polling fallback is read-only (no C_BaseEntity calls); positions need the render hook",
+        "polling fallback is read-only (no C_BaseEntity calls); positions are read from memory",
     );
 
     loop {
@@ -387,7 +403,11 @@ fn run() {
                 if instance != hook_instance && unsafe { render_hook::install(offsets.view_render) }
                 {
                     hook_instance = instance;
-                    with_shared(|shared| shared.hooked = true);
+                    with_shared(|shared| {
+                        shared.hooked = true;
+                        shared.hook_installed_at = Instant::now();
+                        shared.last_tick = Instant::now();
+                    });
                     logging::info(format!(
                         "render hook installed at {instance:#x}; ticking on the game thread"
                     ));
@@ -406,15 +426,21 @@ fn run() {
         {
             let mut guard = SHARED.lock().unwrap_or_else(|error| error.into_inner());
             if let Some(shared) = guard.as_mut() {
-                if shared.hooked && shared.last_tick.elapsed() > Duration::from_secs(2) {
+                // Only consider the hook stalled once it has had a chance to
+                // run: the polling tick does not advance `last_tick`.
+                if shared.hooked
+                    && shared.hook_installed_at.elapsed() > Duration::from_secs(2)
+                    && shared.last_tick.elapsed() > Duration::from_secs(2)
+                {
                     shared.hooked = false;
                     stalled = true;
                 }
                 hooked = shared.hooked;
-                if !hooked {
-                    // Polling fallback: read-only, no game functions.
-                    shared.tick(false);
-                }
+                // Tick on every iteration even while the hook is installed:
+                // the polling tick only reads memory now, and a hook that never
+                // fires must not freeze the features for the stall window
+                // (that left the ESP/glow drawing a 2 s old frame every cycle).
+                shared.tick(false);
             }
         }
         if stalled {

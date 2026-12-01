@@ -104,12 +104,19 @@ impl<'offsets> Game<'offsets> {
         platform::read::<f32>(address)
     }
 
+    /// Current world-to-projection matrix.
+    ///
+    /// The scanned global holds the `Matrix` **inline**: the engine's own
+    /// world-to-screen reads `m[0][0..3]`, `m[1][0..3]`, ... straight from that
+    /// address, and a getter simply returns `&global`. Dereferencing it as a
+    /// pointer (the previous code) produced an unreadable address, so the
+    /// matrix was always `None` and nothing could be projected.
     pub unsafe fn view_matrix(&self) -> Option<Matrix> {
-        let matrix = platform::read_ptr(self.offsets.world_to_projection)?;
-        if !self.readable(matrix, std::mem::size_of::<Matrix>()) {
+        let address = self.offsets.world_to_projection;
+        if !self.readable(address, std::mem::size_of::<Matrix>()) {
             return None;
         }
-        platform::read::<Matrix>(matrix)
+        platform::read::<Matrix>(address)
     }
 
     pub unsafe fn local_controller(&self) -> Option<usize> {
@@ -120,9 +127,16 @@ impl<'offsets> Game<'offsets> {
         platform::read_ptr(self.offsets.entity_system)
     }
 
+    /// Address of the chunk table (`CEntityIdentity* chunks[64]`).
+    ///
+    /// `CGameEntitySystem` keeps the table **inline** at `entity_list` (the
+    /// constructor stores its vtable at `+0` and zeroes 64 chunk pointers
+    /// starting at `+0x10` with `rep stos`), so this is `system + offset` and
+    /// not a pointer dereference. Treating the field as a pointer read
+    /// `chunks[0]` as if it were the list object and made every lookup fail.
     pub unsafe fn entity_list(&self) -> Option<usize> {
         let system = self.entity_system()?;
-        platform::read_ptr(add(system, self.offsets.entity_list)?)
+        add(system, self.offsets.entity_list)
     }
 
     /// Resolves an entity handle (`CEntityHandle::value & 0x7FFF`) through
@@ -174,6 +188,45 @@ impl<'offsets> Game<'offsets> {
         let controller = self.local_controller()?;
         let handle = platform::read::<u32>(add(controller, self.offsets.pawn_handle)?)?;
         self.entity_from_handle(handle)
+    }
+
+    /// `C_BaseEntity::m_CBodyComponent` (disassembled from the scanned
+    /// `abs_origin`: `mov 0x4a0(%rdi), %rbx`).
+    const BODY_COMPONENT_OFFSET: i32 = 0x4a0;
+    /// `CBodyComponent` field the same function returns a pointer to
+    /// (`lea 0xc8(%rbx), %rax`), i.e. the absolute origin `Vec3`.
+    const BODY_ORIGIN_OFFSET: i32 = 0xc8;
+
+    /// Player position: the engine helper on the game thread, a plain memory
+    /// read elsewhere.
+    ///
+    /// The polling thread must not call game code, but `GetAbsOrigin` only
+    /// dereferences `entity + 0x4a0` and returns `body + 0xc8` (confirmed by
+    /// disassembling it), so the same bytes can be read directly. That keeps
+    /// ESP/glow working even when the render hook is not installed.
+    unsafe fn origin(&self, entity: usize) -> Option<Vec3> {
+        if self.game_thread {
+            if let Some(origin) = self.abs_origin(entity) {
+                return Some(origin);
+            }
+        }
+        self.body_origin(entity)
+    }
+
+    unsafe fn body_origin(&self, entity: usize) -> Option<Vec3> {
+        let body = platform::read_ptr(add(entity, Self::BODY_COMPONENT_OFFSET)?)?;
+        let address = add(body, Self::BODY_ORIGIN_OFFSET)?;
+        if !self.readable(address, std::mem::size_of::<Vec3>()) {
+            return None;
+        }
+        let origin = platform::read::<Vec3>(address)?;
+        let sane = origin.x.is_finite()
+            && origin.y.is_finite()
+            && origin.z.is_finite()
+            && origin.x.abs() < 65_536.0
+            && origin.y.abs() < 65_536.0
+            && origin.z.abs() < 65_536.0;
+        sane.then_some(origin)
     }
 
     unsafe fn abs_origin(&self, entity: usize) -> Option<Vec3> {
@@ -259,6 +312,76 @@ impl<'offsets> Game<'offsets> {
         }
     }
 
+    /// Diagnostic walk over the entity chunks.
+    ///
+    /// Logged at debug level while no player can be found, so a broken chain
+    /// (null entity system, unreadable chunks, offsets that no longer match the
+    /// class layout) shows up in `osiris.log` instead of an empty snapshot with
+    /// no explanation.
+    pub unsafe fn entity_walk_report(&self) -> String {
+        let Some(system) = self.entity_system() else {
+            return "entity_system: null".to_owned();
+        };
+        let Some(list) = self.entity_list() else {
+            return format!("entity_system={system:#x} list: null");
+        };
+        let readable = platform::readable_ranges();
+        let mut chunks = 0usize;
+        let mut identities = 0usize;
+        let mut readable_entities = 0usize;
+        let mut player_like = 0usize;
+        let mut samples: Vec<String> = Vec::new();
+
+        for chunk_index in 0..cs2::ENTITY_CHUNKS {
+            let Some(chunk) =
+                platform::read::<usize>(list + chunk_index * std::mem::size_of::<usize>())
+            else {
+                continue;
+            };
+            if !platform::contains_readable(
+                &readable,
+                chunk,
+                cs2::IDENTITIES_PER_CHUNK * cs2::ENTITY_IDENTITY_SIZE,
+            ) {
+                continue;
+            }
+            chunks += 1;
+
+            for index_in_chunk in 0..cs2::IDENTITIES_PER_CHUNK {
+                let identity = chunk + index_in_chunk * cs2::ENTITY_IDENTITY_SIZE;
+                let Some(entity) = platform::read_ptr(identity + cs2::IDENTITY_ENTITY) else {
+                    continue;
+                };
+                identities += 1;
+                if !platform::contains_readable(&readable, entity, ENTITY_READ_SPAN) {
+                    continue;
+                }
+                readable_entities += 1;
+
+                let handle = platform::read::<u32>(identity + cs2::IDENTITY_HANDLE).unwrap_or(0);
+                let health = platform::read::<i32>(entity + self.offsets.health as usize);
+                let team = platform::read::<u8>(entity + self.offsets.team as usize);
+                let life = platform::read::<u8>(entity + self.offsets.life_state as usize);
+                if let (Some(health), Some(team), Some(life)) = (health, team, life) {
+                    if (1..=100).contains(&health) && life == 0 && (2..=3).contains(&team) {
+                        player_like += 1;
+                    }
+                    if samples.len() < 6 {
+                        samples.push(format!(
+                            "{handle:#x}: hp={health} team={team} life={life}"
+                        ));
+                    }
+                }
+            }
+        }
+
+        format!(
+            "entity_system={system:#x} list={list:#x} chunks={chunks} identities={identities} \
+             readable={readable_entities} player_like={player_like} samples=[{}]",
+            samples.join("; ")
+        )
+    }
+
     unsafe fn players(&self, local_pawn: Option<usize>) -> Vec<Player> {
         let mut players = Vec::with_capacity(16);
         let local_team =
@@ -332,11 +455,7 @@ impl<'offsets> Game<'offsets> {
                     entity,
                     health,
                     team,
-                    position: if self.game_thread {
-                        self.abs_origin(entity)
-                    } else {
-                        None
-                    },
+                    position: self.origin(entity),
                     is_local: local_pawn == Some(entity),
                     is_enemy: local_team.map(|local_team| local_team != team),
                     player_color_index: self.player_color_index(entity),

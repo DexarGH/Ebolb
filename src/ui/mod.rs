@@ -8,7 +8,7 @@
 //! builds, headless tests).
 
 pub(crate) mod draw;
-mod font;
+pub(crate) mod font;
 pub(crate) mod menu;
 pub(crate) mod x11;
 
@@ -43,6 +43,20 @@ static STATUS: Mutex<UiStatus> = Mutex::new(UiStatus {
     ticks: 0,
 });
 static PENDING_CONFIG: Mutex<Option<Config>> = Mutex::new(None);
+/// Real screen resolution, published by the overlay window once it is open.
+/// ESP used to project with `esp.screen_width/height` from the config, which
+/// put the boxes in the wrong place on any other resolution.
+static SCREEN_SIZE: Mutex<Option<(u32, u32)>> = Mutex::new(None);
+
+pub fn publish_screen_size(width: u32, height: u32) {
+    if let Ok(mut guard) = SCREEN_SIZE.lock() {
+        *guard = Some((width, height));
+    }
+}
+
+pub fn screen_size() -> Option<(u32, u32)> {
+    SCREEN_SIZE.lock().ok().and_then(|guard| *guard)
+}
 
 /// Publishes one frame of runtime data for the Status tab.
 pub fn publish_status(status: UiStatus) {

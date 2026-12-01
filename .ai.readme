@@ -311,10 +311,12 @@ reported once. Reload is mtime-based (no watcher). Save is temp file + rename.
   `journalctl -k | grep segfault` before blaming the render hook.
 - The render hook runs arbitrary feature code on the render thread; keep ticks
   short and never block on IO except the config mtime check.
-- Only the game thread may call game functions. The polling tick is read-only:
-  it builds the snapshot without positions. The render hook is therefore
-  attempted on the first loop iteration, not after 2 s, so in-game positions
-  appear immediately.
+- Only the game thread may call game functions. The polling tick is read-only,
+  but it still produces positions: disassembling the scanned `GetAbsOrigin`
+  showed it just returns `&body->m_vecAbsOrigin` (`entity + 0x4a0`, then
+  `body + 0xc8`), so `Game::body_origin` reads those bytes directly instead of
+  calling the helper. The render hook stays the safer mode and is attempted on
+  the first loop iteration, not after 2 s.
 
 ## Tests (what they cover)
 
@@ -335,6 +337,11 @@ reported once. Reload is mtime-based (no watcher). Save is temp file + rename.
 Nothing tests real game memory or the glow application.
 
 ## Gotchas
+
+- `world_to_projection` is the `Matrix` itself, stored inline in the module's
+  data (the engine's own world-to-screen reads `m[0][0..3]` from that address
+  and a getter returns `&global`). Read it at the resolved address; treating it
+  as a pointer made `Game::view_matrix` return `None` and nothing projected.
 
 - `Pattern::find` anchors on the first concrete byte and searches only up to
   `last_start`; a previous off-by-one caused a slice panic.

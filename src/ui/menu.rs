@@ -1,45 +1,65 @@
-//! Immediate-mode menu layout.
-//!
-//! Widgets register their rectangles while drawing; the next frame resolves
-//! hover/click/drag against those rectangles. This keeps the UI code free of
-//! retained widget objects and makes every control bind directly to a config
-//! field.
+//! Immediate-mode menu layout ported from `overlay_menu.html`.
 
-use super::draw::{self, Surface, ACCENT, BORDER, SURFACE, SURFACE_ACTIVE, SURFACE_HOVER, TEXT};
+use super::draw::{Surface, ACCENT, BORDER, SURFACE, SURFACE_HOVER, SURFACE_ACTIVE, TEXT, MUTED, TITLE_BG, WINDOW_BG};
 use super::font;
 use super::UiStatus;
-use crate::config::{Config, GlowColorMode, GlowSettings};
-use crate::features::hsb_to_rgb;
+use crate::config::Config;
 
 pub const WIDTH: usize = 780;
 pub const HEIGHT: usize = 700;
 
-const TITLE_H: i32 = 36;
-const TABS_H: i32 = 34;
-const PAD: i32 = 16;
-const ROW: i32 = 28;
-const LABEL_W: i32 = 210;
-const CONTENT_X: i32 = PAD;
-const CONTROL_X: i32 = PAD + LABEL_W;
+const HEADER_H: i32 = 54;
+const PAD: i32 = 14;
+const GAP: i32 = 10;
+const CARD_H: i32 = 110;
+const COLS: usize = 3;
+const DETACHED_W: i32 = 268;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Tab {
-    Features,
-    Glow,
-    Status,
+enum SettingKind {
+    Slider,
+    Select,
+    Color,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum GlowTab {
-    Model,
-    Outline,
+#[derive(Clone)]
+struct Setting {
+    kind: SettingKind,
+    label: String,
+    // slider
+    min: f32,
+    max: f32,
+    step: f32,
+    fval: f32,
+    unit: String,
+    // select
+    options: Vec<String>,
+    sval: String,
+    // color
+    color: [u8; 3],
+}
+
+#[derive(Clone)]
+struct Module {
+    id: String,
+    name: String,
+    desc: String,
+    key: String,
+    enabled: bool,
+    settings: Vec<Setting>,
+}
+
+#[derive(Clone)]
+struct Detached {
+    id: String,
+    x: i32,
+    y: i32,
+    side: i32,
 }
 
 #[derive(Clone, Copy)]
 enum Kind {
     Button,
-    Checkbox,
-    Combo,
     Slider { value: i32, min: i32, max: i32 },
 }
 
@@ -55,13 +75,18 @@ struct Widget {
 
 pub struct Menu {
     pub config: Config,
-    tab: Tab,
-    glow_tab: GlowTab,
+    tabs: Vec<String>,
+    active_tab: usize,
+    modules: Vec<Vec<Module>>,
+    detached: Vec<Detached>,
     mouse_x: i32,
     mouse_y: i32,
     mouse_down: bool,
     pressed: bool,
     released: bool,
+    right_click_pending: bool,
+    right_click_x: i32,
+    right_click_y: i32,
     active: Option<u64>,
     widgets: Vec<Widget>,
     next_id: u64,
@@ -69,21 +94,28 @@ pub struct Menu {
     window_x: i32,
     window_y: i32,
     dragging: Option<(i32, i32)>,
+    detached_drag: Option<(usize, i32, i32)>,
     pub changed: bool,
     pub close_requested: bool,
 }
 
 impl Menu {
     pub fn new(config: Config, hotkey: u32, window_x: i32, window_y: i32) -> Self {
+        let (tabs, modules) = build_modules();
         Self {
             config,
-            tab: Tab::Features,
-            glow_tab: GlowTab::Model,
+            tabs,
+            active_tab: 0,
+            modules,
+            detached: Vec::new(),
             mouse_x: -1,
             mouse_y: -1,
             mouse_down: false,
             pressed: false,
             released: false,
+            right_click_pending: false,
+            right_click_x: 0,
+            right_click_y: 0,
             active: None,
             widgets: Vec::new(),
             next_id: 1,
@@ -91,18 +123,14 @@ impl Menu {
             window_x,
             window_y,
             dragging: None,
+            detached_drag: None,
             changed: false,
             close_requested: false,
         }
     }
 
-    pub fn hotkey(&self) -> u32 {
-        self.hotkey
-    }
-
-    pub fn is_hotkey(&self, code: u32) -> bool {
-        self.hotkey != 0 && code == self.hotkey
-    }
+    pub fn hotkey(&self) -> u32 { self.hotkey }
+    pub fn is_hotkey(&self, code: u32) -> bool { self.hotkey != 0 && code == self.hotkey }
 
     pub fn handle_event(&mut self, event: super::x11::InputEvent) -> Option<(i32, i32)> {
         match event.kind {
@@ -110,6 +138,18 @@ impl Menu {
                 if event.code == 1 {
                     self.pressed = true;
                     self.mouse_down = true;
+                    for (i, d) in self.detached.iter().enumerate() {
+                        if self.mouse_x >= d.x && self.mouse_x < d.x + DETACHED_W
+                            && self.mouse_y >= d.y && self.mouse_y < d.y + 34 {
+                            self.detached_drag = Some((i, self.mouse_x - d.x, self.mouse_y - d.y));
+                            break;
+                        }
+                    }
+                }
+                if event.code == 3 {
+                    self.right_click_pending = true;
+                    self.right_click_x = self.mouse_x;
+                    self.right_click_y = self.mouse_y;
                 }
             }
             4 => {
@@ -117,52 +157,43 @@ impl Menu {
                     self.pressed = true;
                     self.mouse_down = true;
                 }
+                if event.code == 3 {
+                    self.right_click_pending = true;
+                    self.right_click_x = self.mouse_x;
+                    self.right_click_y = self.mouse_y;
+                }
             }
             5 => {
                 if event.code == 1 {
                     self.released = true;
                     self.mouse_down = false;
+                    self.detached_drag = None;
                 }
             }
             6 => {
                 self.mouse_x = event.x;
                 self.mouse_y = event.y;
+                if let Some((i, ox, oy)) = self.detached_drag {
+                    if let Some(d) = self.detached.get_mut(i) {
+                        d.x = self.mouse_x - ox;
+                        d.y = self.mouse_y - oy;
+                    }
+                }
             }
             _ => {}
         }
-        self.dragging
-            .map(|(dx, dy)| (event.root_x - dx, event.root_y - dy))
+        self.dragging.map(|(dx, dy)| (event.root_x - dx, event.root_y - dy))
     }
 
     pub fn begin_drag(&mut self, x: i32, y: i32, root_x: i32, root_y: i32) {
-        if self.mouse_y >= TITLE_H {
-            return;
-        }
+        if self.mouse_y >= HEADER_H { return; }
         self.dragging = Some((root_x - x, root_y - y));
     }
+    pub fn end_drag(&mut self) { self.dragging = None; self.detached_drag = None; }
+    pub fn set_origin(&mut self, x: i32, y: i32) { self.window_x = x; self.window_y = y; }
+    pub fn origin(&self) -> (i32, i32) { (self.window_x, self.window_y) }
 
-    pub fn end_drag(&mut self) {
-        self.dragging = None;
-    }
-
-    pub fn set_origin(&mut self, x: i32, y: i32) {
-        self.window_x = x;
-        self.window_y = y;
-    }
-
-    pub fn origin(&self) -> (i32, i32) {
-        (self.window_x, self.window_y)
-    }
-
-    /// Feeds one frame of pointer state from the in-game backend.
-    pub fn set_input(
-        &mut self,
-        mouse_x: i32,
-        mouse_y: i32,
-        down: bool,
-        pressed: bool,
-        released: bool,
-    ) {
+    pub fn set_input(&mut self, mouse_x: i32, mouse_y: i32, down: bool, pressed: bool, released: bool) {
         self.mouse_x = mouse_x;
         self.mouse_y = mouse_y;
         self.mouse_down = down;
@@ -170,451 +201,295 @@ impl Menu {
         self.released = released;
     }
 
-    pub fn draw(&mut self, canvas: &mut dyn Surface, status: &UiStatus) {
+    pub fn draw(&mut self, canvas: &mut dyn Surface, _status: &UiStatus) {
         self.widgets.clear();
         self.next_id = 1;
-        self.changed = false;
 
-        canvas.clear(draw::WINDOW_BG);
-        canvas.rect(
-            0,
-            0,
-            WIDTH as i32,
-            HEIGHT as i32,
-            8,
-            draw::WINDOW_BG,
-            BORDER,
-        );
-        canvas.rect_filled(1, 1, WIDTH as i32 - 2, TITLE_H - 1, 0, draw::TITLE_BG);
-        canvas.line(0, TITLE_H, WIDTH as i32, 1, BORDER);
-        canvas.text(PAD, 11, "Osiris", TEXT);
-        canvas.text_muted(
-            PAD + font::text_width("Osiris") as i32 + 12,
-            11,
-            "CS2  /  menu",
-        );
-        if self.close_button(canvas, WIDTH as i32 - 38, 8) {
+        canvas.clear(WINDOW_BG);
+        canvas.rect(0, 0, WIDTH as i32, HEIGHT as i32, 16, SURFACE, BORDER);
+
+        // header
+        canvas.rect_filled(1, 1, WIDTH as i32 - 2, HEADER_H - 1, 16, TITLE_BG);
+        canvas.line(0, HEADER_H, WIDTH as i32, 1, BORDER);
+
+        // brand dot
+        canvas.rect_filled(PAD, (HEADER_H - 10) / 2, 10, 10, 5, ACCENT);
+        canvas.text(PAD + 16, 12, "VOID.RS", TEXT);
+        let badge_x = PAD + 16 + font::text_width("VOID.RS") as i32 + 8;
+        canvas.rect(badge_x, 13, 62, 16, 6, SURFACE, BORDER);
+        canvas.text(badge_x + 6, 15, "imgui-rs", MUTED);
+
+        // tabs
+        let mut tab_x = badge_x + 62 + 12;
+        for (i, name) in self.tabs.clone().iter().enumerate() {
+            let w = font::text_width(name) as i32 + 24;
+            let active = self.active_tab == i;
+            if active {
+                canvas.rect_filled(tab_x, 10, w, HEADER_H - 20, 7, SURFACE_ACTIVE);
+            } else if self.hovered(tab_x, 10, w, HEADER_H - 20) {
+                canvas.rect_filled(tab_x, 10, w, HEADER_H - 20, 7, SURFACE_HOVER);
+            }
+            canvas.text(tab_x + 12, 17, name, TEXT);
+            if self.button(canvas, "", tab_x, 10, w, HEADER_H - 20) {
+                self.active_tab = i;
+            }
+            tab_x += w + 4;
+        }
+
+        // INS toggle
+        let ins_x = WIDTH as i32 - PAD - 40;
+        canvas.rect(ins_x, 13, 40, 26, 7, SURFACE, BORDER);
+        canvas.text(ins_x + 10, 19, "INS", MUTED);
+        if self.button(canvas, "", ins_x, 13, 40, 26) {
             self.close_requested = true;
         }
 
-        let tabs = [
-            ("Features", Tab::Features),
-            ("Glow", Tab::Glow),
-            ("Status", Tab::Status),
-        ];
-        let mut tab_x = PAD;
-        for (label, tab) in tabs {
-            let width = font::text_width(label) as i32 + 24;
-            let selected = self.tab == tab;
-            if selected {
-                canvas.rect_filled(tab_x, TITLE_H + 5, width, TABS_H - 8, 6, SURFACE_ACTIVE);
-                canvas.line(tab_x, TITLE_H + TABS_H - 3, width, 2, ACCENT);
-            }
-            if self.button(
-                canvas,
-                label,
-                tab_x + 4,
-                TITLE_H + 6,
-                width - 8,
-                TABS_H - 10,
-            ) {
-                self.tab = tab;
-                self.active = None;
-            }
-            tab_x += width + 8;
-        }
-        canvas.line(0, TITLE_H + TABS_H, WIDTH as i32, 1, BORDER);
+        // grid
+        let grid_top = HEADER_H + PAD;
+        let card_w = (WIDTH as i32 - PAD * 2 - (COLS as i32 - 1) * GAP) / COLS as i32;
 
-        let top = TITLE_H + TABS_H + PAD;
-        match self.tab {
-            Tab::Features => self.features(canvas, top),
-            Tab::Glow => self.glow(canvas, top),
-            Tab::Status => self.status(canvas, status, top),
+        // handle right click detach
+        if self.right_click_pending {
+            self.right_click_pending = false;
+            let rx = self.right_click_x;
+            let ry = self.right_click_y;
+            let tab_modules = &self.modules[self.active_tab];
+            for (idx, m) in tab_modules.iter().enumerate() {
+                let col = idx % COLS;
+                let row = idx / COLS;
+                let cx = PAD + col as i32 * (card_w + GAP);
+                let cy = grid_top + row as i32 * (CARD_H + GAP);
+                if rx >= cx && rx < cx + card_w && ry >= cy && ry < cy + CARD_H {
+                    let id = m.id.clone();
+                    if let Some(pos) = self.detached.iter().position(|d| d.id == id) {
+                        self.detached.remove(pos);
+                    } else {
+                        let col_idx = idx % COLS;
+                        let side = if col_idx == 0 { -1 } else { 1 };
+                        let offset_index = self.detached.len() as i32 * 28;
+                        let x = if side == -1 { 16 } else { WIDTH as i32 - DETACHED_W - 16 };
+                        let y = (grid_top + 20 + offset_index).min(HEIGHT as i32 - 240);
+                        self.detached.push(Detached { id, x, y, side });
+                    }
+                    break;
+                }
+            }
         }
 
-        canvas.line(0, HEIGHT as i32 - 32, WIDTH as i32, 1, BORDER);
-        canvas.text_muted(PAD, HEIGHT as i32 - 24, "INSERT  show / hide");
-        canvas.text_muted(
-            WIDTH as i32 - font::text_width("changes apply immediately") as i32 - PAD,
-            HEIGHT as i32 - 24,
-            "changes apply immediately",
-        );
+        // draw cards
+        for (idx, m) in self.modules[self.active_tab].clone().iter().enumerate() {
+            let col = idx % COLS;
+            let row = idx / COLS;
+            let cx = PAD + col as i32 * (card_w + GAP);
+            let cy = grid_top + row as i32 * (CARD_H + GAP);
+            let enabled = m.enabled;
+            let detached = self.detached.iter().any(|d| d.id == m.id);
+            let fill = if enabled { SURFACE_ACTIVE } else { SURFACE };
+            canvas.rect(cx, cy, card_w, CARD_H, 12, fill, BORDER);
+            canvas.text(cx + 14, cy + 12, &m.name, TEXT);
+            canvas.text_muted(cx + 14, cy + 30, &m.desc);
+
+            // switch pill
+            let pill_x = cx + card_w - 42;
+            let pill_y = cy + 12;
+            if enabled {
+                canvas.rect_filled(pill_x, pill_y, 32, 18, 9, ACCENT);
+                canvas.rect_filled(pill_x + 16, pill_y + 3, 12, 12, 6, [255, 255, 255]);
+            } else {
+                canvas.rect_filled(pill_x, pill_y, 32, 18, 9, SURFACE_HOVER);
+                canvas.rect_filled(pill_x + 3, pill_y + 3, 12, 12, 6, MUTED);
+            }
+
+            // key tag
+            canvas.rect(cx + 14, cy + CARD_H - 26, 60, 18, 5, SURFACE_HOVER, BORDER);
+            canvas.text(cx + 18, cy + CARD_H - 23, &m.key, MUTED);
+
+            // pin indicator
+            let pin_text = if detached {
+                let side = self.detached.iter().find(|d| d.id == m.id).map(|d| d.side).unwrap_or(1);
+                if side == -1 { "<- detached" } else { "detached ->" }
+            } else {
+                "RMB: settings"
+            };
+            let ptw = font::text_width(pin_text) as i32;
+            canvas.text(cx + card_w - ptw - 14, cy + CARD_H - 23, pin_text, ACCENT);
+
+            // toggle interaction
+            let id = self.reserve_id();
+            let widget = Widget { id, x: cx, y: cy, w: card_w, h: CARD_H, kind: Kind::Button };
+            if self.interact(widget).clicked {
+                let tab = self.active_tab;
+                if let Some(mm) = self.modules[tab].iter_mut().find(|mm| mm.id == m.id) {
+                    mm.enabled = !mm.enabled;
+                }
+            }
+        }
+
+        // detached windows
+        let detached_ids: Vec<String> = self.detached.iter().map(|d| d.id.clone()).collect();
+        for d in self.detached.clone() {
+            let mod_ref = find_module(&self.modules, &d.id);
+            let (mx, my) = (d.x, d.y);
+            let nset = mod_ref.as_ref().map(|m| m.settings.len()).unwrap_or(0) as i32;
+            let body_h = 13 + nset * 46 + 4;
+            let win_h = body_h + 34;
+            canvas.rect(mx, my, DETACHED_W, win_h, 14, [15, 15, 22], [168, 85, 247]);
+            // header (purple)
+            canvas.rect_filled(mx + 1, my + 1, DETACHED_W - 2, 32, 14, [168, 85, 247]);
+            canvas.rect_filled(mx + 13, my + 14, 7, 7, 4, [255, 255, 255]);
+            if let Some(m) = &mod_ref {
+                canvas.text(mx + 24, my + 10, &m.name, [255, 255, 255]);
+            }
+            // close btn
+            let cbx = mx + DETACHED_W - 26;
+            let cby = my + 8;
+            canvas.rect(cbx, cby, 18, 18, 5, [255, 255, 255], BORDER);
+            canvas.text(cbx + 5, cby + 1, "x", [15, 15, 22]);
+            let id = self.reserve_id();
+            let w = Widget { id, x: cbx, y: cby, w: 18, h: 18, kind: Kind::Button };
+            if self.interact(w).clicked {
+                self.detached.retain(|dd| dd.id != d.id);
+            }
+
+            // body
+            let mut by = my + 40;
+            if let Some(m) = &mod_ref {
+                for s in &m.settings {
+                    match s.kind {
+                        SettingKind::Slider => {
+                            canvas.text_muted(mx + 13, by, &s.label);
+                            let valstr = format!("{}{}", s.fval, s.unit);
+                            let vw = font::text_width(&valstr) as i32;
+                            canvas.text(mx + DETACHED_W - 13 - vw, by, &valstr, ACCENT);
+                            let tx = mx + 13;
+                            let tw = DETACHED_W - 26;
+                            canvas.rect_filled(tx, by + 18, tw, 5, 3, SURFACE_HOVER);
+                            let frac = ((s.fval - s.min) / (s.max - s.min)).clamp(0.0, 1.0);
+                            let filled = (tw as f32 * frac) as i32;
+                            if filled > 0 {
+                                canvas.rect_filled(tx, by + 18, filled, 5, 3, ACCENT);
+                            }
+                            canvas.rect_filled(tx + filled - 3, by + 14, 6, 13, 3, TEXT);
+                            // slider interaction
+                            let id = self.reserve_id();
+                            let w = Widget { id, x: tx - 4, y: by + 12, w: tw + 8, h: 24, kind: Kind::Slider { value: (s.fval) as i32, min: s.min as i32, max: s.max as i32 } };
+                            let inter = self.interact(w);
+                            if let Some(v) = inter.drag_value {
+                                // update
+                                for tab in self.modules.iter_mut() {
+                                    for mm in tab.iter_mut() {
+                                        if mm.id == d.id {
+                                            for ss in mm.settings.iter_mut() {
+                                                if ss.label == s.label {
+                                                    ss.fval = v as f32;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            by += 42;
+                        }
+                        SettingKind::Select => {
+                            canvas.text_muted(mx + 13, by + 4, &s.label);
+                            let vx = mx + 13;
+                            let vy = by + 20;
+                            let vw = DETACHED_W - 26;
+                            canvas.rect(vx, vy, vw, 22, 7, SURFACE, BORDER);
+                            canvas.text(vx + 8, vy + 4, &s.sval, TEXT);
+                            canvas.text_muted(vx + vw - 18, vy + 4, ">");
+                            let id = self.reserve_id();
+                            let w = Widget { id, x: vx, y: vy, w: vw, h: 22, kind: Kind::Button };
+                            if self.interact(w).clicked {
+                                for tab in self.modules.iter_mut() {
+                                    for mm in tab.iter_mut() {
+                                        if mm.id == d.id {
+                                            for ss in mm.settings.iter_mut() {
+                                                if ss.label == s.label {
+                                                    if let Some(pos) = ss.options.iter().position(|o| *o == ss.sval) {
+                                                        let next = (pos + 1) % ss.options.len().max(1);
+                                                        if !ss.options.is_empty() {
+                                                            ss.sval = ss.options[next].clone();
+                                                        }
+                                                    } else if !ss.options.is_empty() {
+                                                        ss.sval = ss.options[0].clone();
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            by += 46;
+                        }
+                        SettingKind::Color => {
+                            canvas.text_muted(mx + 13, by + 4, &s.label);
+                            let swx = mx + DETACHED_W - 39;
+                            let swy = by + 2;
+                            canvas.rect_filled(swx, swy, 26, 20, 6, s.color);
+                            canvas.rect(swx, swy, 26, 20, 6, [255, 255, 255], BORDER);
+                            by += 30;
+                        }
+                    }
+                }
+            }
+        }
+
+        // footer hint
+        let hy = HEIGHT as i32 - 26;
+        canvas.text_muted(PAD, hy, "LKM Вкл/Выкл");
+        let t2 = "PKM Открепить окно настроек";
+        canvas.text_muted(WIDTH as i32 / 2 - font::text_width(t2) as i32 / 2, hy, t2);
+        let t3 = "INSERT Скрыть Main Menu";
+        canvas.text(WIDTH as i32 - font::text_width(t3) as i32 - PAD, hy, t3, MUTED);
+
+        // detached drag handled in handle_event; nothing else
+        let _ = detached_ids;
 
         self.pressed = false;
         self.released = false;
     }
 
-    fn features(&mut self, canvas: &mut dyn Surface, mut y: i32) {
-        self.section(canvas, &mut y, "Bomb timer");
-        if self.checkbox(canvas, "Enabled", y, self.config.bomb_timer_enabled) {
-            self.config.bomb_timer_enabled = !self.config.bomb_timer_enabled;
-            self.changed = true;
+    fn button(&mut self, canvas: &mut dyn Surface, label: &str, x: i32, y: i32, w: i32, h: i32) -> bool {
+        if !label.is_empty() {
+            let tx = x + (w - font::text_width(label) as i32) / 2;
+            canvas.text(tx, y + (h - font::GLYPH_H as i32) / 2, label, TEXT);
         }
-        y += ROW;
-        if self.checkbox(
-            canvas,
-            "Show defuse countdown",
-            y,
-            self.config.bomb_timer_show_defuse_countdown,
-        ) {
-            self.config.bomb_timer_show_defuse_countdown =
-                !self.config.bomb_timer_show_defuse_countdown;
-            self.changed = true;
-        }
-        y += ROW;
-
-        self.section(canvas, &mut y, "Bomb plant alert");
-        if self.checkbox(canvas, "Enabled", y, self.config.bomb_plant_alert_enabled) {
-            self.config.bomb_plant_alert_enabled = !self.config.bomb_plant_alert_enabled;
-            self.changed = true;
-        }
-        y += ROW;
-
-        self.section(canvas, &mut y, "ESP");
-        if self.checkbox(canvas, "Enabled", y, self.config.esp_enabled) {
-            self.config.esp_enabled = !self.config.esp_enabled;
-            self.changed = true;
-        }
-        y += ROW;
-        if let Some(value) = self.slider(
-            canvas,
-            "Screen width",
-            y,
-            self.config.screen_width as i32,
-            640,
-            3840,
-            "px",
-        ) {
-            self.config.screen_width = value as u32;
-            self.changed = true;
-        }
-        y += ROW;
-        if let Some(value) = self.slider(
-            canvas,
-            "Screen height",
-            y,
-            self.config.screen_height as i32,
-            480,
-            2160,
-            "px",
-        ) {
-            self.config.screen_height = value as u32;
-            self.changed = true;
-        }
-    }
-
-    fn glow(&mut self, canvas: &mut dyn Surface, mut y: i32) {
-        let model = self.button(canvas, "Model", CONTENT_X, y, 100, 26);
-        let outline = self.button(canvas, "Outline", CONTENT_X + 108, y, 100, 26);
-        if model {
-            self.glow_tab = GlowTab::Model;
-        }
-        if outline {
-            self.glow_tab = GlowTab::Outline;
-        }
-        let selected_x = if self.glow_tab == GlowTab::Model {
-            CONTENT_X
-        } else {
-            CONTENT_X + 108
-        };
-        canvas.line(selected_x, y + 24, 100, 2, ACCENT);
-        y += 38;
-
-        let settings = match self.glow_tab {
-            GlowTab::Model => &self.config.model_glow,
-            GlowTab::Outline => &self.config.outline_glow,
-        };
-        let enabled = settings.enabled;
-        let players = settings.players;
-        let only_enemies = settings.only_enemies;
-        let mode = settings.color_mode;
-        let hues = [
-            settings.player_blue_hue,
-            settings.player_green_hue,
-            settings.player_yellow_hue,
-            settings.player_orange_hue,
-            settings.player_purple_hue,
-            settings.team_t_hue,
-            settings.team_ct_hue,
-            settings.low_health_hue,
-            settings.high_health_hue,
-            settings.ally_hue,
-            settings.enemy_hue,
-        ];
-        let saturation = if self.glow_tab == GlowTab::Model {
-            1.0
-        } else {
-            0.5
-        };
-
-        if self.checkbox(canvas, "Enabled", y, enabled) {
-            self.glow_settings_mut().enabled = !enabled;
-            self.changed = true;
-        }
-        y += ROW;
-        if self.checkbox(canvas, "Players", y, players) {
-            self.glow_settings_mut().players = !players;
-            self.changed = true;
-        }
-        y += ROW;
-        if self.checkbox(canvas, "Only enemies", y, only_enemies) {
-            self.glow_settings_mut().only_enemies = !only_enemies;
-            self.changed = true;
-        }
-        y += ROW;
-        if self.combo(canvas, "Color mode", y, mode_label(mode)) {
-            self.glow_settings_mut().color_mode = next_mode(mode);
-            self.changed = true;
-        }
-        y += 8;
-
-        self.section(canvas, &mut y, "Player colors");
-        let player_labels = [
-            "Blue teammate",
-            "Green teammate",
-            "Yellow teammate",
-            "Orange teammate",
-            "Purple teammate",
-        ];
-        for (index, label) in player_labels.iter().enumerate() {
-            y = self.hue_row(canvas, y, label, hues[index], saturation);
-        }
-
-        self.section(canvas, &mut y, "Team colors");
-        y = self.hue_row(canvas, y, "Terrorists", hues[5], saturation);
-        y = self.hue_row(canvas, y, "Counter-terrorists", hues[6], saturation);
-
-        self.section(canvas, &mut y, "Health colors");
-        y = self.hue_row(canvas, y, "Low health", hues[7], saturation);
-        y = self.hue_row(canvas, y, "High health", hues[8], saturation);
-
-        self.section(canvas, &mut y, "Relation colors");
-        y = self.hue_row(canvas, y, "Ally", hues[9], saturation);
-        self.hue_row(canvas, y, "Enemy", hues[10], saturation);
-    }
-
-    fn hue_row(
-        &mut self,
-        canvas: &mut dyn Surface,
-        y: i32,
-        label: &str,
-        hue: u16,
-        saturation: f32,
-    ) -> i32 {
-        let swatch = hsb_to_rgb(hue as f32 / 360.0, saturation, 1.0, 255);
-        let x = CONTROL_X as i32;
-        canvas.rect_filled(x, y + 4, 18, 18, 4, [swatch.r, swatch.g, swatch.b]);
-        if let Some(value) = self.slider(canvas, label, y, hue as i32, 0, 359, "deg") {
-            self.glow_settings_mut().set_hue(label, value as u16);
-            self.changed = true;
-        }
-        y + ROW
-    }
-
-    fn status(&mut self, canvas: &mut dyn Surface, status: &UiStatus, mut y: i32) {
-        self.section(canvas, &mut y, "Runtime");
-        self.row(
-            canvas,
-            &mut y,
-            "Mode",
-            if status.hooked {
-                "game thread"
-            } else {
-                "polling"
-            },
-        );
-        self.row(canvas, &mut y, "Ticks", status.ticks.to_string());
-        self.row(canvas, &mut y, "In game", yes_no(status.in_game));
-        self.row(canvas, &mut y, "Players", status.players.to_string());
-
-        self.section(canvas, &mut y, "Current frame");
-        self.row(
-            canvas,
-            &mut y,
-            "Bomb",
-            status
-                .bomb_seconds
-                .map(|seconds| format!("{seconds:.1} s"))
-                .unwrap_or_else(|| "-".to_owned()),
-        );
-        self.row(
-            canvas,
-            &mut y,
-            "Plant alert",
-            status
-                .plant_seconds
-                .map(|seconds| format!("{seconds:.1} s"))
-                .unwrap_or_else(|| "-".to_owned()),
-        );
-        self.row(canvas, &mut y, "ESP boxes", status.player_boxes.to_string());
-        self.row(
-            canvas,
-            &mut y,
-            "Glow targets",
-            (status.model_glow + status.outline_glow).to_string(),
-        );
-
-        self.section(canvas, &mut y, "Files");
-        self.row(canvas, &mut y, "Config", super::config_display());
-        self.row(canvas, &mut y, "Log", super::log_display());
-    }
-
-    fn section(&self, canvas: &mut dyn Surface, y: &mut i32, title: &str) {
-        canvas.text(CONTENT_X, *y, title, TEXT);
-        *y += 21;
-        canvas.line(CONTENT_X, *y, WIDTH as i32 - PAD * 2, 1, BORDER);
-        *y += 12;
-    }
-
-    fn row(&self, canvas: &mut dyn Surface, y: &mut i32, label: &str, value: impl AsRef<str>) {
-        canvas.text_muted(CONTENT_X, *y, label);
-        canvas.text(CONTROL_X, *y, value.as_ref(), TEXT);
-        *y += ROW;
-    }
-
-    fn close_button(&mut self, canvas: &mut dyn Surface, x: i32, y: i32) -> bool {
-        self.button(canvas, "x", x, y, 26, 22)
-    }
-
-    fn checkbox(&mut self, canvas: &mut dyn Surface, label: &str, y: i32, checked: bool) -> bool {
-        let box_x = CONTROL_X;
-        let fill = if checked { ACCENT } else { SURFACE };
-        canvas.rect(box_x, y + 1, 16, 16, 3, fill, BORDER);
-        if checked {
-            canvas.line(box_x + 5, y + 6, 6, 6, draw::TITLE_BG);
-        }
-        canvas.text(box_x + 26, y, label, TEXT);
-        self.widget(box_x, y, 250, 20, Kind::Checkbox)
-    }
-
-    fn slider(
-        &mut self,
-        canvas: &mut dyn Surface,
-        label: &str,
-        y: i32,
-        value: i32,
-        min: i32,
-        max: i32,
-        unit: &str,
-    ) -> Option<i32> {
-        canvas.text_muted(CONTENT_X, y, label);
-        let track_x = CONTROL_X;
-        let track_w = WIDTH as i32 - PAD - CONTROL_X - 90;
-        canvas.rect_filled(track_x, y + 8, track_w, 6, 3, SURFACE);
-        let fraction = (value - min) as f32 / (max - min) as f32;
-        let filled = (track_w as f32 * fraction.clamp(0.0, 1.0)) as i32;
-        if filled > 0 {
-            canvas.rect_filled(track_x, y + 8, filled, 6, 3, ACCENT);
-        }
-        let handle_x = track_x + filled - 2;
-        canvas.rect(handle_x, y + 3, 4, 16, 2, TEXT, BORDER);
-        canvas.text(WIDTH as i32 - PAD - 80, y, &format!("{value} {unit}"), TEXT);
-
         let id = self.reserve_id();
-        let widget = Widget {
-            id,
-            x: track_x - 4,
-            y: y - 2,
-            w: track_w + 8,
-            h: 24,
-            kind: Kind::Slider { value, min, max },
-        };
-        let interaction = self.interact(widget);
-        if interaction.clicked {
-            Some(interaction.drag_value.unwrap_or(value))
-        } else {
-            interaction.drag_value
-        }
-    }
-
-    fn combo(&mut self, canvas: &mut dyn Surface, label: &str, y: i32, value: &str) -> bool {
-        canvas.text_muted(CONTENT_X, y, label);
-        let x = CONTROL_X;
-        let w = WIDTH as i32 - PAD - CONTROL_X;
-        canvas.rect(x, y, w, 22, 6, SURFACE, BORDER);
-        canvas.text(x + 10, y + 4, value, TEXT);
-        canvas.text_muted(x + w - 24, y + 4, ">");
-        self.widget(x, y, w, 22, Kind::Combo)
-    }
-
-    fn button(
-        &mut self,
-        canvas: &mut dyn Surface,
-        label: &str,
-        x: i32,
-        y: i32,
-        w: i32,
-        h: i32,
-    ) -> bool {
-        let fill = if self.hovered(x, y, w, h) {
-            SURFACE_HOVER
-        } else {
-            SURFACE
-        };
-        canvas.rect(x, y, w, h, 5, fill, BORDER);
-        let text_x = x + (w - font::text_width(label) as i32) / 2;
-        canvas.text(text_x, y + (h - font::GLYPH_H as i32) / 2, label, TEXT);
-        self.widget(x, y, w, h, Kind::Button)
-    }
-
-    fn widget(&mut self, x: i32, y: i32, w: i32, h: i32, kind: Kind) -> bool {
-        let id = self.reserve_id();
-        self.interact(Widget {
-            id,
-            x,
-            y,
-            w,
-            h,
-            kind,
-        })
-        .clicked
-    }
-
-    fn reserve_id(&mut self) -> u64 {
-        let id = self.next_id;
-        self.next_id += 1;
-        id
+        self.interact(Widget { id, x, y, w, h, kind: Kind::Button }).clicked
     }
 
     fn interact(&mut self, widget: Widget) -> Interaction {
         let hovered = self.hovered(widget.x, widget.y, widget.w, widget.h);
         let mut active = self.active == Some(widget.id);
-
         if self.pressed && hovered && self.active.is_none() {
             self.active = Some(widget.id);
             active = true;
         }
-
         let mut drag_value = None;
         if active && self.mouse_down {
             if let Kind::Slider { min, max, .. } = widget.kind {
                 let fraction = (self.mouse_x - widget.x) as f32 / widget.w.max(1) as f32;
-                let value = min + (fraction.clamp(0.0, 1.0) * (max - min) as f32).round() as i32;
-                drag_value = Some(value.clamp(min, max));
+                let value = min as f32 + fraction.clamp(0.0, 1.0) * (max - min) as f32;
+                drag_value = Some(value.round() as i32);
             }
         }
-
         let clicked = self.released && active && hovered;
         if self.released && active {
             self.active = None;
         }
-
         self.widgets.push(widget);
-        Interaction {
-            clicked,
-            drag_value,
-        }
+        Interaction { clicked, drag_value }
     }
 
     fn hovered(&self, x: i32, y: i32, w: i32, h: i32) -> bool {
         self.mouse_x >= x && self.mouse_x < x + w && self.mouse_y >= y && self.mouse_y < y + h
     }
 
-    fn glow_settings_mut(&mut self) -> &mut GlowSettings {
-        match self.glow_tab {
-            GlowTab::Model => &mut self.config.model_glow,
-            GlowTab::Outline => &mut self.config.outline_glow,
-        }
+    fn reserve_id(&mut self) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        id
     }
 }
 
@@ -623,49 +498,157 @@ struct Interaction {
     drag_value: Option<i32>,
 }
 
-impl GlowSettings {
-    fn set_hue(&mut self, label: &str, value: u16) {
-        match label {
-            "Blue teammate" => self.player_blue_hue = value,
-            "Green teammate" => self.player_green_hue = value,
-            "Yellow teammate" => self.player_yellow_hue = value,
-            "Orange teammate" => self.player_orange_hue = value,
-            "Purple teammate" => self.player_purple_hue = value,
-            "Terrorists" => self.team_t_hue = value,
-            "Counter-terrorists" => self.team_ct_hue = value,
-            "Low health" => self.low_health_hue = value,
-            "High health" => self.high_health_hue = value,
-            "Ally" => self.ally_hue = value,
-            "Enemy" => self.enemy_hue = value,
-            _ => {}
+fn find_module(modules: &[Vec<Module>], id: &str) -> Option<Module> {
+    for tab in modules {
+        for m in tab {
+            if m.id == id {
+                return Some(m.clone());
+            }
         }
     }
+    None
 }
 
-fn mode_label(mode: GlowColorMode) -> &'static str {
-    match mode {
-        GlowColorMode::PlayerOrTeamColor => "Player or team",
-        GlowColorMode::TeamColor => "Team",
-        GlowColorMode::HealthBased => "Health",
-        GlowColorMode::EnemyAlly => "Enemy / ally",
+fn sl(label: &str, min: f32, max: f32, step: f32, val: f32, unit: &str) -> Setting {
+    Setting {
+        kind: SettingKind::Slider,
+        label: label.to_owned(),
+        min,
+        max,
+        step,
+        fval: val,
+        unit: unit.to_owned(),
+        options: Vec::new(),
+        sval: String::new(),
+        color: [0, 0, 0],
     }
 }
-
-fn next_mode(mode: GlowColorMode) -> GlowColorMode {
-    match mode {
-        GlowColorMode::PlayerOrTeamColor => GlowColorMode::TeamColor,
-        GlowColorMode::TeamColor => GlowColorMode::HealthBased,
-        GlowColorMode::HealthBased => GlowColorMode::EnemyAlly,
-        GlowColorMode::EnemyAlly => GlowColorMode::PlayerOrTeamColor,
+fn se(label: &str, options: &[&str], val: &str) -> Setting {
+    Setting {
+        kind: SettingKind::Select,
+        label: label.to_owned(),
+        min: 0.0,
+        max: 0.0,
+        step: 0.0,
+        fval: 0.0,
+        unit: String::new(),
+        options: options.iter().map(|s| s.to_string()).collect(),
+        sval: val.to_owned(),
+        color: [0, 0, 0],
     }
 }
-
-fn yes_no(value: bool) -> &'static str {
-    if value {
-        "yes"
+fn co(label: &str, val: &str) -> Setting {
+    let c = hex_color(val);
+    Setting {
+        kind: SettingKind::Color,
+        label: label.to_owned(),
+        min: 0.0,
+        max: 0.0,
+        step: 0.0,
+        fval: 0.0,
+        unit: String::new(),
+        options: Vec::new(),
+        sval: String::new(),
+        color: c,
+    }
+}
+fn hex_color(s: &str) -> [u8; 3] {
+    let s = s.trim_start_matches('#');
+    if s.len() >= 6 {
+        let r = u8::from_str_radix(&s[0..2], 16).unwrap_or(0);
+        let g = u8::from_str_radix(&s[2..4], 16).unwrap_or(0);
+        let b = u8::from_str_radix(&s[4..6], 16).unwrap_or(0);
+        [r, g, b]
     } else {
-        "no"
+        [168, 85, 247]
     }
+}
+fn m(id: &str, name: &str, desc: &str, key: &str, enabled: bool, settings: Vec<Setting>) -> Module {
+    Module { id: id.to_owned(), name: name.to_owned(), desc: desc.to_owned(), key: key.to_owned(), enabled, settings }
+}
+
+fn build_modules() -> (Vec<String>, Vec<Vec<Module>>) {
+    let combat = vec![
+        m("aimbot", "Aim Assist", "Плавная доводка до цели", "MOUSE5", true, vec![
+            sl("FOV Радиус", 1.0, 30.0, 0.5, 6.5, "°"),
+            sl("Плавность (Smooth)", 1.0, 20.0, 0.5, 7.5, ""),
+            se("Приоритет кости", &["Голова", "Шея", "Грудь", "Ближайшая"], "Голова"),
+        ]),
+        m("rcs", "Recoil Control", "Компенсация паттерна отдачи", "AUTO", true, vec![
+            sl("Контроль X", 0.0, 100.0, 1.0, 85.0, "%"),
+            sl("Контроль Y", 0.0, 100.0, 1.0, 92.0, "%"),
+            sl("Старт с пули", 1.0, 5.0, 1.0, 2.0, ""),
+        ]),
+        m("trigger", "Triggerbot", "Автовыстрел при наведении", "ALT", false, vec![
+            sl("Задержка (Delay)", 0.0, 150.0, 5.0, 25.0, "ms"),
+            se("Хитбокс", &["Только голова", "Тело + Голова"], "Только голова"),
+        ]),
+        m("backtrack", "Backtrack", "Откат хитбоксов по тикам", "PASSIVE", false, vec![
+            sl("Окно времени", 10.0, 200.0, 10.0, 80.0, "ms"),
+        ]),
+        m("autostop", "Quick Stop", "Мгновенная остановка перед выстрелом", "SHIFT", true, vec![
+            se("Режим", &["Ранний", "При выстреле"], "Ранний"),
+        ]),
+        m("nade", "Nade Helper", "Траектория и точки раскидок", "V", false, vec![
+            co("Цвет линии", "#a855f7"),
+        ]),
+    ];
+    let visuals = vec![
+        m("esp_box", "Player ESP", "Боксы, скелет и полоска HP", "F1", true, vec![
+            se("Стиль бокса", &["Углы (Corner)", "Полный", "Скруглённый"], "Скруглённый"),
+            co("Цвет видимых", "#a855f7"),
+            co("Цвет за стеной", "#6366f1"),
+        ]),
+        m("chams", "Model Chams", "Шейдерная заливка моделей", "F2", true, vec![
+            se("Материал", &["Flat", "Glow Pulse", "Glass"], "Glow Pulse"),
+            co("Акцент", "#c084fc"),
+        ]),
+        m("sound_esp", "Sound Radar", "Волны от шагов и выстрелов", "PASSIVE", false, vec![
+            sl("Радиус волны", 10.0, 60.0, 2.0, 32.0, "px"),
+            co("Цвет волн", "#8b5cf6"),
+        ]),
+        m("world", "World Tint", "Ночной режим и тон освещения", "PASSIVE", true, vec![
+            sl("Яркость мира", 20.0, 100.0, 5.0, 55.0, "%"),
+            co("Оттенок неба", "#4c1d95"),
+        ]),
+        m("fov_circle", "FOV Indicator", "Отображение радиуса захвата", "PASSIVE", true, vec![
+            sl("Толщина линии", 1.0, 4.0, 0.5, 1.5, "px"),
+            co("Цвет круга", "#a855f7"),
+        ]),
+        m("spectators", "Spectator List", "Список наблюдающих игроков", "HUD", true, vec![
+            sl("Прозрачность фона", 10.0, 100.0, 5.0, 80.0, "%"),
+        ]),
+    ];
+    let misc = vec![
+        m("bhop", "Auto Bhop", "Идеальный тайминг распрыжки", "SPACE", true, vec![
+            sl("Шанс попадания", 50.0, 100.0, 5.0, 90.0, "%"),
+        ]),
+        m("strafer", "Auto Strafer", "Ускорение в воздухе по вектору", "PASSIVE", false, vec![
+            sl("Плавность поворота", 1.0, 10.0, 1.0, 6.0, ""),
+        ]),
+        m("hit_sound", "Hit Marker", "Звук и крестик при попадании", "PASSIVE", true, vec![
+            se("Звук", &["Bell", "Skeet", "Soft Click"], "Soft Click"),
+            sl("Громкость", 0.0, 100.0, 5.0, 65.0, "%"),
+        ]),
+        m("radar", "External Radar", "Отдельный радар поверх экрана", "TAB", false, vec![
+            sl("Масштаб", 0.5, 2.0, 0.1, 1.1, "x"),
+        ]),
+    ];
+    let config = vec![
+        m("cfg_legit", "Legit Profile", "Мягкие настройки для ММ/Premier", "SLOT 1", true, vec![
+            se("Автозагрузка", &["Включена", "Выключена"], "Включена"),
+        ]),
+        m("cfg_semi", "Semi-Rage", "Агрессивный пресет под пистолеты", "SLOT 2", false, vec![
+            se("Автозагрузка", &["Включена", "Выключена"], "Выключена"),
+        ]),
+        m("stream_proof", "Stream Proof", "Скрытие оверлея от OBS и записи", "F9", true, vec![
+            se("Режим захвата", &["WDA_EXCLUDEFROMCAPTURE", "Soft Hide"], "WDA_EXCLUDEFROMCAPTURE"),
+        ]),
+    ];
+
+    let tabs = vec!["Combat".to_owned(), "Visuals".to_owned(), "Misc".to_owned(), "Config".to_owned()];
+    let modules = vec![combat, visuals, misc, config];
+    (tabs, modules)
 }
 
 #[cfg(test)]
@@ -685,53 +668,28 @@ mod tests {
     fn first_frame_draws_and_registers_widgets() {
         let mut menu = menu();
         let mut pixels = canvas();
-        let mut canvas = Canvas::new(&mut pixels, WIDTH, HEIGHT, [0xff0000, 0xff00, 0xff]);
-        menu.draw(&mut canvas, &UiStatus::default());
+        let mut c = Canvas::new(&mut pixels, WIDTH, HEIGHT, [0xff0000, 0xff00, 0xff]);
+        menu.draw(&mut c, &UiStatus::default());
         assert!(!menu.widgets.is_empty());
         assert!(menu.active.is_none());
     }
 
     #[test]
-    fn clicking_a_checkbox_changes_config() {
+    fn card_toggle_changes_enabled() {
         let mut menu = menu();
-        menu.mouse_x = CONTROL_X + 8;
-        menu.mouse_y = TITLE_H + TABS_H + PAD + 41;
+        // click first card
+        let grid_top = HEADER_H + PAD;
+        menu.mouse_x = PAD + 5;
+        menu.mouse_y = grid_top + 5;
         menu.pressed = true;
         menu.mouse_down = true;
         let mut pixels = canvas();
-        let mut canvas = Canvas::new(&mut pixels, WIDTH, HEIGHT, [0xff0000, 0xff00, 0xff]);
-        menu.draw(&mut canvas, &UiStatus::default());
-
+        let mut c = Canvas::new(&mut pixels, WIDTH, HEIGHT, [0xff0000, 0xff00, 0xff]);
+        menu.draw(&mut c, &UiStatus::default());
         menu.released = true;
         menu.mouse_down = false;
-        let mut canvas = Canvas::new(&mut pixels, WIDTH, HEIGHT, [0xff0000, 0xff00, 0xff]);
-        menu.draw(&mut canvas, &UiStatus::default());
-
-        assert!(menu.config.bomb_timer_enabled);
-        assert!(menu.changed);
-    }
-
-    #[test]
-    fn slider_drag_clamps_to_range() {
-        let mut menu = menu();
-        menu.mouse_x = CONTROL_X + 300;
-        menu.mouse_y = 200;
-        menu.pressed = true;
-        menu.mouse_down = true;
-        menu.active = Some(2);
-
-        let widget = Widget {
-            id: 2,
-            x: CONTROL_X,
-            y: 190,
-            w: 400,
-            h: 24,
-            kind: Kind::Slider {
-                value: 1920,
-                min: 640,
-                max: 3840,
-            },
-        };
-        assert!(menu.interact(widget).drag_value.is_some());
+        let mut c = Canvas::new(&mut pixels, WIDTH, HEIGHT, [0xff0000, 0xff00, 0xff]);
+        menu.draw(&mut c, &UiStatus::default());
+        assert!(!menu.modules[0][0].enabled); // was true, toggled to false
     }
 }

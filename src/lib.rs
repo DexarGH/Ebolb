@@ -24,6 +24,7 @@ pub mod hooks;
 pub mod ingame_ui;
 pub mod logging;
 pub mod overlay;
+pub mod overlay_window;
 pub mod paths;
 pub mod pattern;
 pub mod platform;

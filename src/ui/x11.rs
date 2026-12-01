@@ -117,6 +117,125 @@ type ChangeProperty = unsafe extern "C" fn(
     c_int,
 ) -> c_int;
 type SetInputFocus = unsafe extern "C" fn(*mut c_void, c_ulong, c_int, c_ulong) -> c_int;
+type GetVisualInfo =
+    unsafe extern "C" fn(*mut c_void, c_long, *mut VisualInfo, *mut c_int) -> *mut VisualInfo;
+type Free = unsafe extern "C" fn(*mut c_void) -> c_int;
+type CreateColormap =
+    unsafe extern "C" fn(*mut c_void, c_ulong, *mut c_void, c_int) -> c_ulong;
+type CreateWindowEx = unsafe extern "C" fn(
+    *mut c_void,
+    c_ulong,
+    c_int,
+    c_int,
+    c_uint,
+    c_uint,
+    c_uint,
+    c_int,
+    c_uint,
+    *mut c_void,
+    c_ulong,
+    *mut c_void,
+) -> c_ulong;
+type RaiseWindow = unsafe extern "C" fn(*mut c_void, c_ulong) -> c_int;
+type ShapeCombineRectangles = unsafe extern "C" fn(
+    *mut c_void,
+    c_ulong,
+    c_int,
+    c_int,
+    c_int,
+    *mut c_void,
+    c_int,
+    c_int,
+    c_int,
+) -> c_int;
+
+/// `XVisualInfo`. Only the fields this module reads.
+#[repr(C)]
+pub struct VisualInfo {
+    visual: *mut c_void,
+    visualid: c_ulong,
+    screen: c_int,
+    depth: c_int,
+    class: c_int,
+    red_mask: c_ulong,
+    green_mask: c_ulong,
+    blue_mask: c_ulong,
+    colormap_size: c_int,
+    bits_per_rgb: c_int,
+}
+
+impl Default for VisualInfo {
+    fn default() -> Self {
+        unsafe { std::mem::zeroed() }
+    }
+}
+
+/// `libXext` shape extension: masks the window so it never receives input.
+struct Shape {
+    handle: *mut c_void,
+    combine_rectangles: ShapeCombineRectangles,
+}
+
+impl Shape {
+    fn load() -> Option<Self> {
+        unsafe {
+            let handle = dlopen(c"libXext.so.6".as_ptr(), RTLD_LAZY);
+            if handle.is_null() {
+                return None;
+            }
+            let address = dlsym(handle, c"XShapeCombineRectangles".as_ptr());
+            if address.is_null() {
+                dlclose(handle);
+                return None;
+            }
+            Some(Self {
+                handle,
+                combine_rectangles: transmute_copy::<*mut c_void, ShapeCombineRectangles>(&address),
+            })
+        }
+    }
+}
+
+// The dlopen handle and the resolved function pointer are plain addresses;
+// Xlib itself is thread-safe for the calls made here, and the library stays
+// loaded for the process lifetime.
+unsafe impl Send for Shape {}
+unsafe impl Sync for Shape {}
+
+impl Drop for Shape {
+    fn drop(&mut self) {
+        unsafe {
+            dlclose(self.handle);
+        }
+    }
+}
+
+/// The shape library is loaded once and kept for the process lifetime, so the
+/// resolved function pointer stays valid for as long as the window exists.
+fn shape_library() -> Option<&'static Shape> {
+    static SHAPE: std::sync::OnceLock<Option<Shape>> = std::sync::OnceLock::new();
+    SHAPE.get_or_init(Shape::load).as_ref()
+}
+
+/// Size of the X screen, used to project ESP boxes at the real resolution.
+pub fn screen_size() -> Option<(usize, usize)> {
+    let lib = Xlib::load()?;
+    unsafe {
+        let display = (lib.open_display)(std::ptr::null());
+        if display.is_null() {
+            return None;
+        }
+        let screen = (lib.default_screen)(display);
+        let width = (lib.display_width)(display, screen);
+        let height = (lib.display_height)(display, screen);
+        (lib.close_display)(display);
+        if width > 0 && height > 0 {
+            Some((width as usize, height as usize))
+        } else {
+            None
+        }
+    }
+}
 
 struct Xlib {
     handle: *mut c_void,
@@ -157,6 +276,11 @@ struct Xlib {
     intern_atom: InternAtom,
     change_property: ChangeProperty,
     set_input_focus: SetInputFocus,
+    get_visual_info: GetVisualInfo,
+    free: Free,
+    create_colormap: CreateColormap,
+    create_window_ex: CreateWindowEx,
+    raise_window: RaiseWindow,
 }
 
 impl Xlib {
@@ -218,6 +342,11 @@ impl Xlib {
                 intern_atom: symbol!("XInternAtom", InternAtom),
                 change_property: symbol!("XChangeProperty", ChangeProperty),
                 set_input_focus: symbol!("XSetInputFocus", SetInputFocus),
+                get_visual_info: symbol!("XGetVisualInfo", GetVisualInfo),
+                free: symbol!("XFree", Free),
+                create_colormap: symbol!("XCreateColormap", CreateColormap),
+                create_window_ex: symbol!("XCreateWindow", CreateWindowEx),
+                raise_window: symbol!("XRaiseWindow", RaiseWindow),
             })
         }
     }
@@ -237,8 +366,17 @@ fn cstring(text: &str) -> std::ffi::CString {
         .to_owned()
 }
 
+const CW_BACK_PIXEL: c_ulong = 1 << 1;
+const CW_BORDER_PIXEL: c_ulong = 1 << 3;
 const CW_OVERRIDE_REDIRECT: c_ulong = 1 << 9;
 const CW_EVENT_MASK: c_ulong = 1 << 11;
+const CW_COLORMAP: c_ulong = 1 << 13;
+const INPUT_OUTPUT: c_uint = 1;
+const TRUE_COLOR: c_int = 4;
+const VISUAL_MASK_SCREEN_DEPTH_CLASS: c_long = (1 << 1) | (1 << 2) | (1 << 3);
+const ALLOC_NONE: c_int = 0;
+const SHAPE_INPUT: c_int = 2;
+const SHAPE_SET: c_int = 0;
 const EVENT_MASK: c_long = (1 << 0) | (1 << 1) | (1 << 2) | (1 << 3) | (1 << 6) | (1 << 14);
 const KEY_PRESS: u32 = 2;
 const BUTTON_PRESS: u32 = 4;
@@ -304,6 +442,8 @@ pub struct Window {
     height: usize,
     masks: [u32; 3],
     depth: c_uint,
+    visual: *mut c_void,
+    colormap: c_ulong,
     insert_keycode: u32,
     grabbed: bool,
     x: i32,
@@ -405,11 +545,150 @@ impl Window {
                 height,
                 masks,
                 depth,
+                visual,
+                colormap: 0,
                 insert_keycode,
                 grabbed: false,
                 x: initial_x,
                 y: initial_y,
             })
+        }
+    }
+
+    /// Full-screen 32-bit ARGB window for the ESP/glow overlay.
+    ///
+    /// It is override-redirect, always on top and gets an **empty input
+    /// shape**: every click and key press passes straight to the game. Without
+    /// a 32-bit TrueColor visual (or without libXext for the input shape) the
+    /// overlay is not created, because either one would hide the game or eat
+    /// the player's input.
+    pub fn open_overlay(width: usize, height: usize) -> Option<Self> {
+        let shape = shape_library()?;
+        let lib = Xlib::load()?;
+        unsafe {
+            let display = (lib.open_display)(std::ptr::null());
+            if display.is_null() {
+                return None;
+            }
+            let screen = (lib.default_screen)(display);
+            let root = (lib.root_window)(display);
+
+            let mut template = VisualInfo::default();
+            template.screen = screen;
+            template.depth = 32;
+            template.class = TRUE_COLOR;
+            let mut count: c_int = 0;
+            let info = (lib.get_visual_info)(
+                display,
+                VISUAL_MASK_SCREEN_DEPTH_CLASS,
+                &mut template,
+                &mut count,
+            );
+            if info.is_null() || count == 0 {
+                (lib.close_display)(display);
+                return None;
+            }
+            let visual = (*info).visual;
+            let masks = [
+                (*info).red_mask as u32,
+                (*info).green_mask as u32,
+                (*info).blue_mask as u32,
+            ];
+            (lib.free)(info as *mut c_void);
+
+            let colormap = (lib.create_colormap)(display, root, visual, ALLOC_NONE);
+            if colormap == 0 {
+                (lib.close_display)(display);
+                return None;
+            }
+
+            let mut attributes = SetWindowAttributes::default();
+            attributes.override_redirect = 1;
+            attributes.colormap = colormap;
+            attributes.background_pixel = 0;
+            attributes.border_pixel = 0;
+            let mask = CW_BACK_PIXEL | CW_BORDER_PIXEL | CW_COLORMAP | CW_OVERRIDE_REDIRECT;
+            let window = (lib.create_window_ex)(
+                display,
+                root,
+                0,
+                0,
+                width as c_uint,
+                height as c_uint,
+                0,
+                32,
+                INPUT_OUTPUT,
+                visual,
+                mask,
+                &mut attributes as *mut _ as *mut c_void,
+            );
+
+            let window_type = (lib.intern_atom)(display, c"_NET_WM_WINDOW_TYPE".as_ptr(), 0);
+            let overlay_type =
+                (lib.intern_atom)(display, c"_NET_WM_WINDOW_TYPE_OVERLAY".as_ptr(), 0);
+            if window_type != 0 && overlay_type != 0 {
+                let values = [overlay_type];
+                (lib.change_property)(
+                    display,
+                    window,
+                    window_type,
+                    ATOM,
+                    32,
+                    PROP_MODE_REPLACE,
+                    values.as_ptr() as *const u8,
+                    1,
+                );
+            }
+
+            // Empty input shape -> the window is click-through.
+            (shape.combine_rectangles)(
+                display,
+                window,
+                SHAPE_INPUT,
+                0,
+                0,
+                std::ptr::null_mut(),
+                0,
+                SHAPE_SET,
+                0,
+            );
+
+            let gc = (lib.create_gc)(display, window, 0, std::ptr::null_mut());
+            (lib.map_window)(display, window);
+            (lib.raise_window)(display, window);
+            (lib.flush)(display);
+
+            let window = Self {
+                lib,
+                display,
+                root,
+                window,
+                gc,
+                image: std::ptr::null_mut(),
+                cursor: 0,
+                width,
+                height,
+                masks,
+                depth: 32,
+                visual,
+                colormap,
+                insert_keycode: 0,
+                grabbed: false,
+                x: 0,
+                y: 0,
+            };
+            Some(window)
+        }
+    }
+
+    pub fn size(&self) -> (usize, usize) {
+        (self.width, self.height)
+    }
+
+    pub fn raise(&self) {
+        unsafe {
+            (self.lib.raise_window)(self.display, self.window);
+            (self.lib.flush)(self.display);
         }
     }
 
@@ -551,17 +830,14 @@ impl Window {
     }
 
     pub fn present(&mut self, pixels: &mut [u8]) {
-        if !self.grabbed || pixels.len() != self.width * self.height * 4 {
+        if pixels.len() != self.width * self.height * 4 {
             return;
         }
         unsafe {
             if self.image.is_null() {
                 self.image = (self.lib.create_image)(
                     self.display,
-                    (self.lib.default_visual)(
-                        self.display,
-                        (self.lib.default_screen)(self.display),
-                    ),
+                    self.visual,
                     self.depth,
                     Z_PIXMAP,
                     0,
@@ -615,6 +891,7 @@ impl Drop for Window {
                     );
                 }
             }
+
             if self.cursor != 0 {
                 (self.lib.free_cursor)(self.display, self.cursor);
             }

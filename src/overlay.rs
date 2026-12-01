@@ -38,6 +38,7 @@ pub enum DrawCommand {
         height: f32,
         color: [u8; 4],
         filled: bool,
+        thickness: f32,
     },
     Text {
         x: f32,
@@ -97,6 +98,7 @@ impl Renderer for OverlayRenderer {
                 height: player_box.height,
                 color: BOX_COLOR,
                 filled: false,
+                thickness: 1.0,
             });
             self.draw_list.commands.push(DrawCommand::Text {
                 x: player_box.x,
@@ -128,8 +130,20 @@ impl Renderer for OverlayRenderer {
             });
         }
 
-        // Model/outline glow are world effects, not screen-space commands;
-        // their targets are applied through the game glow pipeline instead.
+        // The game glow pipeline is not reachable, so the glow features also
+        // publish screen-space outlines for the same targets.
+        for glow in &frame.screen_glow {
+            self.draw_list.commands.push(DrawCommand::Rectangle {
+                x: glow.x,
+                y: glow.y,
+                width: glow.width,
+                height: glow.height,
+                color: glow.color,
+                filled: false,
+                thickness: glow.thickness,
+            });
+        }
+
         publish_draw_list(&self.draw_list);
     }
 }
@@ -173,6 +187,7 @@ mod tests {
                 width: 30.0,
                 height: 60.0,
                 filled: false,
+                thickness: 1.0,
                 ..
             }
         ));
