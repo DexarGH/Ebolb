@@ -31,7 +31,7 @@ impl AimbotState {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum WeaponClass {
+pub(crate) enum WeaponClass {
     Unknown,
     Knife,
     Grenade,
@@ -40,7 +40,7 @@ enum WeaponClass {
 }
 
 impl WeaponClass {
-    fn from_index(index: i32) -> Self {
+    pub(crate) fn from_index(index: i32) -> Self {
         match index {
             9 | 11 | 38 | 40 => Self::Sniper,
             42 | 59 | 500..=526 => Self::Knife,
@@ -50,7 +50,7 @@ impl WeaponClass {
         }
     }
 
-    fn disallowed(self) -> bool {
+    pub(crate) fn disallowed(self) -> bool {
         matches!(self, Self::Unknown | Self::Knife | Self::Grenade)
     }
 }
@@ -243,7 +243,13 @@ impl Game<'_> {
 
         let delta = angle_delta(view_angles, target_angle);
         let smooth = (settings.smooth + 1.0).clamp(1.0, 20.0);
-        let desired = delta / smooth;
+        // Per-axis angle tuning: pitch and yaw can be scaled separately, so a
+        // vertical-only flick can be slowed down without changing horizontal
+        // tracking.
+        let desired = Vec2::new(
+            delta.x / smooth * settings.pitch_scale.clamp(0.0, 2.0),
+            delta.y / smooth * settings.yaw_scale.clamp(0.0, 2.0),
+        );
         let alpha = 1.0 - settings.inertia.clamp(0.0, 1.0) * 0.5;
         state.step = state.step + (desired - state.step) * alpha;
 
@@ -257,7 +263,7 @@ impl Game<'_> {
         self.write_angles(local_pawn, aim, next)
     }
 
-    unsafe fn angle_to_target(&self, eye: Vec3, point: Vec3, aim_punch: Vec2) -> Vec2 {
+    pub(crate) unsafe fn angle_to_target(&self, eye: Vec3, point: Vec3, aim_punch: Vec2) -> Vec2 {
         let forward = point - eye;
         let length = forward.length();
         if !length.is_finite() || length <= f32::EPSILON {
@@ -269,7 +275,7 @@ impl Game<'_> {
         angles
     }
 
-    unsafe fn eye_position(
+    pub(crate) unsafe fn eye_position(
         &self,
         entity: usize,
         world: &Snapshot,
@@ -287,7 +293,7 @@ impl Game<'_> {
         eye.is_finite().then_some(eye)
     }
 
-    unsafe fn bone_position(&self, entity: usize, bone: u8, aim: &AimOffsets) -> Option<Vec3> {
+    pub(crate) unsafe fn bone_position(&self, entity: usize, bone: u8, aim: &AimOffsets) -> Option<Vec3> {
         if bone >= MAX_BONES {
             return None;
         }
@@ -309,7 +315,7 @@ impl Game<'_> {
         position.is_finite().then_some(position)
     }
 
-    unsafe fn weapon_item_index(&self, pawn: usize, aim: &AimOffsets) -> Option<i32> {
+    pub(crate) unsafe fn weapon_item_index(&self, pawn: usize, aim: &AimOffsets) -> Option<i32> {
         let weapon_services = platform::read_ptr(super::add(pawn, self.offsets.weapon_services)?)?;
         let handle =
             platform::read::<u32>(super::add(weapon_services, self.offsets.active_weapon)?)?;
@@ -337,7 +343,7 @@ impl Game<'_> {
     /// Uses the game's own spotted flag as a visibility approximation. A
     /// missing or unreadable field counts as visible so a schema change cannot
     /// silently disable the whole aimbot.
-    unsafe fn is_spotted(&self, entity: usize, aim: &AimOffsets) -> bool {
+    pub(crate) unsafe fn is_spotted(&self, entity: usize, aim: &AimOffsets) -> bool {
         if aim.entity_spotted_state <= 0 {
             return true;
         }
@@ -373,7 +379,7 @@ impl Game<'_> {
         spotted || mask != 0
     }
 
-    unsafe fn aim_punch(&self, pawn: usize, aim: &AimOffsets) -> Vec2 {
+    pub(crate) unsafe fn aim_punch(&self, pawn: usize, aim: &AimOffsets) -> Vec2 {
         if aim.aim_punch_services <= 0 || aim.aim_punch_cache <= 0 {
             return Vec2::ZERO;
         }
@@ -410,7 +416,7 @@ impl Game<'_> {
         self.read_field::<Vec2>(entity, offset)
     }
 
-    unsafe fn read_field<T: Copy>(&self, entity: usize, offset: i32) -> Option<T> {
+    pub(crate) unsafe fn read_field<T: Copy>(&self, entity: usize, offset: i32) -> Option<T> {
         let address = super::add(entity, offset)?;
         if !self.readable(address, size_of::<T>()) {
             return None;
@@ -418,7 +424,7 @@ impl Game<'_> {
         platform::read::<T>(address)
     }
 
-    unsafe fn write_angles(&self, pawn: usize, aim: &AimOffsets, angles: Vec2) -> bool {
+    pub(crate) unsafe fn write_angles(&self, pawn: usize, aim: &AimOffsets, angles: Vec2) -> bool {
         let mut wrote = false;
         for offset in [aim.view_angles, aim.eye_angles] {
             if offset <= 0 {

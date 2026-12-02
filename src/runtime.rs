@@ -23,6 +23,8 @@ use crate::config::{AimKeyMode, ConfigStore};
 use crate::cs2::{Diagnostics, Offsets};
 use crate::features::{default_features, Feature, Frame};
 use crate::game::aimbot::AimbotState;
+use crate::game::rcs::RcsState;
+use crate::game::triggerbot::{self, TriggerbotState};
 use crate::game::Game;
 use crate::ingame_ui;
 use crate::logging;
@@ -53,6 +55,8 @@ struct Shared {
     /// Entities whose model glow was last applied, see [`Self::outline_glow_applied`].
     model_glow_applied: Vec<usize>,
     aimbot: AimbotState,
+    triggerbot: TriggerbotState,
+    rcs: RcsState,
     /// Collision BVH used by the geometry-based wall check (optional).
     collision_bvh: Option<Arc<crate::parser::bvh::Bvh>>,
     /// Path of the mesh currently loaded into `collision_bvh`.
@@ -68,6 +72,9 @@ struct Shared {
     aimbot_hotkey_down: bool,
     /// Latched state for `toggle` mode.
     aimbot_hotkey_active: bool,
+    triggerbot_hotkey_down: bool,
+    triggerbot_hotkey_active: bool,
+    trigger_hook_installed: bool,
     last_tick: Instant,
     last_status_log: Instant,
     last_entity_log: Instant,
@@ -207,6 +214,68 @@ impl Shared {
             }
         } else {
             self.aimbot.reset();
+        }
+
+        // Recoil control and the triggerbot both touch state that only makes
+        // sense on the game thread. The polling tick must not reset them (it
+        // would wipe the RCS smoothing history) and must not clear the fire
+        // flag between game ticks.
+        if game_thread {
+            // Recoil control writes the same angle fields as the aimbot, so it
+            // only runs while the aimbot is idle.
+            if settings.rcs.enabled {
+                unsafe {
+                    game.rcs(&settings.rcs, &snapshot, aim_active, &mut self.rcs);
+                }
+            } else {
+                self.rcs.reset();
+            }
+
+            // Triggerbot only publishes the fire flag; the CreateMove hook
+            // turns it into `IN_ATTACK` on the game thread.
+            let trigger = &settings.triggerbot;
+            let trigger_hotkey_down = if trigger.hotkey.is_none() {
+                true
+            } else {
+                trigger
+                    .hotkey
+                    .mouse_button()
+                    .and_then(crate::ingame_ui::mouse_button_down)
+                    .or_else(|| {
+                        trigger
+                            .hotkey
+                            .scancode()
+                            .and_then(crate::ingame_ui::keyboard_key_down)
+                    })
+                    .unwrap_or(true)
+            };
+            let trigger_active = if !trigger.enabled {
+                false
+            } else if trigger.hotkey.is_none() {
+                true
+            } else {
+                match trigger.mode {
+                    AimKeyMode::Hold => trigger_hotkey_down,
+                    AimKeyMode::Toggle => {
+                        if trigger_hotkey_down && !self.triggerbot_hotkey_down {
+                            self.triggerbot_hotkey_active = !self.triggerbot_hotkey_active;
+                        }
+                        self.triggerbot_hotkey_active
+                    }
+                }
+            };
+            self.triggerbot_hotkey_down = trigger_hotkey_down;
+            if !trigger.enabled {
+                self.triggerbot_hotkey_active = false;
+            }
+
+            let fire = if trigger_active {
+                unsafe { game.triggerbot(trigger, &snapshot, &mut self.triggerbot) }
+            } else {
+                self.triggerbot.reset();
+                false
+            };
+            triggerbot::set_fire(fire);
         }
 
         // Both glows are engine state, not draw commands: write them every
@@ -587,6 +656,8 @@ fn run() {
         outline_glow_applied: Vec::new(),
         model_glow_applied: Vec::new(),
         aimbot: AimbotState::default(),
+        triggerbot: TriggerbotState::default(),
+        rcs: RcsState::default(),
         collision_bvh,
         loaded_mesh_path,
         map_name: String::new(),
@@ -594,6 +665,9 @@ fn run() {
         mesh_retry_at: Instant::now(),
         aimbot_hotkey_down: false,
         aimbot_hotkey_active: false,
+        triggerbot_hotkey_down: false,
+        triggerbot_hotkey_active: false,
+        trigger_hook_installed: false,
         last_tick: Instant::now(),
         last_status_log: Instant::now(),
         last_entity_log: Instant::now(),
@@ -655,6 +729,24 @@ fn run() {
                     logging::info(format!(
                         "render hook installed at {instance:#x}; ticking on the game thread"
                     ));
+                }
+            }
+            if let Some(input) = offsets.input {
+                let mut installed_now = false;
+                with_shared(|shared| {
+                    if !shared.trigger_hook_installed
+                        && unsafe {
+                            triggerbot::install(input, offsets.local_player_controller)
+                        }
+                    {
+                        shared.trigger_hook_installed = true;
+                        installed_now = true;
+                    }
+                });
+                if installed_now {
+                    logging::info(
+                        "CCSGOInput::CreateMove hook installed; triggerbot can fire",
+                    );
                 }
             }
             last_hook_attempt = Instant::now();

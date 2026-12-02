@@ -36,6 +36,21 @@ mod linux {
         .add(3)
         .abs(4);
 
+    // Input / CreateMove. The offsets file lists the Windows RVAs; these
+    // signatures are extracted from the Linux `libclient.so` instead.
+    /// `CCSGOInput::CreateMove`.
+    pub const CCSGO_INPUT_CREATE_MOVE: PatternSpec = PatternSpec::new(
+        "55 48 89 E5 41 57 41 56 41 55 41 54 53 48 81 EC 38 01 00 00 89 95 C4 FE FF FF 85 F6 74 12",
+    );
+    /// `GetCurrentSequence(controller)`.
+    pub const GET_CURRENT_SEQUENCE: PatternSpec = PatternSpec::new(
+        "55 48 89 E5 53 48 83 EC 08 48 8B 1D ? ? ? ? E8 ? ? ? ? 89 C6 31 C0 83 FE FF 0F 95 C0 48 89 DF 29 C6 E8",
+    );
+    /// `GetCUserCmdBySequenceNumber(controller, sequence)`.
+    pub const GET_CUSER_CMD: PatternSpec = PatternSpec::new(
+        "55 48 89 E5 41 54 4C 8B 25 ? ? ? ? 53 89 F3 E8 ? ? ? ? 83 F8 FF 89 C6 0F 95 C0 4C 89 E7 0F B6 C0 29 C6 E8",
+    );
+
     // Entity system
     pub const ENTITY_LIST: PatternSpec =
         PatternSpec::new("4C 8D 6F ? 41 54 53 48 89 FB 48 83 EC ? 48 89 07 48")

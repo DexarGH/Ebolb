@@ -275,11 +275,37 @@ need entity-class classification, which is not ported.
 
 Ported from deadlocked's `cs2/features/aimbot.rs` + target selection. External
 deadlocked converts the angle delta into uinput mouse deltas in a loop; this
-build has no mouse path and **never fires**. `game/aimbot.rs` writes one
-smoothed step directly to the local pawn's `v_angle`, `m_angEyeAngles` **and**
-`CCSGOInput::m_angViewAngles` per game-thread tick. The input copy matters:
-`CreateMove` can rebuild the command from it and overwrite `v_angle`. It is a
-no-op on the polling thread.
+build writes one smoothed step directly to the local pawn's `v_angle`,
+`m_angEyeAngles` **and** `CCSGOInput::m_angViewAngles` per game-thread tick.
+The input copy matters: `CreateMove` can rebuild the command from it and
+overwrite `v_angle`. It is a no-op on the polling thread.
+
+## Triggerbot and RCS
+
+`game/triggerbot.rs` ports the crosshair checks from deadlocked and replaces
+the evdev mouse press with an in-place `CCSGOInput::CreateMove` vtable hook
+(index 6 on the current Linux build). The hook resolves
+`GetCurrentSequence(controller)` and `GetCUserCmdBySequenceNumber(controller,
+sequence)` from Linux signatures, then sets `IN_ATTACK` in `CUserCmd+0x60` and
+`+0x68` before calling the original. `CreateMove` copies both fields into the
+base command, so the game sees the press without a physical mouse. The
+triggerbot state machine runs on the game-thread tick and publishes a single
+atomic fire flag; the hook never takes the `SHARED` mutex.
+
+`game/rcs.rs` ports recoil control to angle space: it reads the change in
+`m_pAimPunchServices` and writes the scaled delta to the view angles. Only the
+sensitivity conversion of the original mouse path is dropped (it cancels out);
+the velocity/acceleration model is kept. `features/aimbot.rs` carries the
+ported `AccelTuning`, weighted history average, soft exponential clamp and
+bounded history recorder. Each axis has its own limits (`PITCH_TUNING`,
+`YAW_TUNING`, expressed in degrees per tick), scaled by
+`rcs.acceleration`, `rcs.accel_pitch` and `rcs.accel_yaw`; with
+`rcs.acceleration = 0` the whole correction is written in one tick. Residual
+movement is carried in `unaccounted`, and a momentarily empty punch read after
+the first shot reuses the previous sample instead of snapping back. RCS only
+runs while the aimbot is idle so the two features do not fight over the same
+field. `aimbot.pitch_scale` and `aimbot.yaw_scale` scale the aimbot's angle
+step per axis.
 
 Required pawn/skeleton offsets come from `libschemasystem.so` at startup
 (`cs2/schema.rs`), with a built-in fallback for a closed/missing schema:
@@ -387,7 +413,8 @@ aimbot.mode (hold|toggle), aimbot.hotkey (none|mouse1|mouse2|mouse4|mouse5|
 aimbot.target_friendlies (false), aimbot.distance_adjusted_fov (true),
 aimbot.start_bullet (0), aimbot.visibility_check (false),
 aimbot.flash_check (true), aimbot.fov (2.5), aimbot.smooth (5),
-aimbot.inertia (1), aimbot.prediction_time (0.05),
+aimbot.inertia (1), aimbot.pitch_scale (1), aimbot.yaw_scale (1),
+aimbot.prediction_time (0.05),
 aimbot.targeting_mode (fov|distance), aimbot.bones (head,neck,spine4..hip)
 glow.model.* / glow.outline.*:
   enabled (false), players (true), only_enemies (true),

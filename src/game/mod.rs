@@ -7,6 +7,8 @@
 //! game update used to raise SIGSEGV and make the game dump core for minutes.
 
 pub mod aimbot;
+pub mod rcs;
+pub mod triggerbot;
 pub mod w2s;
 
 use std::ffi::c_void;
@@ -218,7 +220,7 @@ fn pack_attribute(values: [f32; 4]) -> (f64, f64) {
     (f64::from_le_bytes(low), f64::from_le_bytes(high))
 }
 
-fn add(base: usize, offset: i32) -> Option<usize> {
+pub(crate) fn add(base: usize, offset: i32) -> Option<usize> {
     let address = base as i64 + offset as i64;
     if address <= 0 {
         None
@@ -229,7 +231,7 @@ fn add(base: usize, offset: i32) -> Option<usize> {
 
 impl<'offsets> Game<'offsets> {
     /// True when `[address, address + len)` is mapped readable.
-    fn readable(&self, address: usize, len: usize) -> bool {
+    pub(crate) fn readable(&self, address: usize, len: usize) -> bool {
         platform::contains_readable(&platform::readable_ranges(), address, len)
     }
 

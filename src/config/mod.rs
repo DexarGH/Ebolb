@@ -257,6 +257,9 @@ pub struct AimSettings {
     pub fov: f32,
     pub smooth: f32,
     pub inertia: f32,
+    /// Per-axis multipliers for the angle step written each tick.
+    pub pitch_scale: f32,
+    pub yaw_scale: f32,
     /// Seconds of target motion to lead when aiming.
     pub prediction_time: f32,
     pub targeting_mode: AimTargetingMode,
@@ -281,6 +284,8 @@ impl Default for AimSettings {
             fov: 2.5,
             smooth: 5.0,
             inertia: 1.0,
+            pitch_scale: 1.0,
+            yaw_scale: 1.0,
             prediction_time: 0.05,
             targeting_mode: AimTargetingMode::Fov,
             bones: vec![7, 6, 5, 4, 3, 2, 1],
@@ -312,6 +317,8 @@ impl AimSettings {
         let _ = writeln!(output, "aimbot.fov = {}", self.fov);
         let _ = writeln!(output, "aimbot.smooth = {}", self.smooth);
         let _ = writeln!(output, "aimbot.inertia = {}", self.inertia);
+        let _ = writeln!(output, "aimbot.pitch_scale = {}", self.pitch_scale);
+        let _ = writeln!(output, "aimbot.yaw_scale = {}", self.yaw_scale);
         let _ = writeln!(output, "aimbot.prediction_time = {}", self.prediction_time);
         let _ = writeln!(
             output,
@@ -347,6 +354,10 @@ impl AimSettings {
             "fov" => self.fov = parse_f32(value, self.fov).clamp(0.0, 180.0),
             "smooth" => self.smooth = parse_f32(value, self.smooth).clamp(0.0, 19.0),
             "inertia" => self.inertia = parse_f32(value, self.inertia).clamp(0.0, 1.0),
+            "pitch_scale" => {
+                self.pitch_scale = parse_f32(value, self.pitch_scale).clamp(0.0, 2.0)
+            }
+            "yaw_scale" => self.yaw_scale = parse_f32(value, self.yaw_scale).clamp(0.0, 2.0),
             "prediction_time" => {
                 self.prediction_time = parse_f32(value, self.prediction_time).clamp(0.0, 0.25)
             }
@@ -408,6 +419,207 @@ fn parse_f32(value: &str, fallback: f32) -> f32 {
         .unwrap_or(fallback)
 }
 
+/// Internal triggerbot ported from deadlocked. Instead of pressing an evdev
+/// mouse button it asks the `CreateMove` hook to set `IN_ATTACK` on the current
+/// `CUserCmd`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TriggerbotSettings {
+    pub enabled: bool,
+    pub mode: AimKeyMode,
+    pub hotkey: AimHotkey,
+    pub target_friendlies: bool,
+    pub visibility_check: bool,
+    pub flash_check: bool,
+    pub scope_check: bool,
+    pub velocity_check: bool,
+    pub velocity_threshold: f32,
+    pub head_only: bool,
+    /// Minimum and maximum delay before the first shot, in milliseconds.
+    pub delay_min_ms: u64,
+    pub delay_max_ms: u64,
+    /// How long `IN_ATTACK` stays down, in milliseconds.
+    pub shot_duration_ms: u64,
+}
+
+impl Default for TriggerbotSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            mode: AimKeyMode::Hold,
+            hotkey: AimHotkey::None,
+            target_friendlies: false,
+            visibility_check: true,
+            flash_check: true,
+            scope_check: true,
+            velocity_check: true,
+            velocity_threshold: 100.0,
+            head_only: false,
+            delay_min_ms: 100,
+            delay_max_ms: 200,
+            shot_duration_ms: 200,
+        }
+    }
+}
+
+impl TriggerbotSettings {
+    fn serialize_into(&self, output: &mut String) {
+        use std::fmt::Write as _;
+
+        let _ = writeln!(output, "triggerbot.enabled = {}", self.enabled);
+        let _ = writeln!(output, "triggerbot.mode = {}", self.mode.as_str());
+        let _ = writeln!(output, "triggerbot.hotkey = {}", self.hotkey.as_string());
+        let _ = writeln!(
+            output,
+            "triggerbot.target_friendlies = {}",
+            self.target_friendlies
+        );
+        let _ = writeln!(
+            output,
+            "triggerbot.visibility_check = {}",
+            self.visibility_check
+        );
+        let _ = writeln!(output, "triggerbot.flash_check = {}", self.flash_check);
+        let _ = writeln!(output, "triggerbot.scope_check = {}", self.scope_check);
+        let _ = writeln!(output, "triggerbot.velocity_check = {}", self.velocity_check);
+        let _ = writeln!(
+            output,
+            "triggerbot.velocity_threshold = {}",
+            self.velocity_threshold
+        );
+        let _ = writeln!(output, "triggerbot.head_only = {}", self.head_only);
+        let _ = writeln!(output, "triggerbot.delay_min_ms = {}", self.delay_min_ms);
+        let _ = writeln!(output, "triggerbot.delay_max_ms = {}", self.delay_max_ms);
+        let _ = writeln!(
+            output,
+            "triggerbot.shot_duration_ms = {}",
+            self.shot_duration_ms
+        );
+    }
+
+    fn parse(&mut self, name: &str, value: &str) -> bool {
+        match name {
+            "enabled" => self.enabled = parse_bool(value),
+            "mode" => {
+                if let Some(mode) = AimKeyMode::parse(value) {
+                    self.mode = mode;
+                }
+            }
+            "hotkey" => {
+                if let Some(hotkey) = AimHotkey::parse(value) {
+                    self.hotkey = hotkey;
+                }
+            }
+            "target_friendlies" => self.target_friendlies = parse_bool(value),
+            "visibility_check" => self.visibility_check = parse_bool(value),
+            "flash_check" => self.flash_check = parse_bool(value),
+            "scope_check" => self.scope_check = parse_bool(value),
+            "velocity_check" => self.velocity_check = parse_bool(value),
+            "velocity_threshold" => {
+                self.velocity_threshold =
+                    parse_f32(value, self.velocity_threshold).clamp(0.0, 10_000.0)
+            }
+            "head_only" => self.head_only = parse_bool(value),
+            "delay_min_ms" => {
+                if let Ok(delay) = value.trim().parse::<u64>() {
+                    self.delay_min_ms = delay.min(5_000);
+                }
+            }
+            "delay_max_ms" => {
+                if let Ok(delay) = value.trim().parse::<u64>() {
+                    self.delay_max_ms = delay.min(5_000);
+                }
+            }
+            "shot_duration_ms" => {
+                if let Ok(duration) = value.trim().parse::<u64>() {
+                    self.shot_duration_ms = duration.min(5_000);
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+}
+
+/// Internal recoil control. The view angles are corrected by the change in
+/// `m_pAimPunchServices` instead of moving an evdev mouse.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RcsSettings {
+    pub enabled: bool,
+    /// `0..=1` multiplier for the pitch/yaw correction.
+    pub strength_pitch: f32,
+    pub strength_yaw: f32,
+    /// `1.0` applies the correction in one tick; larger values spread it out.
+    pub smooth: f32,
+    /// Scale for the per-axis acceleration limits (deadlocked's
+    /// `AccelTuning`). `0` disables the acceleration model and writes the
+    /// whole correction in one tick.
+    pub acceleration: f32,
+    /// Per-axis multipliers for the acceleration limits.
+    pub accel_pitch: f32,
+    pub accel_yaw: f32,
+    /// Do not fight the aimbot when both are active.
+    pub only_when_aimbot_inactive: bool,
+}
+
+impl Default for RcsSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            strength_pitch: 0.5,
+            strength_yaw: 0.5,
+            smooth: 1.0,
+            acceleration: 1.0,
+            accel_pitch: 1.0,
+            accel_yaw: 1.0,
+            only_when_aimbot_inactive: true,
+        }
+    }
+}
+
+impl RcsSettings {
+    fn serialize_into(&self, output: &mut String) {
+        use std::fmt::Write as _;
+
+        let _ = writeln!(output, "rcs.enabled = {}", self.enabled);
+        let _ = writeln!(output, "rcs.strength_pitch = {}", self.strength_pitch);
+        let _ = writeln!(output, "rcs.strength_yaw = {}", self.strength_yaw);
+        let _ = writeln!(output, "rcs.smooth = {}", self.smooth);
+        let _ = writeln!(output, "rcs.acceleration = {}", self.acceleration);
+        let _ = writeln!(output, "rcs.accel_pitch = {}", self.accel_pitch);
+        let _ = writeln!(output, "rcs.accel_yaw = {}", self.accel_yaw);
+        let _ = writeln!(
+            output,
+            "rcs.only_when_aimbot_inactive = {}",
+            self.only_when_aimbot_inactive
+        );
+    }
+
+    fn parse(&mut self, name: &str, value: &str) -> bool {
+        match name {
+            "enabled" => self.enabled = parse_bool(value),
+            "strength_pitch" => {
+                self.strength_pitch = parse_f32(value, self.strength_pitch).clamp(0.0, 1.0)
+            }
+            "strength_yaw" => {
+                self.strength_yaw = parse_f32(value, self.strength_yaw).clamp(0.0, 1.0)
+            }
+            "smooth" => self.smooth = parse_f32(value, self.smooth).clamp(1.0, 20.0),
+            "acceleration" => {
+                self.acceleration = parse_f32(value, self.acceleration).clamp(0.0, 2.0)
+            }
+            "accel_pitch" => {
+                self.accel_pitch = parse_f32(value, self.accel_pitch).clamp(0.05, 4.0)
+            }
+            "accel_yaw" => self.accel_yaw = parse_f32(value, self.accel_yaw).clamp(0.05, 4.0),
+            "only_when_aimbot_inactive" => {
+                self.only_when_aimbot_inactive = parse_bool(value)
+            }
+            _ => return false,
+        }
+        true
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Config {
     pub bomb_timer_enabled: bool,
@@ -423,6 +635,8 @@ pub struct Config {
     /// Combat: aimbot master switch.
     pub aimbot_enabled: bool,
     pub aimbot: AimSettings,
+    pub triggerbot: TriggerbotSettings,
+    pub rcs: RcsSettings,
 }
 
 impl Default for Config {
@@ -438,6 +652,8 @@ impl Default for Config {
             outline_glow: GlowSettings::default(),
             aimbot_enabled: true,
             aimbot: AimSettings::default(),
+            triggerbot: TriggerbotSettings::default(),
+            rcs: RcsSettings::default(),
         }
     }
 }
@@ -468,6 +684,8 @@ impl Config {
         let _ = writeln!(output, "esp.screen_height = {}", self.screen_height);
         let _ = writeln!(output, "aimbot.enabled = {}", self.aimbot_enabled);
         self.aimbot.serialize_into(&mut output);
+        self.triggerbot.serialize_into(&mut output);
+        self.rcs.serialize_into(&mut output);
 
         for (prefix, glow) in [("model", &self.model_glow), ("outline", &self.outline_glow)] {
             let _ = writeln!(output, "glow.{prefix}.enabled = {}", glow.enabled);
@@ -573,6 +791,14 @@ impl Config {
                 _ => {
                     if let Some(name) = key.strip_prefix("aimbot.") {
                         if !config.aimbot.parse(name, value) {
+                            unknown.push(key.to_owned());
+                        }
+                    } else if let Some(name) = key.strip_prefix("triggerbot.") {
+                        if !config.triggerbot.parse(name, value) {
+                            unknown.push(key.to_owned());
+                        }
+                    } else if let Some(name) = key.strip_prefix("rcs.") {
+                        if !config.rcs.parse(name, value) {
                             unknown.push(key.to_owned());
                         }
                     } else {
@@ -815,6 +1041,25 @@ mod tests {
             outline_glow: GlowSettings {
                 enabled: true,
                 ..GlowSettings::default()
+            },
+            triggerbot: TriggerbotSettings {
+                enabled: true,
+                mode: AimKeyMode::Toggle,
+                hotkey: AimHotkey::Mouse4,
+                delay_min_ms: 50,
+                delay_max_ms: 120,
+                shot_duration_ms: 300,
+                ..TriggerbotSettings::default()
+            },
+            rcs: RcsSettings {
+                enabled: true,
+                strength_pitch: 0.75,
+                strength_yaw: 0.6,
+                smooth: 2.0,
+                acceleration: 0.5,
+                accel_pitch: 1.5,
+                accel_yaw: 0.8,
+                only_when_aimbot_inactive: false,
             },
         };
 

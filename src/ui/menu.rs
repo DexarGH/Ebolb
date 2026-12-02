@@ -56,12 +56,33 @@ enum Target {
     AimbotFov,
     AimbotSmooth,
     AimbotInertia,
+    AimbotPitchScale,
+    AimbotYawScale,
     AimbotPrediction,
     AimbotStartBullet,
     AimbotTargeting,
     AimbotKeyMode,
     AimbotHotkey,
     AimbotFovCircle,
+    TriggerbotEnabled,
+    TriggerbotFriendlies,
+    TriggerbotHeadOnly,
+    TriggerbotFlashCheck,
+    TriggerbotScopeCheck,
+    TriggerbotVelocityCheck,
+    TriggerbotVisibility,
+    TriggerbotDelayMin,
+    TriggerbotDelayMax,
+    TriggerbotShotDuration,
+    TriggerbotKeyMode,
+    TriggerbotHotkey,
+    RcsEnabled,
+    RcsPitch,
+    RcsYaw,
+    RcsSmooth,
+    RcsAcceleration,
+    RcsAccelPitch,
+    RcsAccelYaw,
     Glow { outline: bool, field: GlowField },
 }
 
@@ -113,14 +134,35 @@ impl Target {
             Target::AimbotFlashCheck => Some(config.aimbot.flash_check),
             Target::AimbotVisibility => Some(config.aimbot.visibility_check),
             Target::AimbotFovCircle => Some(config.aimbot.fov_circle),
+            Target::TriggerbotEnabled => Some(config.triggerbot.enabled),
+            Target::TriggerbotFriendlies => Some(config.triggerbot.target_friendlies),
+            Target::TriggerbotHeadOnly => Some(config.triggerbot.head_only),
+            Target::TriggerbotFlashCheck => Some(config.triggerbot.flash_check),
+            Target::TriggerbotScopeCheck => Some(config.triggerbot.scope_check),
+            Target::TriggerbotVelocityCheck => Some(config.triggerbot.velocity_check),
+            Target::TriggerbotVisibility => Some(config.triggerbot.visibility_check),
+            Target::RcsEnabled => Some(config.rcs.enabled),
             Target::AimbotFov
             | Target::AimbotSmooth
             | Target::AimbotInertia
+            | Target::AimbotPitchScale
+            | Target::AimbotYawScale
             | Target::AimbotPrediction
             | Target::AimbotStartBullet
             | Target::AimbotTargeting
             | Target::AimbotKeyMode
-            | Target::AimbotHotkey => None,
+            | Target::AimbotHotkey
+            | Target::TriggerbotDelayMin
+            | Target::TriggerbotDelayMax
+            | Target::TriggerbotShotDuration
+            | Target::TriggerbotKeyMode
+            | Target::TriggerbotHotkey
+            | Target::RcsPitch
+            | Target::RcsYaw
+            | Target::RcsSmooth
+            | Target::RcsAcceleration
+            | Target::RcsAccelPitch
+            | Target::RcsAccelYaw => None,
             Target::Glow { .. } => {
                 let (settings, field) = self.glow_ref(config)?;
                 match field {
@@ -143,14 +185,35 @@ impl Target {
             Target::AimbotFlashCheck => config.aimbot.flash_check = value,
             Target::AimbotVisibility => config.aimbot.visibility_check = value,
             Target::AimbotFovCircle => config.aimbot.fov_circle = value,
+            Target::TriggerbotEnabled => config.triggerbot.enabled = value,
+            Target::TriggerbotFriendlies => config.triggerbot.target_friendlies = value,
+            Target::TriggerbotHeadOnly => config.triggerbot.head_only = value,
+            Target::TriggerbotFlashCheck => config.triggerbot.flash_check = value,
+            Target::TriggerbotScopeCheck => config.triggerbot.scope_check = value,
+            Target::TriggerbotVelocityCheck => config.triggerbot.velocity_check = value,
+            Target::TriggerbotVisibility => config.triggerbot.visibility_check = value,
+            Target::RcsEnabled => config.rcs.enabled = value,
             Target::AimbotFov
             | Target::AimbotSmooth
             | Target::AimbotInertia
+            | Target::AimbotPitchScale
+            | Target::AimbotYawScale
             | Target::AimbotPrediction
             | Target::AimbotStartBullet
             | Target::AimbotTargeting
             | Target::AimbotKeyMode
-            | Target::AimbotHotkey => {}
+            | Target::AimbotHotkey
+            | Target::TriggerbotDelayMin
+            | Target::TriggerbotDelayMax
+            | Target::TriggerbotShotDuration
+            | Target::TriggerbotKeyMode
+            | Target::TriggerbotHotkey
+            | Target::RcsPitch
+            | Target::RcsYaw
+            | Target::RcsSmooth
+            | Target::RcsAcceleration
+            | Target::RcsAccelPitch
+            | Target::RcsAccelYaw => {}
             Target::Glow { outline, field } => {
                 let settings = if outline {
                     &mut config.outline_glow
@@ -171,8 +234,19 @@ impl Target {
             Target::AimbotFov => Some(config.aimbot.fov),
             Target::AimbotSmooth => Some(config.aimbot.smooth),
             Target::AimbotInertia => Some(config.aimbot.inertia),
+            Target::AimbotPitchScale => Some(config.aimbot.pitch_scale),
+            Target::AimbotYawScale => Some(config.aimbot.yaw_scale),
             Target::AimbotPrediction => Some(config.aimbot.prediction_time),
             Target::AimbotStartBullet => Some(config.aimbot.start_bullet as f32),
+            Target::TriggerbotDelayMin => Some(config.triggerbot.delay_min_ms as f32),
+            Target::TriggerbotDelayMax => Some(config.triggerbot.delay_max_ms as f32),
+            Target::TriggerbotShotDuration => Some(config.triggerbot.shot_duration_ms as f32),
+            Target::RcsPitch => Some(config.rcs.strength_pitch),
+            Target::RcsYaw => Some(config.rcs.strength_yaw),
+            Target::RcsSmooth => Some(config.rcs.smooth),
+            Target::RcsAcceleration => Some(config.rcs.acceleration),
+            Target::RcsAccelPitch => Some(config.rcs.accel_pitch),
+            Target::RcsAccelYaw => Some(config.rcs.accel_yaw),
             _ => None,
         }
     }
@@ -182,8 +256,25 @@ impl Target {
             Target::AimbotFov => config.aimbot.fov = value.clamp(0.0, 180.0),
             Target::AimbotSmooth => config.aimbot.smooth = value.clamp(0.0, 19.0),
             Target::AimbotInertia => config.aimbot.inertia = value.clamp(0.0, 1.0),
+            Target::AimbotPitchScale => config.aimbot.pitch_scale = value.clamp(0.0, 2.0),
+            Target::AimbotYawScale => config.aimbot.yaw_scale = value.clamp(0.0, 2.0),
             Target::AimbotPrediction => config.aimbot.prediction_time = value.clamp(0.0, 0.25),
             Target::AimbotStartBullet => config.aimbot.start_bullet = value.max(0.0) as i32,
+            Target::TriggerbotDelayMin => {
+                config.triggerbot.delay_min_ms = value.clamp(0.0, 5_000.0) as u64
+            }
+            Target::TriggerbotDelayMax => {
+                config.triggerbot.delay_max_ms = value.clamp(0.0, 5_000.0) as u64
+            }
+            Target::TriggerbotShotDuration => {
+                config.triggerbot.shot_duration_ms = value.clamp(0.0, 5_000.0) as u64
+            }
+            Target::RcsPitch => config.rcs.strength_pitch = value.clamp(0.0, 1.0),
+            Target::RcsYaw => config.rcs.strength_yaw = value.clamp(0.0, 1.0),
+            Target::RcsSmooth => config.rcs.smooth = value.clamp(1.0, 20.0),
+            Target::RcsAcceleration => config.rcs.acceleration = value.clamp(0.0, 2.0),
+            Target::RcsAccelPitch => config.rcs.accel_pitch = value.clamp(0.05, 4.0),
+            Target::RcsAccelYaw => config.rcs.accel_yaw = value.clamp(0.05, 4.0),
             _ => {}
         }
     }
@@ -199,22 +290,34 @@ impl Target {
     }
 
     fn aim_key_mode(&self, config: &Config) -> Option<AimKeyMode> {
-        matches!(*self, Target::AimbotKeyMode).then_some(config.aimbot.mode)
+        match *self {
+            Target::AimbotKeyMode => Some(config.aimbot.mode),
+            Target::TriggerbotKeyMode => Some(config.triggerbot.mode),
+            _ => None,
+        }
     }
 
     fn set_aim_key_mode(&self, config: &mut Config, value: AimKeyMode) {
-        if matches!(*self, Target::AimbotKeyMode) {
-            config.aimbot.mode = value;
+        match *self {
+            Target::AimbotKeyMode => config.aimbot.mode = value,
+            Target::TriggerbotKeyMode => config.triggerbot.mode = value,
+            _ => {}
         }
     }
 
     fn aim_hotkey(&self, config: &Config) -> Option<AimHotkey> {
-        matches!(*self, Target::AimbotHotkey).then_some(config.aimbot.hotkey)
+        match *self {
+            Target::AimbotHotkey => Some(config.aimbot.hotkey),
+            Target::TriggerbotHotkey => Some(config.triggerbot.hotkey),
+            _ => None,
+        }
     }
 
     fn set_aim_hotkey(&self, config: &mut Config, value: AimHotkey) {
-        if matches!(*self, Target::AimbotHotkey) {
-            config.aimbot.hotkey = value;
+        match *self {
+            Target::AimbotHotkey => config.aimbot.hotkey = value,
+            Target::TriggerbotHotkey => config.triggerbot.hotkey = value,
+            _ => {}
         }
     }
 
@@ -1847,6 +1950,28 @@ fn build_modules() -> (Vec<String>, Vec<Vec<Module>>) {
                 target: Target::AimbotInertia,
             },
             Setting {
+                label: "Pitch Scale",
+                kind: SettingKind::Number {
+                    min: 0,
+                    max: 200,
+                    scale: 0.01,
+                    decimals: 2,
+                    suffix: "x",
+                },
+                target: Target::AimbotPitchScale,
+            },
+            Setting {
+                label: "Yaw Scale",
+                kind: SettingKind::Number {
+                    min: 0,
+                    max: 200,
+                    scale: 0.01,
+                    decimals: 2,
+                    suffix: "x",
+                },
+                target: Target::AimbotYawScale,
+            },
+            Setting {
                 label: "Prediction",
                 kind: SettingKind::Number {
                     min: 0,
@@ -1867,6 +1992,161 @@ fn build_modules() -> (Vec<String>, Vec<Vec<Module>>) {
                     suffix: "",
                 },
                 target: Target::AimbotStartBullet,
+            },
+        ],
+    }, Module {
+        id: "triggerbot",
+        name: "Triggerbot",
+        desc: "Стрельба по цели под прицелом",
+        keys: "triggerbot.*",
+        toggle: Target::TriggerbotEnabled,
+        settings: vec![
+            Setting {
+                label: "Keybind",
+                kind: SettingKind::AimHotkey,
+                target: Target::TriggerbotHotkey,
+            },
+            Setting {
+                label: "Activation",
+                kind: SettingKind::AimKeyMode,
+                target: Target::TriggerbotKeyMode,
+            },
+            Setting {
+                label: "Head Only",
+                kind: SettingKind::Flag,
+                target: Target::TriggerbotHeadOnly,
+            },
+            Setting {
+                label: "Friendlies",
+                kind: SettingKind::Flag,
+                target: Target::TriggerbotFriendlies,
+            },
+            Setting {
+                label: "Flash Check",
+                kind: SettingKind::Flag,
+                target: Target::TriggerbotFlashCheck,
+            },
+            Setting {
+                label: "Scope Check",
+                kind: SettingKind::Flag,
+                target: Target::TriggerbotScopeCheck,
+            },
+            Setting {
+                label: "Velocity Check",
+                kind: SettingKind::Flag,
+                target: Target::TriggerbotVelocityCheck,
+            },
+            Setting {
+                label: "Wall Check",
+                kind: SettingKind::Flag,
+                target: Target::TriggerbotVisibility,
+            },
+            Setting {
+                label: "Delay Min",
+                kind: SettingKind::Number {
+                    min: 0,
+                    max: 5000,
+                    scale: 1.0,
+                    decimals: 0,
+                    suffix: "ms",
+                },
+                target: Target::TriggerbotDelayMin,
+            },
+            Setting {
+                label: "Delay Max",
+                kind: SettingKind::Number {
+                    min: 0,
+                    max: 5000,
+                    scale: 1.0,
+                    decimals: 0,
+                    suffix: "ms",
+                },
+                target: Target::TriggerbotDelayMax,
+            },
+            Setting {
+                label: "Shot Duration",
+                kind: SettingKind::Number {
+                    min: 0,
+                    max: 5000,
+                    scale: 1.0,
+                    decimals: 0,
+                    suffix: "ms",
+                },
+                target: Target::TriggerbotShotDuration,
+            },
+        ],
+    }, Module {
+        id: "rcs",
+        name: "RCS",
+        desc: "Компенсация отдачи записью углов",
+        keys: "rcs.*",
+        toggle: Target::RcsEnabled,
+        settings: vec![
+            Setting {
+                label: "Pitch Strength",
+                kind: SettingKind::Number {
+                    min: 0,
+                    max: 100,
+                    scale: 0.01,
+                    decimals: 2,
+                    suffix: "",
+                },
+                target: Target::RcsPitch,
+            },
+            Setting {
+                label: "Yaw Strength",
+                kind: SettingKind::Number {
+                    min: 0,
+                    max: 100,
+                    scale: 0.01,
+                    decimals: 2,
+                    suffix: "",
+                },
+                target: Target::RcsYaw,
+            },
+            Setting {
+                label: "Smooth",
+                kind: SettingKind::Number {
+                    min: 100,
+                    max: 2000,
+                    scale: 0.01,
+                    decimals: 2,
+                    suffix: "x",
+                },
+                target: Target::RcsSmooth,
+            },
+            Setting {
+                label: "Acceleration",
+                kind: SettingKind::Number {
+                    min: 0,
+                    max: 200,
+                    scale: 0.01,
+                    decimals: 2,
+                    suffix: "x",
+                },
+                target: Target::RcsAcceleration,
+            },
+            Setting {
+                label: "Accel Pitch",
+                kind: SettingKind::Number {
+                    min: 5,
+                    max: 400,
+                    scale: 0.01,
+                    decimals: 2,
+                    suffix: "x",
+                },
+                target: Target::RcsAccelPitch,
+            },
+            Setting {
+                label: "Accel Yaw",
+                kind: SettingKind::Number {
+                    min: 5,
+                    max: 400,
+                    scale: 0.01,
+                    decimals: 2,
+                    suffix: "x",
+                },
+                target: Target::RcsAccelYaw,
             },
         ],
     }];
@@ -1955,7 +2235,7 @@ mod tests {
                 assert!(bound, "setting {} is not bound", setting.label);
             }
         }
-        assert_eq!(toggles, 7);
+        assert_eq!(toggles, 9);
     }
 
     #[test]

@@ -80,6 +80,16 @@ pub struct AimOffsets {
     pub weapon_item: i32,
     /// `C_EconItemView::m_iItemDefinitionIndex`.
     pub weapon_item_definition_index: i32,
+    /// `C_CSPlayerPawn::m_iIDEntIndex` (entity under the crosshair).
+    pub crosshair_entity: i32,
+    /// `C_CSPlayerPawn::m_bIsScoped`.
+    pub is_scoped: i32,
+    /// `C_BasePlayerWeapon::m_iClip1` (relative to the active weapon).
+    pub clip1: i32,
+    /// `C_BasePlayerPawn::m_flFOVSensitivityAdjust`.
+    pub fov_sensitivity_adjust: i32,
+    /// `C_BasePlayerPawn::m_flMouseSensitivity`.
+    pub mouse_sensitivity: i32,
 }
 
 impl AimOffsets {
@@ -106,6 +116,11 @@ impl AimOffsets {
             weapon_attribute_manager: 0x1218,
             weapon_item: 0x50,
             weapon_item_definition_index: 0x10c2,
+            crosshair_entity: 0x4584,
+            is_scoped: 0x2d30,
+            clip1: 0x27b8,
+            fov_sensitivity_adjust: 0x1424,
+            mouse_sensitivity: 0x1428,
         }
     }
 
@@ -153,6 +168,14 @@ impl AimOffsets {
             &mut self.weapon_item_definition_index,
             fallback.weapon_item_definition_index,
         );
+        merge(&mut self.crosshair_entity, fallback.crosshair_entity);
+        merge(&mut self.is_scoped, fallback.is_scoped);
+        merge(&mut self.clip1, fallback.clip1);
+        merge(
+            &mut self.fov_sensitivity_adjust,
+            fallback.fov_sensitivity_adjust,
+        );
+        merge(&mut self.mouse_sensitivity, fallback.mouse_sensitivity);
     }
 
     fn from_scope(scope: &ModuleScope) -> Self {
@@ -177,6 +200,11 @@ impl AimOffsets {
             weapon_attribute_manager: field("C_EconEntity", "m_AttributeManager"),
             weapon_item: field("C_AttributeContainer", "m_Item"),
             weapon_item_definition_index: field("C_EconItemView", "m_iItemDefinitionIndex"),
+            crosshair_entity: field("C_CSPlayerPawn", "m_iIDEntIndex"),
+            is_scoped: field("C_CSPlayerPawn", "m_bIsScoped"),
+            clip1: field("C_BasePlayerWeapon", "m_iClip1"),
+            fov_sensitivity_adjust: field("C_BasePlayerPawn", "m_flFOVSensitivityAdjust"),
+            mouse_sensitivity: field("C_BasePlayerPawn", "m_flMouseSensitivity"),
         }
     }
 }
@@ -493,6 +521,11 @@ mod tests {
         assert!(fallback.aim_punch_services > 0);
         assert!(fallback.entity_spotted_state > 0);
         assert!(fallback.weapon_item_definition_index > 0);
+        assert_eq!(fallback.crosshair_entity, 0x4584);
+        assert_eq!(fallback.is_scoped, 0x2d30);
+        assert_eq!(fallback.clip1, 0x27b8);
+        assert_eq!(fallback.fov_sensitivity_adjust, 0x1424);
+        assert_eq!(fallback.mouse_sensitivity, 0x1428);
     }
 
     #[test]
