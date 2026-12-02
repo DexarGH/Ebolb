@@ -37,6 +37,16 @@ Developed by such legends as:
 
 **0% selfcode, 100% vibecode.**
 
+## Project origins
+
+VibeKill is built on top of [**Osiris**](https://github.com/danielkrupinski/Osiris),
+the original C++ CS2 internal. Osiris is the base project: its architecture,
+signatures, offsets and most gameplay features were the starting point.
+
+Ideas and ready-made solutions for the live physics BVH, map parsing and
+per-bone visibility checks were taken from
+[**deadlocked**](https://github.com/avitran0/deadlocked) (the `rust` branch).
+
 ## Quick Start
 
 **1. Build**
@@ -454,7 +464,8 @@ renderer backend and translations of this README.
 
 ### Parts of the code are taken from:
 
-- **Osiris** (original C++ project) — signatures, offsets, glow logic, HSB colors
+- **Osiris** (original C++ project) — base architecture, signatures, offsets, glow logic, HSB colors
+- **deadlocked** (`rust` branch) — live `VPhysWorld` BVH, map/BVH pipeline, per-bone visibility
 - **Big Pickle / OpenCode** — Rust architecture and runtime port
 
 ## License
