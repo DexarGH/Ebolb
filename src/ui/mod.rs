@@ -4,7 +4,7 @@
 //! immediate-mode layout, the shared status, and the pending-config channel
 //! used by the runtime.
 //!
-//! Set `OSIRIS_NO_UI=1` to start the runtime without the menu (automated
+//! Set `VIBEKILL_NO_UI=1` to start the runtime without the menu (automated
 //! builds, headless tests).
 
 pub(crate) mod draw;

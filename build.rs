@@ -1,10 +1,10 @@
 //! Build-time offset embedding.
 //!
-//! Reads the dump produced by `dumper` (`osiris-dumper`) and emits a Rust table
+//! Reads the dump produced by `dumper` (`vibekill-dumper`) and emits a Rust table
 //! that [`crate::cs2::Offsets`] uses instead of scanning signatures at runtime.
 //!
 //! The dump path defaults to `dumper/offsets.txt` and can be overridden with
-//! the `OSIRIS_OFFSETS` environment variable. When the file is missing the
+//! the `VIBEKILL_OFFSETS` environment variable. When the file is missing the
 //! table is empty and the runtime falls back to the signature scan.
 
 use std::fmt::Write as _;
@@ -15,12 +15,12 @@ fn main() {
         std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR is set by cargo"),
     );
     let default_path = manifest.join("dumper").join("offsets.txt");
-    let path = std::env::var_os("OSIRIS_OFFSETS")
+    let path = std::env::var_os("VIBEKILL_OFFSETS")
         .map(PathBuf::from)
         .unwrap_or(default_path);
 
     println!("cargo:rerun-if-changed={}", path.display());
-    println!("cargo:rerun-if-env-changed=OSIRIS_OFFSETS");
+    println!("cargo:rerun-if-env-changed=VIBEKILL_OFFSETS");
 
     let mut entries: Vec<(String, i64, bool)> = Vec::new();
     let mut imgui: Vec<(String, i64)> = Vec::new();
@@ -67,7 +67,7 @@ fn main() {
         }
         Err(error) => {
             println!(
-                "cargo:warning=osiris: no offset dump at {} ({error}); using the signature scan",
+                "cargo:warning=vibekill: no offset dump at {} ({error}); using the signature scan",
                 path.display()
             );
         }

@@ -1,2 +1,2 @@
 #!/bin/bash
-sudo gdb -batch-silent -p $(pidof cs2) -ex "call (void*)dlopen(\"$PWD/target/release/libosiris.so\", 2)"
+sudo gdb -batch-silent -p $(pidof cs2) -ex "call (void*)dlopen(\"$PWD/target/release/libvibekill.so\", 2)"

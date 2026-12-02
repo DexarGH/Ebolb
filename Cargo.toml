@@ -1,8 +1,8 @@
 [package]
-name = "osiris"
+name = "vibekill"
 version = "0.1.0"
 edition = "2021"
-description = "Rust rewrite of the Osiris CS2 cheat (core only, UI removed)"
+description = "Standalone Rust internal for Counter-Strike 2 on Linux"
 license = "MIT"
 
 [lib]

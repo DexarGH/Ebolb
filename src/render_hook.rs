@@ -1,6 +1,6 @@
 //! Game-thread render hook.
 //!
-//! Upstream Osiris drives its features from `CViewRender::OnRenderStart`
+//! The upstream C++ internal drives its features from `CViewRender::OnRenderStart`
 //! (vtable index 4, see `Hooks/ViewRenderHook.h`). The same hook is installed
 //! here with [`VmtHook`], so the world is read on the game's render thread
 //! instead of the polling thread. That removes the stale-pointer race the

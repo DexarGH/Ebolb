@@ -1,6 +1,6 @@
 //! Background runtime.
 //!
-//! The C++ Osiris initializes from the game thread through SDL hooks. This
+//! The upstream C++ project initializes from the game thread through SDL hooks. This
 //! rewrite has two modes:
 //!
 //! * **game-thread mode** — after startup, `CViewRender::OnRenderStart` is
@@ -303,7 +303,7 @@ pub fn start() {
     STOP.store(false, Ordering::SeqCst);
 
     let spawned = std::thread::Builder::new()
-        .name("osiris".to_owned())
+        .name("vibekill".to_owned())
         .stack_size(1 << 20)
         .spawn(run);
 
@@ -432,7 +432,7 @@ fn shutdown(message: &str) {
 fn run() {
     logging::init();
     logging::info(format!(
-        "Osiris {} starting ({})",
+        "VibeKill {} starting ({})",
         build::VERSION,
         std::env::consts::OS
     ));
@@ -528,7 +528,7 @@ fn run() {
         logging::warn("view_render not available; using the polling thread");
     }
     if from_dump {
-        logging::info("signature scan skipped; rerun osiris-dumper after a game update");
+        logging::info("signature scan skipped; rerun vibekill-dumper after a game update");
     } else {
         log_diagnostics(&client);
     }

@@ -4,7 +4,7 @@
 //! widgets. Since the UI is gone, settings are a small flat key/value file:
 //!
 //! ```text
-//! # Osiris configuration
+//! # VibeKill configuration
 //! bomb_timer.enabled = true
 //! bomb_timer.show_defuse_countdown = true
 //! ```
@@ -447,7 +447,7 @@ impl Config {
         use std::fmt::Write as _;
 
         let mut output = String::new();
-        let _ = writeln!(output, "# Osiris configuration");
+        let _ = writeln!(output, "# VibeKill configuration");
         let _ = writeln!(
             output,
             "# Generated automatically; edit and save to reload at runtime."
@@ -927,7 +927,7 @@ mod tests {
     fn saves_atomically_to_disk() {
         let mut path = std::env::temp_dir();
         path.push(format!(
-            "osiris-config-test-{}-{}.cfg",
+            "vibekill-config-test-{}-{}.cfg",
             std::process::id(),
             mtime_key()
         ));

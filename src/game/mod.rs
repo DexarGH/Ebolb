@@ -197,7 +197,7 @@ type SetSceneObjectAttribute = unsafe extern "C" fn(*mut c_void, u32, f64, f64);
 type AllocateAttributeList = unsafe extern "C" fn(*mut c_void, *mut c_void);
 
 /// `CSceneObject::m_nRenderableFlags` bits of scene objects model glow must
-/// leave alone: Osiris skips the viewmodel and objects culled from the
+/// leave alone: the upstream cheat skips the viewmodel and objects culled from the
 /// first-person view.
 const SCENEOBJECTFLAG_VIEWMODEL_LAYER: u64 = 1 << 8;
 const SCENEOBJECTFLAG_PIPELINE_SPECIFIC_2: u64 = 1 << 50;
@@ -454,7 +454,7 @@ impl<'offsets> Game<'offsets> {
     ///
     /// Logged at debug level while no player can be found, so a broken chain
     /// (null entity system, unreadable chunks, offsets that no longer match the
-    /// class layout) shows up in `osiris.log` instead of an empty snapshot with
+    /// class layout) shows up in `vibekill.log` instead of an empty snapshot with
     /// no explanation.
     pub unsafe fn entity_walk_report(&self) -> String {
         let Some(system) = self.entity_system() else {
@@ -610,7 +610,7 @@ impl<'offsets> Game<'offsets> {
     /// the same property the game uses for its own highlight effects, so it is
     /// written every tick (the client resets it between frames). `applied`
     /// remembers what was written so disabling a feature clears the glow
-    /// instead of leaving players lit. This is Osiris' *outline* glow; model
+    /// instead of leaving players lit. This is the upstream *outline* glow; model
     /// glow uses [`Self::apply_model_glow`].
     pub unsafe fn apply_outline_glow(
         &self,
@@ -683,7 +683,7 @@ impl<'offsets> Game<'offsets> {
         Some((memory, size as usize))
     }
 
-    /// Applies the game's spawn-protection model glow, exactly like Osiris'
+    /// Applies the game's spawn-protection model glow, exactly like the upstream
     /// `ModelGlow`.
     ///
     /// `CGlowProperty` only produces an outline, so model glow goes through the
@@ -698,7 +698,7 @@ impl<'offsets> Game<'offsets> {
         }
         if !self.model_glow_ready() {
             if !MODEL_GLOW_WARNED.swap(true, Ordering::SeqCst) {
-                logging::warn("model glow: scene-object offsets unavailable; rerun osiris-dumper");
+                logging::warn("model glow: scene-object offsets unavailable; rerun vibekill-dumper");
             }
             return;
         }
@@ -752,7 +752,7 @@ impl<'offsets> Game<'offsets> {
                 continue;
             }
 
-            // Osiris skips the viewmodel and objects culled from the
+            // The upstream cheat skips the viewmodel and objects culled from the
             // first-person view, otherwise the player's own weapon glows. The
             // offset is optional: without it every scene object is treated as
             // part of the world.
@@ -801,7 +801,7 @@ impl<'offsets> Game<'offsets> {
     }
 
     /// Attribute list of a scene object, allocated through the scene system
-    /// when the object has none yet (Osiris' `SceneObject::attributes`).
+    /// when the object has none yet (the upstream `SceneObject::attributes`).
     unsafe fn attributes(&self, attributes_address: usize, scene: usize) -> Option<usize> {
         if let Some(attributes) = platform::read_ptr(attributes_address) {
             if attributes != 0 && self.readable(attributes, 16) {

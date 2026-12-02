@@ -1,12 +1,12 @@
-# Osiris Rust — agent notes
+# VibeKill Rust — agent notes
 
 Read this before changing anything. It is the compressed state of the rewrite.
 
 ## Verified state (2026-11-30)
 
 - `cargo test` → **46/46 pass**.
-- `cargo build --release` → `.so` + `osiris-diag` built on Linux.
-- CLI smoke test: `OSIRIS_DIAG=1 osiris-diag --self --module libc.so.6`
+- `cargo build --release` → `.so` + `vibekill-diag` built on Linux.
+- CLI smoke test: `VIBEKILL_DIAG=1 vibekill-diag --self --module libc.so.6`
    prints 23 signatures, JSON parses, exit code 2 (patterns absent in libc).
 - The game's ImGui is dead code in this build: `ImGui::Render` was never called
   (checked in-game). The menu is its own X11 window, see "Overlay status".
@@ -20,12 +20,12 @@ Rerun `cargo test` after touching `pattern`, `cs2`, `config`, `game`,
 
 ```
 src/lib.rs          crate root; modules; #![allow(dead_code)] is intentional
-build.rs            parses dumper/offsets.txt ($OSIRIS_OFFSETS) into
+build.rs            parses dumper/offsets.txt ($VIBEKILL_OFFSETS) into
                     OUT_DIR/offsets.rs: DUMP_SOURCE + DUMPED table
-src/build.rs        names/constants: OSIRIS_DIR_NAME, CONFIG_FILE_NAME, TICK_HZ,
+src/build.rs        names/constants: VIBEKILL_DIR_NAME, CONFIG_FILE_NAME, TICK_HZ,
                     CLIENT_MODULE ("libclient.so"), VERSION
 src/entry.rs        .init_array constructor. Gated with `not(test)`; skipped in
-                    osiris-diag (exe name or OSIRIS_DIAG env var).
+                    vibekill-diag (exe name or VIBEKILL_DIAG env var).
 src/runtime.rs      startup thread + Shared state + on_game_frame() + fallback
 src/render_hook.rs  VMT hook on CViewRender::OnRenderStart (index 4)
 src/platform/mod.rs Module/Segment/Protection/Process; read/write/protect
@@ -52,9 +52,9 @@ src/ui/x11.rs       dlopen libX11, override-redirect window, input grabs
 src/ui/draw.rs      software rasterizer + Surface trait
 src/ui/font.rs      embedded bitmap font (ASCII + Cyrillic)
 src/ui/menu.rs      immediate-mode layout, all config bindings
-src/logging.rs      file logger, OSIRIS_LOG level override
-src/paths.rs        ~/OsirisCS2
-src/bin/osiris-diag.rs read-only signature report for a PID
+src/logging.rs      file logger, VIBEKILL_LOG level override
+src/paths.rs        ~/VibeKill
+src/bin/vibekill-diag.rs read-only signature report for a PID
 ```
 
 `Feature` and `Renderer` are `Send` because their objects live in
@@ -82,7 +82,7 @@ src/bin/osiris-diag.rs read-only signature report for a PID
    an override-redirect X11 window (780x700, `ui/x11.rs`) and rasterizes
    `ui::menu::Menu` with `ui::draw::Canvas`. The menu edits the same config
    file, saves it, and hands a copy back through `ui::take_pending_config()`;
-   the runtime applies it on the next tick. `OSIRIS_NO_UI=1` disables it.
+   the runtime applies it on the next tick. `VIBEKILL_NO_UI=1` disables it.
    INSERT is edge-detected from two sources: SDL's physical keyboard state
    (`SDL_GetKeyboardState`, SDL3 then SDL2, resolved lazily) and the passive X11
    grab on the root window. SDL is primary — CS2 keeps the keyboard, and under a
@@ -176,7 +176,7 @@ consumer.
 ## Offsets dump (build-time)
 
 `dumper/` is a **separate package** (not a workspace member) depending on the
-`osiris` rlib. `osiris-dumper` waits for a process whose `/proc/<pid>/comm` is
+`vibekill` rlib. `vibekill-dumper` waits for a process whose `/proc/<pid>/comm` is
 `cs2`, attaches read-only, waits for `libclient.so`, runs `Diagnostics::collect`
 over every `SPECS` entry and writes `dumper/offsets.txt`.
 
@@ -200,7 +200,7 @@ before falling back to `Offsets::scan`. `Offsets::scan` is the old resolve
 body. A missing/incomplete file logs a cargo warning and leaves `DUMPED`
 empty. Re-run the dumper + rebuild after a game update.
 
-`entry.rs::diagnostic_process` also skips `osiris-dumper*` by exe stem, so the
+`entry.rs::diagnostic_process` also skips `vibekill-dumper*` by exe stem, so the
 dumper never starts the game runtime. Dumper target dir is `/dumper/target/`
 (gitignored).
 
@@ -211,7 +211,7 @@ counts matches and resolves the first. `SpecScan { matches, resolved, error }`.
 `Diagnostics::collect` runs every `SPECS` entry and exposes `missing()`,
 `duplicates()`, `resolved_count()`, `is_complete()`, `table()`, `json()`.
 
-`osiris-diag` attaches read-only to a PID:
+`vibekill-diag` attaches read-only to a PID:
 
 - Uses `/proc/<pid>/maps` for modules, `/proc/<pid>/mem` via `FileExt::read_at`.
   Requires same user and ptrace permission (`kernel.yama.ptrace_scope`).
@@ -221,7 +221,7 @@ counts matches and resolves the first. `SpecScan { matches, resolved, error }`.
 - `--self` inspects its own process (works with any module, e.g. `libc.so.6`)
   and is the smoke test used in CI-less development.
 - Entry point is suppressed for this binary; keep that guard if the binary is
-  renamed (it also checks `OSIRIS_DIAG`).
+  renamed (it also checks `VIBEKILL_DIAG`).
 
 ## Glow (ModelGlow / OutlineGlow)
 
@@ -247,8 +247,8 @@ Ported from upstream `Features/Visuals/ModelGlow` + `OutlineGlow`:
 - **Outline** (`Game::apply_outline_glow`) writes the player's `CGlowProperty`
   (`ENTITY_GLOW = 0xd68` from the client schema dump): `m_iGlowType = 3`,
   `m_glowColorOverride`, `m_fGlowColor`, `m_bGlowing = 1`. This is a glow shell
-  around the model — Osiris' `OutlineGlow`.
-- **Model** (`Game::apply_model_glow`) does what Osiris' `ModelGlow` does and
+  around the model — the upstream `OutlineGlow`.
+- **Model** (`Game::apply_model_glow`) does what the upstream `ModelGlow` does and
   what the game does for spawn protection: it sets the scene-object attributes
   `SpawnInvulnerability = 1` and `InvulnerabilityColor = <rgba>` (murmur2 hashes
   `0x244EC9B0` / `0xB2CAF4DF`) through the scanned
@@ -256,7 +256,7 @@ Ported from upstream `Features/Visuals/ModelGlow` + `OutlineGlow`:
   `double`s, see `pack_attribute`). Clearing writes `SpawnInvulnerability = 0`.
 
 `C_BaseEntity::m_pRenderComponent`, `SceneObjectUpdaterHandle_t::sceneObject`
-and `CSceneObject::attributes` come from the corresponding Osiris patterns. The
+and `CSceneObject::attributes` come from the corresponding upstream patterns. The
 vector offset inside `CRenderComponent` is *not* trustworthy from the upstream
 pattern (it is read as one byte at the start of a wildcard run), so
 `Game::scene_layout` discovers it once by walking `0..0x80` in steps of 8 and
@@ -421,12 +421,12 @@ reported once. Reload is mtime-based (no watcher). Save is temp file + rename.
   `+0x4a0` and may call into the engine to refresh the scene node. **Never call
   it (or any other game function) from the polling thread** — `Game::game_thread`
   is false there and `players()` then reports `position: None`. Calling it from
-  the polling thread froze CS2 on the first tick: `~/OsirisCS2/osiris.log`
+  the polling thread froze CS2 on the first tick: `~/VibeKill/vibekill.log`
   ended ~0.2 s after `runtime started`, before the ImGui detour had ever been
   entered (`DETOUR_ENTRIES == 0`) and before the `CViewRender` hook installed.
 - Release uses `panic = "abort"`: a panic kills the game. Avoid `unwrap` in
   runtime paths.
-- A SIGSEGV in `libosiris.so` does not "hang" the game: CS2 then dumps core
+- A SIGSEGV in `libvibekill.so` does not "hang" the game: CS2 then dumps core
   (`CoreDumping: 1`, all threads in `do_exit`). Check `coredumpctl list` /
   `journalctl -k | grep segfault` before blaming the render hook.
 - The render hook runs arbitrary feature code on the render thread; keep ticks

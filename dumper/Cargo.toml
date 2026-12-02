@@ -1,16 +1,16 @@
 [package]
-name = "osiris-dumper"
+name = "vibekill-dumper"
 version = "0.1.0"
 edition = "2021"
 description = "Waits for CS2, scans libclient.so signatures and dumps offsets for the main crate"
 license = "MIT"
 
 [[bin]]
-name = "osiris-dumper"
+name = "vibekill-dumper"
 path = "src/main.rs"
 
 [dependencies]
-osiris = { path = ".." }
+vibekill = { path = ".." }
 
 [profile.release]
 opt-level = 3

@@ -336,6 +336,9 @@ ASALocalRun/
 /target/
 /dumper/target/
 
+# Rust source binaries (the Visual Studio rules above ignore every bin/ dir)
+!/src/bin/
+
 # Local tool state
 /.cloud-attachments/
 /.freebuff/

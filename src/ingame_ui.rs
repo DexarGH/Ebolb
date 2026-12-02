@@ -209,7 +209,7 @@ impl Hotkey {
 
 /// Starts the menu window once. Safe to call repeatedly.
 pub fn start(config_path: Option<PathBuf>) {
-    if std::env::var_os("OSIRIS_NO_UI").is_some() {
+    if std::env::var_os("VIBEKILL_NO_UI").is_some() {
         return;
     }
     if STARTED.swap(true, Ordering::SeqCst) {
@@ -217,7 +217,7 @@ pub fn start(config_path: Option<PathBuf>) {
     }
 
     let spawned = std::thread::Builder::new()
-        .name("osiris-menu".to_owned())
+        .name("vibekill-menu".to_owned())
         .stack_size(1 << 20)
         .spawn(move || run(config_path));
 

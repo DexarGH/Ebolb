@@ -1,6 +1,6 @@
 //! Screen-space player bounds for the in-world player info.
 //!
-//! Osiris' `PlayerInfoInWorld` anchors its panel at the player's feet, so the
+//! The upstream `PlayerInfoInWorld` anchors its panel at the player's feet, so the
 //! overlay only needs the projected feet point and the bounds the renderer
 //! uses to place the arrow and the health number under the model. Dimensions
 //! are an approximation: only the entity origin is known, so the head is
@@ -110,7 +110,7 @@ impl Feature for Esp {
         let (width, height) = projection_size(config);
 
         for player in &world.players {
-            // The original Osiris never draws a box on the local player.
+            // The upstream project never draws a box on the local player.
             if player.is_local {
                 continue;
             }

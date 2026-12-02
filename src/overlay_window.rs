@@ -21,9 +21,9 @@ use crate::ui::x11::Window;
 
 static STARTED: AtomicBool = AtomicBool::new(false);
 
-/// Starts the overlay thread once. `OSIRIS_NO_UI=1` disables it.
+/// Starts the overlay thread once. `VIBEKILL_NO_UI=1` disables it.
 pub fn start() {
-    if std::env::var_os("OSIRIS_NO_UI").is_some() {
+    if std::env::var_os("VIBEKILL_NO_UI").is_some() {
         return;
     }
     if STARTED.swap(true, Ordering::SeqCst) {
@@ -31,7 +31,7 @@ pub fn start() {
     }
 
     let spawned = std::thread::Builder::new()
-        .name("osiris-overlay".to_owned())
+        .name("vibekill-overlay".to_owned())
         .stack_size(1 << 20)
         .spawn(run);
 

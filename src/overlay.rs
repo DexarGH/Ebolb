@@ -96,7 +96,7 @@ pub struct OverlayRenderer {
     pub draw_list: DrawList,
 }
 
-/// Team 2 (T) is orange, team 3 (CT) is blue, like the original Osiris
+/// Team 2 (T) is orange, team 3 (CT) is blue, like the upstream
 /// default colours.
 fn team_color(team: u8) -> [u8; 4] {
     if team == 2 {
@@ -132,7 +132,7 @@ impl Renderer for OverlayRenderer {
         self.draw_list.commands.clear();
         let mut commands = Vec::new();
 
-        // Player info in world, the way Osiris draws it: a small arrow under
+        // Player info in world, the way the upstream cheat draws it: a small arrow under
         // the model that marks the player, with the health number below it.
         // There is no box and no health bar — upstream anchors a panel at the
         // player's feet (position arrow, health, weapon) instead.

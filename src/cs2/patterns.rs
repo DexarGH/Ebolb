@@ -2,7 +2,7 @@
 //!
 //! These are direct translations of the C++ `MemoryPatterns/<Platform>/*` and
 //! `MemoryPatterns/PatternTypes/*` files. If the game updates and a pattern
-//! breaks, compare with the upstream Osiris repository and update the strings
+//! breaks, compare with the upstream repository and update the strings
 //! and offsets below. Every missing pattern is reported by name at startup.
 
 use crate::pattern::PatternSpec;

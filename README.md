@@ -1,7 +1,7 @@
 <div align="center">
 
 <p>
-  <img src="logo.jpg" width="380" alt="Osiris CS2 logo">
+  <img src="logo.jpg" width="380" alt="VibeKill logo">
 </p>
 
 # VibeKill
@@ -43,6 +43,8 @@ VibeKill is built on top of [**Osiris**](https://github.com/danielkrupinski/Osir
 the original C++ CS2 internal. Osiris is the base project: its architecture,
 signatures, offsets and most gameplay features were the starting point.
 
+The project started as a beta rewrite and is now an independent project.
+
 Ideas and ready-made solutions for the live physics BVH, map parsing and
 per-bone visibility checks were taken from
 [**deadlocked**](https://github.com/avitran0/deadlocked) (the `rust` branch).
@@ -58,8 +60,8 @@ cargo build --release
 Produces:
 
 ```
-target/release/libosiris.so       # Linux
-target/release/osiris-diag        # CLI-отчёт по сигнатурам
+target/release/libvibekill.so       # Linux
+target/release/vibekill-diag        # CLI-отчёт по сигнатурам
 ```
 
 **2. Start CS2 and wait until the client module is fully loaded**
@@ -75,7 +77,7 @@ Linux (`inject.sh` использует `gdb` и `dlopen` в уже запуще
 Или через Steam launch options:
 
 ```
-LD_PRELOAD=/absolute/path/to/target/release/libosiris.so %command%
+LD_PRELOAD=/absolute/path/to/target/release/libvibekill.so %command%
 ```
 
 
@@ -89,7 +91,7 @@ LD_PRELOAD=/absolute/path/to/target/release/libosiris.so %command%
 конфиге: переключатель карточки пишет тот же ключ, что читает рантайм,
 ползунки меняют реальные hue, а `ПКМ` по карточке открывает панель настроек.
 Панель настроек — отдельное окно: её можно перетащить за заголовок в любое
-место экрана. Изменения сразу сохраняются в `~/OsirisCS2/configs/default.cfg`
+место экрана. Изменения сразу сохраняются в `~/VibeKill/configs/default.cfg`
 и подхватываются hot-reload'ом. Закрыть меню — `INSERT` или крестик. Если
 фокус уходит из игры, меню (вместе с панелями) скрывается и само появляется
 снова, когда игра возвращает фокус.
@@ -106,7 +108,7 @@ LD_PRELOAD=/absolute/path/to/target/release/libosiris.so %command%
 `XGrabPointer` с confine для этого не годится — CS2 сам держит указатель для
 mouse-look, и такой захват отклоняется.
 
-Чтобы запустить сеть без меню (CI, headless), установите `OSIRIS_NO_UI=1`.
+Чтобы запустить сеть без меню (CI, headless), установите `VIBEKILL_NO_UI=1`.
 
 > [!NOTE]
 > `INSERT` читается из физического состояния клавиатуры SDL внутри процесса
@@ -142,11 +144,11 @@ cargo build --release
 |---------|-------------|
 | `./inject.sh` | Найти `cs2` через `pidof` и `dlopen` библиотеку |
 | `LD_PRELOAD=... %command%` | Загрузить библиотеку при запуске игры (Linux) |
-| `./target/release/osiris-diag --pid <pid>` | Отчёт по 23 сигнатурам чужого процесса |
-| `./target/release/osiris-diag --pid <pid> --json` | То же, но JSON для скриптов |
-| `OSIRIS_DIAG=1 ./target/release/osiris-diag --self --module libc.so.6` | Smoke-test механизма чтения |
+| `./target/release/vibekill-diag --pid <pid>` | Отчёт по 23 сигнатурам чужого процесса |
+| `./target/release/vibekill-diag --pid <pid> --json` | То же, но JSON для скриптов |
+| `VIBEKILL_DIAG=1 ./target/release/vibekill-diag --self --module libc.so.6` | Smoke-test механизма чтения |
 
-Коды выхода `osiris-diag`: `0` — все сигнатуры найдены, `2` — есть
+Коды выхода `vibekill-diag`: `0` — все сигнатуры найдены, `2` — есть
 отсутствующие, `1` — ошибка аргументов/чтения. Чтение чужого процесса
 требует того же пользователя и разрешений ptrace
 (`kernel.yama.ptrace_scope`).
@@ -171,13 +173,13 @@ read-only, прогоняет все сигнатуры из `cs2::SPECS` по `
 ```bash
 cd dumper
 cargo build --release
-./target/release/osiris-dumper            # ждать cs2 и сдампить
-./target/release/osiris-dumper --pid 123 # или конкретный процесс
-./target/release/osiris-dumper --timeout 300 --output /tmp/offsets.txt
+./target/release/vibekill-dumper            # ждать cs2 и сдампить
+./target/release/vibekill-dumper --pid 123 # или конкретный процесс
+./target/release/vibekill-dumper --timeout 300 --output /tmp/offsets.txt
 ```
 
 `build.rs` основного крейта читает `dumper/offsets.txt` (путь можно
-переопределить через `OSIRIS_OFFSETS`) и вшивает значения в бинарник.
+переопределить через `VIBEKILL_OFFSETS`) и вшивает значения в бинарник.
 В рантайме `Offsets` берёт вшитую таблицу и не сканирует сигнатуры; если
 файла нет или он неполный — падает обратно на скан. После обновления игры
 перезапустите дампер и пересоберите проект.
@@ -254,7 +256,7 @@ cargo build --release
 
 * `PatternSpec` поддерживает `read`, `abs` (RIP-relative) и `get`
 * `Offsets::resolve` проверяет диапазон полей и пакетно сообщает промахи
-* `osiris-diag` читает память по `/proc/<pid>/maps` + `/proc/<pid>/mem`
+* `vibekill-diag` читает память по `/proc/<pid>/maps` + `/proc/<pid>/mem`
 * Каждый паттерн: имя, число совпадений, адрес/смещение, статус `ok` /
   `not found` / `ambiguous`
 * `view_render`, `player_controller_handle`, `player_color_index` — опциональные:
@@ -262,12 +264,12 @@ cargo build --release
 
 ### Config
 
-* Один плоский файл `~/OsirisCS2/configs/default.cfg`
+* Один плоский файл `~/VibeKill/configs/default.cfg`
 * `#` / `;` комментарии, булевы `1/true/yes/on`
 * Оттенки `0..=359`, невалидные значения сохраняют предыдущее
 * Неизвестные ключи игнорируются и пишутся в лог
-* Журнал: `~/OsirisCS2/osiris.log`, уровень задаётся
-  `OSIRIS_LOG=error|warn|info|debug|trace`
+* Журнал: `~/VibeKill/vibekill.log`, уровень задаётся
+  `VIBEKILL_LOG=error|warn|info|debug|trace`
 
 ```ini
 bomb_timer.enabled = true
@@ -305,7 +307,7 @@ glow.outline.player_color_mode = team
 * Меню — собственное X11-окно из процесса игры, программный растеризатор
 * `INSERT` — SDL `GetKeyboardState` + пассивный X11-grab (работает с фокусом игры)
 * `Renderer` / `DrawList` не знают о GPU и пока не имеют in-game бэкенда
-* `osiris-diag` переиспользует тот же сканер, что и рантайм
+* `vibekill-diag` переиспользует тот же сканер, что и рантайм
 * CI: `.github/workflows/rust.yml` (Linux test + build)
 * Файлы игры не трогаются — всё происходит в памяти процесса
 
@@ -327,7 +329,7 @@ glow.outline.player_color_mode = team
 ### How it works
 
 ```
-libosiris.so / osiris.dll
+libvibekill.so / vibekill.dll
           │
           ├─ entry        .init_array → runtime::start()
           ├─ runtime      wait for client module → resolve 23 signatures
@@ -361,7 +363,7 @@ Unload пока нет: процесс игры перезапускается, 
 VibeKill
 ├── src/
 │   ├── lib.rs              # корень крейта, список модулей
-│   ├── entry.rs            # .init_array (не в osiris-diag)
+│   ├── entry.rs            # .init_array (не в vibekill-diag)
 │   ├── runtime.rs          # startup, game-thread tick, polling fallback
 │   ├── render_hook.rs      # VMT-хук CViewRender::OnRenderStart
 │   ├── platform/           # Linux: модули, память, защита страниц
@@ -371,9 +373,9 @@ VibeKill
 │   ├── features/           # BombTimer, PlantAlert, Esp, ModelGlow, OutlineGlow
 │   ├── config/             # Config, GlowSettings, ConfigStore
 │   ├── overlay.rs          # Renderer, OverlayRenderer, DrawList
-│   ├── logging.rs          # файловый лог с OSIRIS_LOG
-│   ├── paths.rs            # ~/OsirisCS2
-│   └── bin/osiris-diag.rs  # CLI-отчёт по сигнатурам
+│   ├── logging.rs          # файловый лог с VIBEKILL_LOG
+│   ├── paths.rs            # ~/VibeKill
+│   └── bin/vibekill-diag.rs  # CLI-отчёт по сигнатурам
 ├── dumper/                 # отдельный крейт: ждёт cs2 и пишет offsets.txt
 ├── build.rs                # читает dumper/offsets.txt и вшивает оффсеты
 ├── .ai.readme              # полная карта архитектуры для агентов
@@ -390,7 +392,7 @@ VibeKill
 <details>
 <summary>Where are my configs and logs?</summary>
 
-`~/OsirisCS2`: `configs/default.cfg`, `osiris.log`. Файл создаётся при первом
+`~/VibeKill`: `configs/default.cfg`, `vibekill.log`. Файл создаётся при первом
 запуске.
 Если домашний каталог недоступен, конфиг остаётся только в памяти.
 
@@ -404,7 +406,7 @@ VibeKill
 Check that CS2 is fully loaded, `libclient.so` is present, and
 the library architecture matches the game (x86_64). `inject.sh`
 needs `sudo` and `gdb`; alternatively use `LD_PRELOAD` at launch. Log level
-`OSIRIS_LOG=debug` shows the full signature table.
+`VIBEKILL_LOG=debug` shows the full signature table.
 
 </details>
 
@@ -413,7 +415,7 @@ needs `sudo` and `gdb`; alternatively use `LD_PRELOAD` at launch. Log level
 <details>
 <summary>Signatures are missing after a game update</summary>
 
-Run `osiris-diag --pid <pid>` and compare names with the startup warning. The
+Run `vibekill-diag --pid <pid>` and compare names with the startup warning. The
 runtime retries every 5 s while loading, then gives up on required patterns;
 update `src/cs2/patterns.rs` and restart the game.
 
@@ -425,10 +427,10 @@ update `src/cs2/patterns.rs` and restart the game.
 <summary>Why is ESP not drawn / glow not visible?</summary>
 
 ESP is rasterized by the full-screen X11 overlay (`overlay_window.rs`): if it
-is missing, check `osiris.log` for `esp overlay: no 32-bit ARGB visual or
+is missing, check `vibekill.log` for `esp overlay: no 32-bit ARGB visual or
 libXext`. Outline glow is written into each player's `CGlowProperty` every tick;
 if it does not show, the `m_Glow` offset in `src/cs2/mod.rs` no longer matches
-the game build (rerun `osiris-dumper`). Model glow uses the scene-object
+the game build (rerun `vibekill-dumper`). Model glow uses the scene-object
 attribute chain: when it cannot be validated (e.g. outside a match), the log
 repeats once: `model glow: scene-object chain not resolved yet; retrying`.
 
@@ -440,7 +442,7 @@ repeats once: `model glow: scene-object chain not resolved yet; retrying`.
 <summary>Does it modify my game installation?</summary>
 
 No game files are written. Runtime reads/writes process memory only; configs
-and logs live in `OsirisCS2`. There is no clean runtime unload — restart the
+and logs live in `VibeKill`. There is no clean runtime unload — restart the
 game.
 
 </details>

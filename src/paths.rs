@@ -1,18 +1,18 @@
-//! Locations of the Osiris directory, config files and logs.
+//! Locations of the VibeKill directory, config files and logs.
 
 use std::path::PathBuf;
 
 use crate::build;
 
-/// `$HOME/OsirisCS2`.
-pub fn osiris_dir() -> Option<PathBuf> {
+/// `$HOME/VibeKill`.
+pub fn vibekill_dir() -> Option<PathBuf> {
     let base = std::env::var_os("HOME")?;
 
-    Some(PathBuf::from(base).join(build::OSIRIS_DIR_NAME))
+    Some(PathBuf::from(base).join(build::VIBEKILL_DIR_NAME))
 }
 
 pub fn config_dir() -> Option<PathBuf> {
-    Some(osiris_dir()?.join(build::CONFIG_DIR_NAME))
+    Some(vibekill_dir()?.join(build::CONFIG_DIR_NAME))
 }
 
 pub fn config_file() -> Option<PathBuf> {
@@ -20,5 +20,5 @@ pub fn config_file() -> Option<PathBuf> {
 }
 
 pub fn log_file() -> Option<PathBuf> {
-    Some(osiris_dir()?.join(build::LOG_FILE_NAME))
+    Some(vibekill_dir()?.join(build::LOG_FILE_NAME))
 }
