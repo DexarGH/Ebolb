@@ -6,9 +6,11 @@
 //! [`platform::readable_ranges`]: a stale pointer or a layout change after a
 //! game update used to raise SIGSEGV and make the game dump core for minutes.
 
+pub mod aimbot;
 pub mod w2s;
 
 use std::ffi::c_void;
+use std::ops::{Add, Div, Mul, Sub};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::cs2::{self, Offsets};
@@ -21,6 +23,106 @@ pub struct Vec3 {
     pub x: f32,
     pub y: f32,
     pub z: f32,
+}
+
+impl Vec3 {
+    pub const ZERO: Self = Self {
+        x: 0.0,
+        y: 0.0,
+        z: 0.0,
+    };
+
+    pub const fn new(x: f32, y: f32, z: f32) -> Self {
+        Self { x, y, z }
+    }
+
+    pub fn length(self) -> f32 {
+        (self.x * self.x + self.y * self.y + self.z * self.z).sqrt()
+    }
+
+    pub fn distance(self, other: Self) -> f32 {
+        (self - other).length()
+    }
+
+    pub fn is_finite(self) -> bool {
+        self.x.is_finite() && self.y.is_finite() && self.z.is_finite()
+    }
+}
+
+impl Add for Vec3 {
+    type Output = Self;
+
+    fn add(self, other: Self) -> Self {
+        Self::new(self.x + other.x, self.y + other.y, self.z + other.z)
+    }
+}
+
+impl Sub for Vec3 {
+    type Output = Self;
+
+    fn sub(self, other: Self) -> Self {
+        Self::new(self.x - other.x, self.y - other.y, self.z - other.z)
+    }
+}
+
+impl Mul<f32> for Vec3 {
+    type Output = Self;
+
+    fn mul(self, scalar: f32) -> Self {
+        Self::new(self.x * scalar, self.y * scalar, self.z * scalar)
+    }
+}
+
+/// View angles: `x` is pitch, `y` is yaw (degrees), matching the game's
+/// `QAngle` layout.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Vec2 {
+    pub x: f32,
+    pub y: f32,
+}
+
+impl Vec2 {
+    pub const ZERO: Self = Self { x: 0.0, y: 0.0 };
+
+    pub const fn new(x: f32, y: f32) -> Self {
+        Self { x, y }
+    }
+
+    pub fn length(self) -> f32 {
+        (self.x * self.x + self.y * self.y).sqrt()
+    }
+}
+
+impl Add for Vec2 {
+    type Output = Self;
+
+    fn add(self, other: Self) -> Self {
+        Self::new(self.x + other.x, self.y + other.y)
+    }
+}
+
+impl Sub for Vec2 {
+    type Output = Self;
+
+    fn sub(self, other: Self) -> Self {
+        Self::new(self.x - other.x, self.y - other.y)
+    }
+}
+
+impl Mul<f32> for Vec2 {
+    type Output = Self;
+
+    fn mul(self, scalar: f32) -> Self {
+        Self::new(self.x * scalar, self.y * scalar)
+    }
+}
+
+impl Div<f32> for Vec2 {
+    type Output = Self;
+
+    fn div(self, scalar: f32) -> Self {
+        Self::new(self.x / scalar, self.y / scalar)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -400,9 +502,7 @@ impl<'offsets> Game<'offsets> {
                         player_like += 1;
                     }
                     if samples.len() < 6 {
-                        samples.push(format!(
-                            "{handle:#x}: hp={health} team={team} life={life}"
-                        ));
+                        samples.push(format!("{handle:#x}: hp={health} team={team} life={life}"));
                     }
                 }
             }
@@ -509,7 +609,11 @@ impl<'offsets> Game<'offsets> {
     /// remembers what was written so disabling a feature clears the glow
     /// instead of leaving players lit. This is Osiris' *outline* glow; model
     /// glow uses [`Self::apply_model_glow`].
-    pub unsafe fn apply_outline_glow(&self, targets: &[(usize, [u8; 4])], applied: &mut Vec<usize>) {
+    pub unsafe fn apply_outline_glow(
+        &self,
+        targets: &[(usize, [u8; 4])],
+        applied: &mut Vec<usize>,
+    ) {
         for &(entity, color) in targets {
             self.set_glow(entity, Some(color));
         }

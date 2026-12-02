@@ -46,42 +46,85 @@ extern "C" {
 }
 
 const RTLD_LAZY: c_int = 1;
+const RTLD_NOLOAD: c_int = 0x00004;
 
 type SdlGetKeyboardState = unsafe extern "C" fn(*mut c_int) -> *const u8;
+type SdlGetMouseState = unsafe extern "C" fn(*mut c_int, *mut c_int) -> u32;
+type SdlGetScancodeFromKey = unsafe extern "C" fn(u32, *mut c_void) -> u32;
+type SdlPumpEvents = unsafe extern "C" fn();
 
 /// SDL keyboard state. The game pumps SDL events on its own threads, so the
 /// scancode array reflects the physical Insert key even when the game window
 /// has focus and X11 never sees the key press.
 struct SdlKeyboard {
     get_keyboard_state: SdlGetKeyboardState,
+    get_mouse_state: SdlGetMouseState,
+    get_scancode_from_key: SdlGetScancodeFromKey,
+    pump_events: SdlPumpEvents,
 }
 
 impl SdlKeyboard {
     /// Tries SDL3 first (CS2 ships SDL3), then SDL2.
+    /// Prefers an already-loaded copy (RTLD_NOLOAD) so we share the game's
+    /// state instead of creating a second, always-empty SDL instance.
     fn load() -> Option<Self> {
         unsafe {
             for library in [c"libSDL3.so.0", c"libSDL2-2.0.so.0"] {
-                let handle = dlopen(library.as_ptr(), RTLD_LAZY);
-                if handle.is_null() {
-                    continue;
+                for flags in [RTLD_NOLOAD | RTLD_LAZY, RTLD_LAZY] {
+                    let handle = dlopen(library.as_ptr(), flags);
+                    if handle.is_null() {
+                        continue;
+                    }
+                    let kb = dlsym(handle, c"SDL_GetKeyboardState".as_ptr());
+                    let mouse = dlsym(handle, c"SDL_GetMouseState".as_ptr());
+                    let scancode = dlsym(handle, c"SDL_GetScancodeFromKey".as_ptr());
+                    let pump = dlsym(handle, c"SDL_PumpEvents".as_ptr());
+                    if kb.is_null() || mouse.is_null() || scancode.is_null() || pump.is_null() {
+                        continue;
+                    }
+                    return Some(Self {
+                        get_keyboard_state: std::mem::transmute(kb),
+                        get_mouse_state: std::mem::transmute(mouse),
+                        get_scancode_from_key: std::mem::transmute(scancode),
+                        pump_events: std::mem::transmute(pump),
+                    });
                 }
-                let address = dlsym(handle, c"SDL_GetKeyboardState".as_ptr());
-                if address.is_null() {
-                    continue;
-                }
-                let get_keyboard_state: SdlGetKeyboardState = std::mem::transmute(address);
-                return Some(Self { get_keyboard_state });
             }
             None
         }
     }
 
     fn insert_down(&self) -> Option<bool> {
+        self.key_down(SDL_SCANCODE_INSERT as u16)
+    }
+
+    fn key_down(&self, scancode: u16) -> Option<bool> {
         let state = unsafe { (self.get_keyboard_state)(std::ptr::null_mut()) };
         if state.is_null() {
             return None;
         }
-        Some(unsafe { *state.add(SDL_SCANCODE_INSERT) } != 0)
+        Some(unsafe { *state.add(scancode as usize) } != 0)
+    }
+
+    fn mouse_down(&self, button: u8) -> Option<bool> {
+        if !(1..=32).contains(&button) {
+            return None;
+        }
+        let state = unsafe { (self.get_mouse_state)(std::ptr::null_mut(), std::ptr::null_mut()) };
+        Some(state & (1u32 << (button - 1)) != 0)
+    }
+
+    pub fn scancode_from_keysym(&self, keysym: u64) -> Option<u16> {
+        let scancode = unsafe { (self.get_scancode_from_key)(keysym as u32, std::ptr::null_mut()) };
+        if scancode == 0 {
+            None
+        } else {
+            Some(scancode as u16)
+        }
+    }
+
+    pub fn pump(&self) {
+        unsafe { (self.pump_events)() };
     }
 }
 
@@ -97,6 +140,45 @@ fn sdl() -> Option<&'static SdlKeyboard> {
         loaded
     });
     loaded.as_ref()
+}
+
+/// Reads a physical keyboard key through SDL. `None` means SDL is not loaded
+/// yet or the scancode is out of range.
+pub fn sdl_available() -> bool {
+    sdl().is_some()
+}
+
+pub fn sdl_scancode_from_keysym(keysym: u64) -> Option<u16> {
+    sdl()?.scancode_from_keysym(keysym)
+}
+
+pub fn sdl_pump_events() {
+    if let Some(sdl) = sdl() {
+        sdl.pump();
+    }
+}
+
+pub fn keyboard_key_down(scancode: u16) -> Option<bool> {
+    sdl()?.key_down(scancode)
+}
+
+/// Reads a mouse button (1 = left, 2 = middle, 3 = right, 4/5 = side buttons).
+pub fn mouse_button_down(button: u8) -> Option<bool> {
+    sdl()?.mouse_down(button)
+}
+
+/// Returns the raw SDL keyboard state array and its length.
+pub fn sdl_keyboard_state() -> Option<(*const u8, usize)> {
+    let sdl = sdl()?;
+    let mut numkeys = 0;
+    let state = unsafe { (sdl.get_keyboard_state)(&mut numkeys) };
+    if state.is_null() {
+        None
+    } else if numkeys <= 0 {
+        Some((state, 512))
+    } else {
+        Some((state, numkeys as usize))
+    }
 }
 
 /// Edge-triggered Insert state for the menu toggle. `None` means SDL is not
@@ -182,9 +264,7 @@ impl PanelWindow {
         let width = menu::DETACHED_W as usize;
         let Some(window) = ui::x11::Window::open_panel(width, height) else {
             if !PANEL_WARNED.swap(true, Ordering::SeqCst) {
-                logging::warn(
-                    "menu: cannot create settings panel windows (libXext unavailable?)",
-                );
+                logging::warn("menu: cannot create settings panel windows (libXext unavailable?)");
             }
             return None;
         };
@@ -308,6 +388,7 @@ fn run(config_path: Option<PathBuf>) {
     let mut last_check = Instant::now();
     let mut focus_check = Instant::now();
     let mut known_mtime = mtime(path);
+    let mut was_binding = false;
 
     loop {
         let mut toggle = false;
@@ -316,6 +397,44 @@ fn run(config_path: Option<PathBuf>) {
             let Some(event) = window.next_event() else {
                 continue;
             };
+            // While binding, capture the next X11 key/button directly from the
+            // menu window instead of relying on SDL state, which the game does
+            // not update while the menu holds the keyboard grab.
+            if visible && menu.is_binding_hotkey() {
+                match event.kind {
+                    2 => {
+                        let keysym = window.keycode_to_keysym(event.code);
+                        if keysym == 0x001b || keysym == 0xff1b {
+                            menu.cancel_binding_hotkey();
+                        } else if let Some(scancode) =
+                            crate::ingame_ui::sdl_scancode_from_keysym(keysym)
+                        {
+                            logging::info(format!("bind: key {}", scancode));
+                            crate::ui::submit_bound_hotkey(crate::config::AimHotkey::Key(
+                                scancode,
+                            ));
+                        } else {
+                            logging::warn(format!("bind: unmapped key keysym={:#x}", keysym));
+                        }
+                        continue;
+                    }
+                    4 => {
+                        let hotkey = match event.code {
+                            1 => Some(crate::config::AimHotkey::Mouse1),
+                            2 => Some(crate::config::AimHotkey::Mouse2),
+                            8 => Some(crate::config::AimHotkey::Mouse4),
+                            9 => Some(crate::config::AimHotkey::Mouse5),
+                            _ => None,
+                        };
+                        if let Some(hotkey) = hotkey {
+                            logging::info(format!("bind: mouse {}", event.code));
+                            crate::ui::submit_bound_hotkey(hotkey);
+                        }
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
             if event.kind == 34 {
                 continue;
             }
@@ -332,10 +451,8 @@ fn run(config_path: Option<PathBuf>) {
             let mut local = event;
             local.x -= origin.0;
             local.y -= origin.1;
-            let in_title = local.x >= 0
-                && local.x < menu::WIDTH as i32
-                && local.y >= 0
-                && local.y <= TITLE_H;
+            let in_title =
+                local.x >= 0 && local.x < menu::WIDTH as i32 && local.y >= 0 && local.y <= TITLE_H;
             if event.kind == 4 && event.code == 1 && in_title {
                 menu.begin_drag(origin.0, origin.1, event.root_x, event.root_y);
             }
@@ -353,6 +470,17 @@ fn run(config_path: Option<PathBuf>) {
         // menu coordinates; the root coordinates keep window dragging intact.
         if visible {
             drain_panel_events(&mut panels, &mut menu, &mut window, &mut origin);
+        }
+
+        // Track bind mode transitions for logging only; actual capture happens
+        // from X11 key/button events above.
+        if visible && menu.is_binding_hotkey() {
+            if !was_binding {
+                was_binding = true;
+                logging::info(format!("bind: started (x11, sdl={})", crate::ingame_ui::sdl_available()));
+            }
+        } else {
+            was_binding = false;
         }
 
         // SDL sees Insert even when the game window holds the keyboard.
@@ -457,9 +585,7 @@ fn run(config_path: Option<PathBuf>) {
                         line.split_whitespace()
                             .last()
                             .map(|p| {
-                                std::path::Path::new(p)
-                                    .file_name()
-                                    .and_then(|n| n.to_str())
+                                std::path::Path::new(p).file_name().and_then(|n| n.to_str())
                                     == Some(crate::build::CLIENT_MODULE)
                             })
                             .unwrap_or(false)
@@ -562,7 +688,12 @@ fn run(config_path: Option<PathBuf>) {
                     &mut pixels,
                     window_width,
                     window_height,
-                    (previous.0, previous.1, menu::WIDTH as i32, menu::HEIGHT as i32),
+                    (
+                        previous.0,
+                        previous.1,
+                        menu::WIDTH as i32,
+                        menu::HEIGHT as i32,
+                    ),
                     &dim,
                 );
             }
@@ -596,7 +727,12 @@ fn run(config_path: Option<PathBuf>) {
         } else {
             let dirty = match previous_origin {
                 Some(previous) if previous != origin => union(
-                    (previous.0, previous.1, menu::WIDTH as i32, menu::HEIGHT as i32),
+                    (
+                        previous.0,
+                        previous.1,
+                        menu::WIDTH as i32,
+                        menu::HEIGHT as i32,
+                    ),
                     (origin.0, origin.1, menu::WIDTH as i32, menu::HEIGHT as i32),
                 ),
                 _ => (origin.0, origin.1, menu::WIDTH as i32, menu::HEIGHT as i32),

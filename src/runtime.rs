@@ -19,9 +19,10 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use crate::build;
-use crate::config::ConfigStore;
+use crate::config::{AimKeyMode, ConfigStore};
 use crate::cs2::{Diagnostics, Offsets};
 use crate::features::{default_features, Feature, Frame};
+use crate::game::aimbot::AimbotState;
 use crate::game::Game;
 use crate::ingame_ui;
 use crate::logging;
@@ -51,6 +52,12 @@ struct Shared {
     outline_glow_applied: Vec<usize>,
     /// Entities whose model glow was last applied, see [`Self::outline_glow_applied`].
     model_glow_applied: Vec<usize>,
+    aimbot: AimbotState,
+    /// Last sampled state of the configured aim hotkey, for edge-triggered
+    /// `toggle` mode.
+    aimbot_hotkey_down: bool,
+    /// Latched state for `toggle` mode.
+    aimbot_hotkey_active: bool,
     last_tick: Instant,
     last_status_log: Instant,
     last_entity_log: Instant,
@@ -89,6 +96,50 @@ impl Shared {
         self.frame.clear();
         for feature in &mut self.features {
             feature.update(&settings, &snapshot, &mut self.frame);
+        }
+
+        // Writing view angles is engine state, like the glows below. It only
+        // happens on the game thread; the polling tick is a no-op.
+        let aim = &settings.aimbot;
+        let hotkey_down = if aim.hotkey.is_none() {
+            true
+        } else {
+            aim.hotkey
+                .mouse_button()
+                .and_then(crate::ingame_ui::mouse_button_down)
+                .or_else(|| {
+                    aim.hotkey
+                        .scancode()
+                        .and_then(crate::ingame_ui::keyboard_key_down)
+                })
+                .unwrap_or(true)
+        };
+        let aim_active = if !settings.aimbot_enabled {
+            false
+        } else if aim.enable_override || aim.hotkey.is_none() {
+            true
+        } else {
+            match aim.mode {
+                AimKeyMode::Hold => hotkey_down,
+                AimKeyMode::Toggle => {
+                    if hotkey_down && !self.aimbot_hotkey_down {
+                        self.aimbot_hotkey_active = !self.aimbot_hotkey_active;
+                    }
+                    self.aimbot_hotkey_active
+                }
+            }
+        };
+        self.aimbot_hotkey_down = hotkey_down;
+        if !settings.aimbot_enabled {
+            self.aimbot_hotkey_active = false;
+        }
+
+        if aim_active {
+            unsafe {
+                game.aimbot(aim, &snapshot, &mut self.aimbot);
+            }
+        } else {
+            self.aimbot.reset();
         }
 
         // Both glows are engine state, not draw commands: write them every
@@ -157,7 +208,9 @@ impl Shared {
             && self.last_entity_log.elapsed() >= Duration::from_secs(5)
         {
             self.last_entity_log = Instant::now();
-            logging::debug(format!("entity walk: {}", unsafe { game.entity_walk_report() }));
+            logging::debug(format!("entity walk: {}", unsafe {
+                game.entity_walk_report()
+            }));
         }
 
         if self.last_status_log.elapsed() >= Duration::from_secs(10) {
@@ -337,7 +390,7 @@ fn run() {
     ingame_ui::start(paths::config_file());
     crate::overlay_window::start();
 
-    let (offsets, from_dump) = match Offsets::from_dump(client.base()) {
+    let (mut offsets, from_dump) = match Offsets::from_dump(client.base()) {
         Some(offsets) => {
             logging::info(format!(
                 "offsets loaded from build-time dump ({})",
@@ -364,6 +417,45 @@ fn run() {
             (offsets, false)
         }
     };
+    // The dump stores signature offsets only; aimbot fields live in the
+    // schema. Resolve them after the client is up and retry briefly in case
+    // `libschemasystem.so` is still being mapped.
+    offsets.aim = crate::cs2::schema::resolve_aim_offsets();
+    if offsets.aim.is_none() {
+        for _ in 0..10 {
+            if !sleep(Duration::from_millis(200)) {
+                return;
+            }
+            if let Some(aim) = crate::cs2::schema::resolve_aim_offsets() {
+                offsets.aim = Some(aim);
+                break;
+            }
+        }
+    }
+    match &offsets.aim {
+        Some(aim) => logging::info(format!(
+            "aimbot offsets: v_angle=+{:#x} bones=+{:#x} view_offset=+{:#x}",
+            aim.view_angles, aim.game_scene_node, aim.eye_offset
+        )),
+        None => {
+            logging::warn("aimbot offsets: game schema unavailable, using built-in fallback");
+            offsets.aim = Some(crate::cs2::schema::fallback_aim_offsets());
+        }
+    }
+
+    // Writing `v_angle` alone is not enough once the input system rebuilds the
+    // user command. Locate `CCSGOInput` too so both copies get the new angles.
+    offsets.input = crate::cs2::input::resolve();
+    match offsets.input {
+        Some(input) => logging::info(format!(
+            "CCSGOInput found at {:#x} (view angles +{:#x})",
+            input.instance, input.view_angles
+        )),
+        None => logging::warn(
+            "CCSGOInput not found; aimbot writes v_angle only (input may overwrite it)",
+        ),
+    }
+
     logging::info(format!("offsets ready: {}", offsets.summary()));
     if offsets.view_render == 0 {
         logging::warn("view_render not available; using the polling thread");
@@ -386,6 +478,9 @@ fn run() {
         frame: Frame::default(),
         outline_glow_applied: Vec::new(),
         model_glow_applied: Vec::new(),
+        aimbot: AimbotState::default(),
+        aimbot_hotkey_down: false,
+        aimbot_hotkey_active: false,
         last_tick: Instant::now(),
         last_status_log: Instant::now(),
         last_entity_log: Instant::now(),

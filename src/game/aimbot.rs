@@ -1,0 +1,442 @@
+//! Internal aimbot, ported from deadlocked's `cs2/features/aimbot.rs`.
+//!
+//! The external cheat converts the angle difference into relative mouse
+//! deltas. VibeKill lives inside CS2, so the same angle step is written
+//! directly to the local pawn's `v_angle` (and `m_angEyeAngles`) once per game
+//! tick. There is no mouse loop and no sensitivity scaling: both belong to the
+//! uinput path that cannot exist in-process.
+
+use std::mem::size_of;
+
+use crate::config::{AimSettings, AimTargetingMode};
+use crate::cs2::schema::AimOffsets;
+use crate::features::aimbot::{
+    angle_delta, angles_from_vector, angles_to_fov, distance_scale, vec2_clamp,
+};
+use crate::game::{Game, Snapshot, Vec2, Vec3};
+use crate::platform;
+
+/// `MESH_SKELETON_BONE_COUNT`; transforms are 32 bytes each.
+const MAX_BONES: u8 = 96;
+
+/// Smoothed angle step kept between ticks, mirroring the external `inertia`
+/// field. Reset whenever the aimbot is inactive so it does not snap back.
+#[derive(Clone, Debug, Default)]
+pub struct AimbotState {
+    step: Vec2,
+}
+
+impl AimbotState {
+    pub fn reset(&mut self) {
+        self.step = Vec2::ZERO;
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WeaponClass {
+    Unknown,
+    Knife,
+    Grenade,
+    Sniper,
+    Other,
+}
+
+impl WeaponClass {
+    fn from_index(index: i32) -> Self {
+        match index {
+            9 | 11 | 38 | 40 => Self::Sniper,
+            42 | 59 | 500..=526 => Self::Knife,
+            43..=48 => Self::Grenade,
+            index if index <= 0 => Self::Unknown,
+            _ => Self::Other,
+        }
+    }
+
+    fn disallowed(self) -> bool {
+        matches!(self, Self::Unknown | Self::Knife | Self::Grenade)
+    }
+}
+
+impl Game<'_> {
+    /// Selects the best target and writes a smoothed step towards it.
+    ///
+    /// Returns `false` when nothing was written. Only runs on the game thread:
+    /// writing view angles from the polling thread would race the input system,
+    /// and the bone reads would touch pointers the game may be updating.
+    pub unsafe fn aimbot(
+        &self,
+        settings: &AimSettings,
+        world: &Snapshot,
+        state: &mut AimbotState,
+    ) -> bool {
+        if !self.game_thread {
+            state.reset();
+            return false;
+        }
+
+        let Some(aim) = self.offsets.aim.as_ref().filter(|aim| aim.is_ready()) else {
+            state.reset();
+            return false;
+        };
+        let Some(local_pawn) = world.local_pawn else {
+            state.reset();
+            return false;
+        };
+        let Some(local_team) = world.local_team else {
+            state.reset();
+            return false;
+        };
+        let Some(view_angles) = self.read_angles(local_pawn, aim.view_angles) else {
+            state.reset();
+            return false;
+        };
+        let Some(eye_position) = self.eye_position(local_pawn, world, aim) else {
+            state.reset();
+            return false;
+        };
+
+        if aim.shots_fired > 0 {
+            // A failed read is treated as "no shots fired yet"; a negative or
+            // absurdly large value is almost certainly a stale/wrong offset and
+            // must not disable aiming.
+            let shots = self
+                .read_field::<i32>(local_pawn, aim.shots_fired)
+                .unwrap_or(0)
+                .max(0);
+            if shots < settings.start_bullet && settings.start_bullet > 0 {
+                state.reset();
+                return false;
+            }
+        }
+
+        if settings.flash_check && aim.flash_duration > 0 {
+            let flashed = self
+                .read_field::<f32>(local_pawn, aim.flash_duration)
+                .unwrap_or(0.0);
+            // Treat clearly invalid reads (NaN, negative, or impossibly large)
+            // as "not flashed" so a wrong offset cannot silence the aimbot.
+            if flashed.is_finite() && flashed > 0.2 && flashed < 10.0 {
+                state.reset();
+                return false;
+            }
+        }
+
+        // A failed weapon read must not disable aiming: the item chain is
+        // optional and a knife/grenade filter is a nicety. Unknown items are
+        // treated as ordinary guns, which still only changes view angles.
+        let weapon_class = match self.weapon_item_index(local_pawn, aim) {
+            Some(index) if index > 0 => WeaponClass::from_index(index),
+            _ => WeaponClass::Other,
+        };
+        if weapon_class.disallowed() {
+            state.reset();
+            return false;
+        }
+
+        let aim_punch = if weapon_class == WeaponClass::Sniper {
+            Vec2::ZERO
+        } else {
+            self.aim_punch(local_pawn, aim) * 2.0
+        };
+
+        let prediction_time = settings.prediction_time.clamp(0.0, 0.25);
+        let mut best: Option<(Vec2, f32, f32)> = None;
+        // If the configured filter (enemies only by default) leaves no
+        // target, retry once while also considering teammates. This keeps the
+        // aimbot usable on same-team/FFA servers without changing the default
+        // preference for enemies.
+        let mut include_friendlies = settings.target_friendlies;
+        for _pass in 0..2 {
+            best = None;
+
+        for player in &world.players {
+            if player.is_local {
+                continue;
+            }
+            if !include_friendlies && player.team == local_team {
+                continue;
+            }
+            if settings.visibility_check && !self.is_spotted(player.entity, aim) {
+                continue;
+            }
+
+            let lead = if aim.velocity > 0 {
+                self.read_field::<Vec3>(player.entity, aim.velocity)
+                    .unwrap_or_default()
+                    * prediction_time
+            } else {
+                Vec3::ZERO
+            };
+
+            // Try the configured bones first. If none of them resolves (stale
+            // skeleton offsets, a model without the expected skeleton, ...),
+            // fall back to the player's origin so the aimbot still acquires a
+            // target instead of silently doing nothing.
+            let mut bone_positions: Vec<Vec3> = Vec::new();
+            for bone in &settings.bones {
+                if let Some(bone_position) = self.bone_position(player.entity, *bone, aim) {
+                    bone_positions.push(bone_position);
+                }
+            }
+            if bone_positions.is_empty() {
+                if let Some(position) = player.position {
+                    bone_positions.push(position);
+                }
+            }
+
+            for bone_position in &bone_positions {
+                let point = *bone_position + lead;
+                if !point.is_finite() {
+                    continue;
+                }
+
+                let distance = eye_position.distance(point);
+                if !distance.is_finite() || distance <= 1.0 {
+                    continue;
+                }
+
+                let target_angle = self.angle_to_target(eye_position, point, aim_punch);
+                let fov = angles_to_fov(view_angles, target_angle);
+                let fov_limit = settings.fov
+                    * if settings.distance_adjusted_fov {
+                        distance_scale(distance)
+                    } else {
+                        1.0
+                    };
+                if !fov.is_finite() || fov > fov_limit {
+                    continue;
+                }
+
+                let better = match best {
+                    None => true,
+                    Some((_, best_fov, best_distance)) => match settings.targeting_mode {
+                        AimTargetingMode::Fov => fov < best_fov,
+                        AimTargetingMode::Distance => distance < best_distance,
+                    },
+                };
+                if better {
+                    best = Some((target_angle, fov, distance));
+                }
+            }
+        }
+        if best.is_some() || include_friendlies {
+            break;
+        }
+        include_friendlies = true;
+    }
+
+        let Some((target_angle, _fov, _distance)) = best else {
+            state.reset();
+            return false;
+        };
+
+        let delta = angle_delta(view_angles, target_angle);
+        let smooth = (settings.smooth + 1.0).clamp(1.0, 20.0);
+        let desired = delta / smooth;
+        let alpha = 1.0 - settings.inertia.clamp(0.0, 1.0) * 0.5;
+        state.step = state.step + (desired - state.step) * alpha;
+
+        let mut next = view_angles + state.step;
+        vec2_clamp(&mut next);
+        if !next.x.is_finite() || !next.y.is_finite() {
+            state.reset();
+            return false;
+        }
+
+        self.write_angles(local_pawn, aim, next)
+    }
+
+    unsafe fn angle_to_target(&self, eye: Vec3, point: Vec3, aim_punch: Vec2) -> Vec2 {
+        let forward = point - eye;
+        let length = forward.length();
+        if !length.is_finite() || length <= f32::EPSILON {
+            return Vec2::ZERO;
+        }
+
+        let mut angles = angles_from_vector(forward * (1.0 / length)) - aim_punch;
+        vec2_clamp(&mut angles);
+        angles
+    }
+
+    unsafe fn eye_position(
+        &self,
+        entity: usize,
+        world: &Snapshot,
+        aim: &AimOffsets,
+    ) -> Option<Vec3> {
+        let origin = world
+            .players
+            .iter()
+            .find(|player| player.is_local)
+            .and_then(|player| player.position)
+            .or_else(|| self.origin(entity))?;
+
+        let offset = self.read_field::<Vec3>(entity, aim.eye_offset)?;
+        let eye = origin + offset;
+        eye.is_finite().then_some(eye)
+    }
+
+    unsafe fn bone_position(&self, entity: usize, bone: u8, aim: &AimOffsets) -> Option<Vec3> {
+        if bone >= MAX_BONES {
+            return None;
+        }
+
+        let scene_node = platform::read_ptr(super::add(entity, aim.game_scene_node)?)?;
+        let model_state = super::add(scene_node, aim.model_state)?;
+        let skeleton = super::add(model_state, aim.skeleton_instance)?;
+        if !self.readable(skeleton, size_of::<usize>()) {
+            return None;
+        }
+        let bones = platform::read_ptr(skeleton)?;
+
+        let address = bones.checked_add(bone as usize * 32)?;
+        if !self.readable(address, size_of::<Vec3>()) {
+            return None;
+        }
+
+        let position = platform::read::<Vec3>(address)?;
+        position.is_finite().then_some(position)
+    }
+
+    unsafe fn weapon_item_index(&self, pawn: usize, aim: &AimOffsets) -> Option<i32> {
+        let weapon_services = platform::read_ptr(super::add(pawn, self.offsets.weapon_services)?)?;
+        let handle =
+            platform::read::<u32>(super::add(weapon_services, self.offsets.active_weapon)?)?;
+        let weapon = self.entity_from_handle(handle)?;
+
+        let attribute_address = super::add(weapon, aim.weapon_attribute_manager)?;
+        if !self.readable(attribute_address, size_of::<usize>()) {
+            return None;
+        }
+        let attribute_manager = platform::read_ptr(attribute_address)?;
+
+        let item_address = super::add(attribute_manager, aim.weapon_item)?;
+        if !self.readable(item_address, size_of::<usize>()) {
+            return None;
+        }
+        let item = platform::read_ptr(item_address)?;
+
+        let index_address = super::add(item, aim.weapon_item_definition_index)?;
+        if !self.readable(index_address, size_of::<i32>()) {
+            return None;
+        }
+        platform::read::<i32>(index_address)
+    }
+
+    /// Uses the game's own spotted flag as a visibility approximation. A
+    /// missing or unreadable field counts as visible so a schema change cannot
+    /// silently disable the whole aimbot.
+    unsafe fn is_spotted(&self, entity: usize, aim: &AimOffsets) -> bool {
+        if aim.entity_spotted_state <= 0 {
+            return true;
+        }
+        let Some(offset) = aim.entity_spotted_state.checked_add(0x8) else {
+            return true;
+        };
+        self.read_field::<u8>(entity, offset)
+            .is_some_and(|value| value != 0)
+    }
+
+    unsafe fn aim_punch(&self, pawn: usize, aim: &AimOffsets) -> Vec2 {
+        if aim.aim_punch_services <= 0 || aim.aim_punch_cache <= 0 {
+            return Vec2::ZERO;
+        }
+        let Some(services_address) = super::add(pawn, aim.aim_punch_services) else {
+            return Vec2::ZERO;
+        };
+        let Some(services) = platform::read_ptr(services_address) else {
+            return Vec2::ZERO;
+        };
+        let Some(cache) = services.checked_add(aim.aim_punch_cache as usize) else {
+            return Vec2::ZERO;
+        };
+        if !self.readable(cache, 0x10) {
+            return Vec2::ZERO;
+        }
+
+        let length = platform::read::<i32>(cache).unwrap_or(0);
+        if length < 1 {
+            return Vec2::ZERO;
+        }
+
+        let data = platform::read_ptr(cache + 0x08).unwrap_or(0);
+        if data == 0 || data > usize::MAX - 50_000 {
+            return Vec2::ZERO;
+        }
+        let address = data + (length as usize - 1) * 12;
+        if !self.readable(address, size_of::<Vec2>()) {
+            return Vec2::ZERO;
+        }
+        platform::read::<Vec2>(address).unwrap_or_default()
+    }
+
+    unsafe fn read_angles(&self, entity: usize, offset: i32) -> Option<Vec2> {
+        self.read_field::<Vec2>(entity, offset)
+    }
+
+    unsafe fn read_field<T: Copy>(&self, entity: usize, offset: i32) -> Option<T> {
+        let address = super::add(entity, offset)?;
+        if !self.readable(address, size_of::<T>()) {
+            return None;
+        }
+        platform::read::<T>(address)
+    }
+
+    unsafe fn write_angles(&self, pawn: usize, aim: &AimOffsets, angles: Vec2) -> bool {
+        let mut wrote = false;
+        for offset in [aim.view_angles, aim.eye_angles] {
+            if offset <= 0 {
+                continue;
+            }
+            let Some(address) = super::add(pawn, offset) else {
+                continue;
+            };
+            if !self.readable(address, size_of::<Vec2>()) {
+                continue;
+            }
+            if platform::write::<Vec2>(address, angles) {
+                wrote = true;
+            }
+        }
+
+        // The input system can rebuild `v_angle` from its own copy before the
+        // next `CreateMove`, so update `CCSGOInput::m_angViewAngles` as well.
+        if let Some(input) = self.offsets.input {
+            if let Some(address) = input.instance.checked_add(input.view_angles as usize) {
+                if self.readable(address, size_of::<Vec2>())
+                    && platform::write::<Vec2>(address, angles)
+                {
+                    wrote = true;
+                }
+            }
+        }
+
+        wrote
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::WeaponClass;
+
+    #[test]
+    fn classifies_weapon_indices() {
+        assert_eq!(WeaponClass::from_index(-1), WeaponClass::Unknown);
+        assert_eq!(WeaponClass::from_index(0), WeaponClass::Unknown);
+        assert_eq!(WeaponClass::from_index(7), WeaponClass::Other);
+        assert_eq!(WeaponClass::from_index(9), WeaponClass::Sniper);
+        assert_eq!(WeaponClass::from_index(42), WeaponClass::Knife);
+        assert_eq!(WeaponClass::from_index(500), WeaponClass::Knife);
+        assert_eq!(WeaponClass::from_index(43), WeaponClass::Grenade);
+        assert_eq!(WeaponClass::from_index(48), WeaponClass::Grenade);
+    }
+
+    #[test]
+    fn disallows_non_shooting_weapons() {
+        assert!(WeaponClass::Unknown.disallowed());
+        assert!(WeaponClass::Knife.disallowed());
+        assert!(WeaponClass::Grenade.disallowed());
+        assert!(!WeaponClass::Sniper.disallowed());
+        assert!(!WeaponClass::Other.disallowed());
+    }
+}

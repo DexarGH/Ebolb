@@ -98,6 +98,313 @@ impl Default for GlowSettings {
     }
 }
 
+/// How the aimbot picks between multiple valid bones/targets.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AimTargetingMode {
+    #[default]
+    Fov,
+    Distance,
+}
+
+impl AimTargetingMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Fov => "fov",
+            Self::Distance => "distance",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "fov" | "angle" | "crosshair" => Some(Self::Fov),
+            "distance" | "dist" => Some(Self::Distance),
+            _ => None,
+        }
+    }
+}
+
+/// Bone names accepted in `aimbot.bones`, with their CS2 skeleton indices
+/// (same table as deadlocked's `shared::Bones`).
+pub const AIM_BONES: &[(&str, u8)] = &[
+    ("hip", 1),
+    ("spine1", 2),
+    ("spine2", 3),
+    ("spine3", 4),
+    ("spine4", 5),
+    ("neck", 6),
+    ("head", 7),
+    ("left_shoulder", 9),
+    ("left_elbow", 10),
+    ("left_hand", 11),
+    ("right_shoulder", 13),
+    ("right_elbow", 14),
+    ("right_hand", 15),
+    ("left_hip", 17),
+    ("left_knee", 18),
+    ("left_foot", 19),
+    ("right_hip", 20),
+    ("right_knee", 21),
+    ("right_foot", 22),
+];
+
+/// How the aim hotkey behaves, matching deadlocked's `KeyMode`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AimKeyMode {
+    #[default]
+    Hold,
+    Toggle,
+}
+
+impl AimKeyMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Hold => "hold",
+            Self::Toggle => "toggle",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "hold" => Some(Self::Hold),
+            "toggle" => Some(Self::Toggle),
+            _ => None,
+        }
+    }
+}
+
+/// Optional hotkey. `None` means the master switch alone enables the aimbot.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AimHotkey {
+    #[default]
+    None,
+    Mouse1,
+    Mouse2,
+    Mouse4,
+    Mouse5,
+    Key(u16),
+}
+
+impl AimHotkey {
+    pub const fn is_none(self) -> bool {
+        matches!(self, Self::None)
+    }
+
+    pub const fn mouse_button(self) -> Option<u8> {
+        match self {
+            Self::Mouse1 => Some(1),
+            Self::Mouse2 => Some(2),
+            Self::Mouse4 => Some(4),
+            Self::Mouse5 => Some(5),
+            _ => None,
+        }
+    }
+
+    pub const fn scancode(self) -> Option<u16> {
+        match self {
+            Self::Key(code) => Some(code),
+            _ => None,
+        }
+    }
+
+    pub fn as_string(self) -> String {
+        match self {
+            Self::None => "none".to_owned(),
+            Self::Mouse1 => "mouse1".to_owned(),
+            Self::Mouse2 => "mouse2".to_owned(),
+            Self::Mouse4 => "mouse4".to_owned(),
+            Self::Mouse5 => "mouse5".to_owned(),
+            Self::Key(code) => format!("key:{code}"),
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        let value = value.trim().to_ascii_lowercase();
+        match value.as_str() {
+            "none" | "always" | "off" => Some(Self::None),
+            "mouse1" | "left" => Some(Self::Mouse1),
+            "mouse2" | "right" => Some(Self::Mouse2),
+            "mouse4" | "x1" => Some(Self::Mouse4),
+            "mouse5" | "x2" => Some(Self::Mouse5),
+            "alt" | "lalt" => Some(Self::Key(226)),
+            "ctrl" | "lctrl" => Some(Self::Key(224)),
+            "shift" | "lshift" => Some(Self::Key(225)),
+            "space" => Some(Self::Key(44)),
+            "tab" => Some(Self::Key(43)),
+            "capslock" => Some(Self::Key(57)),
+            _ => value
+                .strip_prefix("key:")
+                .and_then(|code| code.parse::<u16>().ok())
+                .map(Self::Key),
+        }
+    }
+}
+
+/// Aim settings ported from deadlocked's `AimbotConfig`. Sensitivity and
+/// penetration checks are absent because VibeKill writes view angles in-process
+/// and has no ray-trace/BVH implementation.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AimSettings {
+    /// Ignore the hotkey and keep the aimbot active while the master switch is
+    /// on, matching deadlocked's `enable_override`.
+    pub enable_override: bool,
+    pub mode: AimKeyMode,
+    pub hotkey: AimHotkey,
+    pub target_friendlies: bool,
+    pub distance_adjusted_fov: bool,
+    pub start_bullet: i32,
+    /// Only aim at players the game has marked as spotted.
+    pub visibility_check: bool,
+    pub flash_check: bool,
+    pub fov: f32,
+    pub smooth: f32,
+    pub inertia: f32,
+    /// Seconds of target motion to lead when aiming.
+    pub prediction_time: f32,
+    pub targeting_mode: AimTargetingMode,
+    pub bones: Vec<u8>,
+}
+
+impl Default for AimSettings {
+    fn default() -> Self {
+        Self {
+            enable_override: false,
+            mode: AimKeyMode::Hold,
+            hotkey: AimHotkey::None,
+            target_friendlies: false,
+            distance_adjusted_fov: true,
+            start_bullet: 0,
+            visibility_check: false,
+            flash_check: true,
+            fov: 2.5,
+            smooth: 5.0,
+            inertia: 1.0,
+            prediction_time: 0.05,
+            targeting_mode: AimTargetingMode::Fov,
+            bones: vec![7, 6, 5, 4, 3, 2, 1],
+        }
+    }
+}
+
+impl AimSettings {
+    fn serialize_into(&self, output: &mut String) {
+        use std::fmt::Write as _;
+
+        let _ = writeln!(output, "aimbot.enable_override = {}", self.enable_override);
+        let _ = writeln!(output, "aimbot.mode = {}", self.mode.as_str());
+        let _ = writeln!(output, "aimbot.hotkey = {}", self.hotkey.as_string());
+        let _ = writeln!(
+            output,
+            "aimbot.target_friendlies = {}",
+            self.target_friendlies
+        );
+        let _ = writeln!(
+            output,
+            "aimbot.distance_adjusted_fov = {}",
+            self.distance_adjusted_fov
+        );
+        let _ = writeln!(output, "aimbot.start_bullet = {}", self.start_bullet);
+        let _ = writeln!(
+            output,
+            "aimbot.visibility_check = {}",
+            self.visibility_check
+        );
+        let _ = writeln!(output, "aimbot.flash_check = {}", self.flash_check);
+        let _ = writeln!(output, "aimbot.fov = {}", self.fov);
+        let _ = writeln!(output, "aimbot.smooth = {}", self.smooth);
+        let _ = writeln!(output, "aimbot.inertia = {}", self.inertia);
+        let _ = writeln!(output, "aimbot.prediction_time = {}", self.prediction_time);
+        let _ = writeln!(
+            output,
+            "aimbot.targeting_mode = {}",
+            self.targeting_mode.as_str()
+        );
+        let _ = writeln!(output, "aimbot.bones = {}", serialize_bones(&self.bones));
+    }
+
+    fn parse(&mut self, name: &str, value: &str) -> bool {
+        match name {
+            "enable_override" => self.enable_override = parse_bool(value),
+            "mode" => {
+                if let Some(mode) = AimKeyMode::parse(value) {
+                    self.mode = mode;
+                }
+            }
+            "hotkey" => {
+                if let Some(hotkey) = AimHotkey::parse(value) {
+                    self.hotkey = hotkey;
+                }
+            }
+            "target_friendlies" => self.target_friendlies = parse_bool(value),
+            "distance_adjusted_fov" => self.distance_adjusted_fov = parse_bool(value),
+            "start_bullet" => {
+                if let Ok(start) = value.trim().parse::<i32>() {
+                    self.start_bullet = start.max(0);
+                }
+            }
+            "visibility_check" => self.visibility_check = parse_bool(value),
+            "flash_check" => self.flash_check = parse_bool(value),
+            "fov" => self.fov = parse_f32(value, self.fov).clamp(0.0, 180.0),
+            "smooth" => self.smooth = parse_f32(value, self.smooth).clamp(0.0, 19.0),
+            "inertia" => self.inertia = parse_f32(value, self.inertia).clamp(0.0, 1.0),
+            "prediction_time" => {
+                self.prediction_time = parse_f32(value, self.prediction_time).clamp(0.0, 0.25)
+            }
+            "targeting_mode" => {
+                if let Some(mode) = AimTargetingMode::parse(value) {
+                    self.targeting_mode = mode;
+                }
+            }
+            "bones" => self.bones = parse_bones(value),
+            _ => return false,
+        }
+        true
+    }
+}
+
+fn serialize_bones(bones: &[u8]) -> String {
+    bones
+        .iter()
+        .map(|bone| {
+            AIM_BONES
+                .iter()
+                .find(|(_, index)| index == bone)
+                .map(|(name, _)| (*name).to_owned())
+                .unwrap_or_else(|| bone.to_string())
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn parse_bones(value: &str) -> Vec<u8> {
+    let mut bones = Vec::new();
+    for part in value.split(',') {
+        let part = part.trim().to_ascii_lowercase();
+        if part.is_empty() {
+            continue;
+        }
+        let bone = AIM_BONES
+            .iter()
+            .find(|(name, _)| *name == part)
+            .map(|(_, index)| *index)
+            .or_else(|| part.parse::<u8>().ok());
+        if let Some(bone) = bone.filter(|bone| *bone < 96) {
+            if !bones.contains(&bone) {
+                bones.push(bone);
+            }
+        }
+    }
+    bones
+}
+
+fn parse_f32(value: &str, fallback: f32) -> f32 {
+    value
+        .trim()
+        .parse::<f32>()
+        .ok()
+        .filter(|value| value.is_finite())
+        .unwrap_or(fallback)
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Config {
     pub bomb_timer_enabled: bool,
@@ -110,6 +417,9 @@ pub struct Config {
     pub screen_height: u32,
     pub model_glow: GlowSettings,
     pub outline_glow: GlowSettings,
+    /// Combat: aimbot master switch.
+    pub aimbot_enabled: bool,
+    pub aimbot: AimSettings,
 }
 
 impl Default for Config {
@@ -123,6 +433,8 @@ impl Default for Config {
             screen_height: 1080,
             model_glow: GlowSettings::default(),
             outline_glow: GlowSettings::default(),
+            aimbot_enabled: true,
+            aimbot: AimSettings::default(),
         }
     }
 }
@@ -151,6 +463,8 @@ impl Config {
         let _ = writeln!(output, "esp.enabled = {}", self.esp_enabled);
         let _ = writeln!(output, "esp.screen_width = {}", self.screen_width);
         let _ = writeln!(output, "esp.screen_height = {}", self.screen_height);
+        let _ = writeln!(output, "aimbot.enabled = {}", self.aimbot_enabled);
+        self.aimbot.serialize_into(&mut output);
 
         for (prefix, glow) in [("model", &self.model_glow), ("outline", &self.outline_glow)] {
             let _ = writeln!(output, "glow.{prefix}.enabled = {}", glow.enabled);
@@ -252,7 +566,16 @@ impl Config {
                         config.screen_height = height.max(1);
                     }
                 }
-                _ => unknown.push(key.to_owned()),
+                "aimbot.enabled" => config.aimbot_enabled = parse_bool(value),
+                _ => {
+                    if let Some(name) = key.strip_prefix("aimbot.") {
+                        if !config.aimbot.parse(name, value) {
+                            unknown.push(key.to_owned());
+                        }
+                    } else {
+                        unknown.push(key.to_owned());
+                    }
+                }
             }
         }
 
@@ -462,6 +785,19 @@ mod tests {
             esp_enabled: true,
             screen_width: 2560,
             screen_height: 1440,
+            aimbot_enabled: true,
+            aimbot: AimSettings {
+                enable_override: true,
+                mode: AimKeyMode::Toggle,
+                hotkey: AimHotkey::Mouse5,
+                target_friendlies: true,
+                visibility_check: true,
+                fov: 3.5,
+                smooth: 2.0,
+                bones: vec![7, 6, 1],
+                targeting_mode: AimTargetingMode::Distance,
+                ..AimSettings::default()
+            },
             model_glow: GlowSettings {
                 enabled: true,
                 only_enemies: false,
@@ -516,6 +852,59 @@ mod tests {
         assert_eq!(config.outline_glow.player_purple_hue, 42);
         assert_eq!(config.outline_glow.enemy_hue, 42);
         assert!(!config.outline_glow.enabled);
+    }
+
+    #[test]
+    fn parses_aim_settings_and_clamps_values() {
+        let text = "aimbot.enabled = yes\n\
+                    aimbot.enable_override = yes\n\
+                    aimbot.mode = toggle\n\
+                    aimbot.hotkey = mouse5\n\
+                    aimbot.target_friendlies = true\n\
+                    aimbot.visibility_check = yes\n\
+                    aimbot.fov = 999\n\
+                    aimbot.smooth = -5\n\
+                    aimbot.inertia = 4\n\
+                    aimbot.prediction_time = 1\n\
+                    aimbot.start_bullet = -3\n\
+                    aimbot.targeting_mode = distance\n\
+                    aimbot.bones = head, neck, 999\n";
+        let (config, unknown) = Config::parse(text);
+
+        assert!(unknown.is_empty());
+        assert!(config.aimbot_enabled);
+        assert!(config.aimbot.enable_override);
+        assert_eq!(config.aimbot.mode, AimKeyMode::Toggle);
+        assert_eq!(config.aimbot.hotkey, AimHotkey::Mouse5);
+        assert!(config.aimbot.target_friendlies);
+        assert!(config.aimbot.visibility_check);
+        assert_eq!(config.aimbot.fov, 180.0);
+        assert_eq!(config.aimbot.smooth, 0.0);
+        assert_eq!(config.aimbot.inertia, 1.0);
+        assert_eq!(config.aimbot.prediction_time, 0.25);
+        assert_eq!(config.aimbot.start_bullet, 0);
+        assert_eq!(config.aimbot.targeting_mode, AimTargetingMode::Distance);
+        assert_eq!(config.aimbot.bones, vec![7, 6]);
+    }
+
+    #[test]
+    fn aim_hotkey_and_key_mode_names_roundtrip() {
+        for mode in [AimKeyMode::Hold, AimKeyMode::Toggle] {
+            assert_eq!(AimKeyMode::parse(mode.as_str()), Some(mode));
+        }
+        for hotkey in [
+            AimHotkey::None,
+            AimHotkey::Mouse1,
+            AimHotkey::Mouse2,
+            AimHotkey::Mouse4,
+            AimHotkey::Mouse5,
+            AimHotkey::Key(44),
+        ] {
+            assert_eq!(AimHotkey::parse(&hotkey.as_string()), Some(hotkey));
+        }
+        assert_eq!(AimHotkey::parse("mouse5"), Some(AimHotkey::Mouse5));
+        assert_eq!(AimHotkey::parse("key:226"), Some(AimHotkey::Key(226)));
+        assert_eq!(AimHotkey::parse("bogus"), None);
     }
 
     #[test]

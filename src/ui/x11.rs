@@ -74,6 +74,7 @@ type Pending = unsafe extern "C" fn(*mut c_void) -> c_int;
 type NextEvent = unsafe extern "C" fn(*mut c_void, *mut u64) -> c_int;
 type StringToKeysym = unsafe extern "C" fn(*const c_char) -> c_ulong;
 type KeysymToKeycode = unsafe extern "C" fn(*mut c_void, c_ulong) -> c_uint;
+type KeycodeToKeysym = unsafe extern "C" fn(*mut c_void, c_uint, c_int) -> c_ulong;
 type GrabKey =
     unsafe extern "C" fn(*mut c_void, c_int, c_uint, c_ulong, c_int, c_int, c_int) -> c_int;
 type UngrabKey = unsafe extern "C" fn(*mut c_void, c_int, c_uint, c_ulong) -> c_int;
@@ -298,6 +299,7 @@ struct Xlib {
     next_event: NextEvent,
     string_to_keysym: StringToKeysym,
     keysym_to_keycode: KeysymToKeycode,
+    keycode_to_keysym: KeycodeToKeysym,
     grab_key: GrabKey,
     ungrab_key: UngrabKey,
     grab_pointer: GrabPointer,
@@ -368,6 +370,7 @@ impl Xlib {
                 next_event: symbol!("XNextEvent", NextEvent),
                 string_to_keysym: symbol!("XStringToKeysym", StringToKeysym),
                 keysym_to_keycode: symbol!("XKeysymToKeycode", KeysymToKeycode),
+                keycode_to_keysym: symbol!("XKeycodeToKeysym", KeycodeToKeysym),
                 grab_key: symbol!("XGrabKey", GrabKey),
                 ungrab_key: symbol!("XUngrabKey", UngrabKey),
                 grab_pointer: symbol!("XGrabPointer", GrabPointer),
@@ -1318,6 +1321,10 @@ impl Window {
     /// `(pointer, keyboard)` grab state, for the menu's startup log.
     pub fn grabs(&self) -> (bool, bool) {
         (self.pointer_grabbed, self.keyboard_grabbed)
+    }
+
+    pub fn keycode_to_keysym(&self, keycode: u32) -> u64 {
+        unsafe { (self.lib.keycode_to_keysym)(self.display, keycode, 0) as u64 }
     }
 
     /// Shows or hides the window without destroying it (used for panels and

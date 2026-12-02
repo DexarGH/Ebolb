@@ -31,6 +31,8 @@ struct Mapping {
     start: usize,
     end: usize,
     readable: bool,
+    writable: bool,
+    executable: bool,
 }
 
 fn parse_maps() -> Option<Vec<Mapping>> {
@@ -56,6 +58,8 @@ fn parse_maps() -> Option<Vec<Mapping>> {
             start,
             end,
             readable: perms.starts_with('r'),
+            writable: perms.contains('w'),
+            executable: perms.contains('x'),
         });
     }
 
@@ -85,44 +89,68 @@ fn split_maps_line(line: &str) -> Option<(Mapping, Option<String>)> {
             start,
             end,
             readable: perms.starts_with('r'),
+            writable: perms.contains('w'),
+            executable: perms.contains('x'),
         },
         if path.is_empty() { None } else { Some(path) },
     ))
 }
 
 fn module_from_maps(name: &str, maps: &str) -> Option<Module> {
+    let entries: Vec<(Mapping, Option<String>)> =
+        maps.lines().filter_map(split_maps_line).collect();
+
     let mut segments = Vec::new();
     let mut path = None;
+    let mut matched = false;
+    let mut last_end = 0usize;
 
-    for line in maps.lines() {
-        let Some((mapping, file)) = split_maps_line(line) else {
-            continue;
-        };
+    for (mapping, file) in &entries {
         let Some(file) = file else { continue };
-
-        let file_path = std::path::Path::new(&file);
+        let file_path = std::path::Path::new(file);
         if file_path.file_name().and_then(|name| name.to_str()) != Some(name) {
             continue;
         }
 
+        matched = true;
         if mapping.readable {
             segments.push(Segment {
                 start: mapping.start,
                 end: mapping.end,
             });
+            last_end = last_end.max(mapping.end);
         }
         path.get_or_insert_with(|| file_path.to_path_buf());
     }
 
-    if segments.is_empty() {
-        None
-    } else {
-        Some(Module::new(
+    if !matched {
+        return None;
+    }
+
+    // `.bss` (and other memsz > filesz tails) is an anonymous mapping that the
+    // kernel places directly after the module's last file-backed segment. It
+    // carries no path, so it is not matched above; without it the globals the
+    // aimbot needs (`CCSGOInput`) would be invisible to `segments()`.
+    if last_end != 0 {
+        for (mapping, file) in &entries {
+            if file.is_some() || !mapping.readable || mapping.start != last_end {
+                continue;
+            }
+            segments.push(Segment {
+                start: mapping.start,
+                end: mapping.end,
+            });
+            last_end = mapping.end;
+        }
+    }
+
+    (segments.len() > 0).then(|| {
+        Module::new(
             name.to_owned(),
             path.unwrap_or_else(|| std::path::PathBuf::from(name)),
             segments,
-        ))
-    }
+        )
+    })
 }
 
 pub(super) fn find_module(name: &str) -> Option<Module> {
@@ -208,6 +236,46 @@ pub(super) fn readable_ranges() -> Option<Vec<(usize, usize)>> {
     let mut ranges: Vec<(usize, usize)> = mappings
         .iter()
         .filter(|mapping| mapping.readable)
+        .map(|mapping| (mapping.start, mapping.end))
+        .collect();
+    ranges.sort_unstable();
+
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+    for (start, end) in ranges {
+        match merged.last_mut() {
+            Some(last) if start <= last.1 => last.1 = last.1.max(end),
+            _ => merged.push((start, end)),
+        }
+    }
+    Some(merged)
+}
+
+/// Sorted, merged writable ranges of the current process.
+pub(super) fn writable_ranges() -> Option<Vec<(usize, usize)>> {
+    let mappings = parse_maps()?;
+    let mut ranges: Vec<(usize, usize)> = mappings
+        .iter()
+        .filter(|mapping| mapping.writable)
+        .map(|mapping| (mapping.start, mapping.end))
+        .collect();
+    ranges.sort_unstable();
+
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+    for (start, end) in ranges {
+        match merged.last_mut() {
+            Some(last) if start <= last.1 => last.1 = last.1.max(end),
+            _ => merged.push((start, end)),
+        }
+    }
+    Some(merged)
+}
+
+/// Sorted, merged executable ranges of the current process.
+pub(super) fn executable_ranges() -> Option<Vec<(usize, usize)>> {
+    let mappings = parse_maps()?;
+    let mut ranges: Vec<(usize, usize)> = mappings
+        .iter()
+        .filter(|mapping| mapping.executable)
         .map(|mapping| (mapping.start, mapping.end))
         .collect();
     ranges.sort_unstable();

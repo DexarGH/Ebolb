@@ -15,7 +15,7 @@ pub(crate) mod x11;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use crate::config::Config;
+use crate::config::{AimHotkey, Config};
 
 /// Live values shown on the Status tab.
 #[derive(Clone, Debug, Default)]
@@ -43,6 +43,7 @@ static STATUS: Mutex<UiStatus> = Mutex::new(UiStatus {
     ticks: 0,
 });
 static PENDING_CONFIG: Mutex<Option<Config>> = Mutex::new(None);
+static PENDING_HOTKEY: Mutex<Option<AimHotkey>> = Mutex::new(None);
 /// Real screen resolution, published by the overlay window once it is open.
 /// ESP used to project with `esp.screen_width/height` from the config, which
 /// put the boxes in the wrong place on any other resolution.
@@ -71,6 +72,16 @@ pub fn take_pending_config() -> Option<Config> {
         .lock()
         .ok()
         .and_then(|mut guard| guard.take())
+}
+
+pub fn submit_bound_hotkey(hotkey: AimHotkey) {
+    if let Ok(mut guard) = PENDING_HOTKEY.lock() {
+        *guard = Some(hotkey);
+    }
+}
+
+pub fn take_bound_hotkey() -> Option<AimHotkey> {
+    PENDING_HOTKEY.lock().ok().and_then(|mut guard| guard.take())
 }
 
 pub(crate) fn submit_config(config: &Config) {

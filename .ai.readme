@@ -34,8 +34,12 @@ src/pattern/mod.rs  Pattern, find/count, MemSegment, scan_segments, SpecScan,
                     PatternSpec, Resolved, ScanResult
 src/cs2/mod.rs      constants, Offsets (23 signatures), SPECS, Diagnostics
 src/cs2/patterns.rs Linux signatures
+src/cs2/schema.rs   runtime schema reader; resolves aimbot pawn/bone offsets
+src/cs2/input.rs    RTTI lookup of the live CCSGOInput (m_angViewAngles)
 src/game/mod.rs     Game<'offsets>, entity list/handles, players, bomb, C4
+src/game/aimbot.rs  internal aimbot: target selection + direct angle write
 src/game/w2s.rs     clip_space + world_to_screen (pure math)
+src/features/aimbot.rs  angle math ported from deadlocked (pure, tested)
 src/config/mod.rs   Config, GlowSettings, GlowColorMode, ConfigStore
 src/features/mod.rs Frame + Feature trait + default_features()
 src/features/glow.rs ModelGlow/OutlineGlow decision + color layer
@@ -267,6 +271,36 @@ so turning a feature off clears its own effect. `Frame.model_glow` /
 Only players are supported. Weapons, bombs, grenades, defuse kits and hostages
 need entity-class classification, which is not ported.
 
+## Aimbot
+
+Ported from deadlocked's `cs2/features/aimbot.rs` + target selection. External
+deadlocked converts the angle delta into uinput mouse deltas in a loop; this
+build has no mouse path and **never fires**. `game/aimbot.rs` writes one
+smoothed step directly to the local pawn's `v_angle`, `m_angEyeAngles` **and**
+`CCSGOInput::m_angViewAngles` per game-thread tick. The input copy matters:
+`CreateMove` can rebuild the command from it and overwrite `v_angle`. It is a
+no-op on the polling thread.
+
+Required pawn/skeleton offsets come from `libschemasystem.so` at startup
+(`cs2/schema.rs`), with a built-in fallback for a closed/missing schema:
+`v_angle`, `m_vecViewOffset`, `m_pGameSceneNode`,
+`CSkeletonInstance::m_modelState` and
+`CBodyComponentSkeletonInstance::m_skeletonInstance`. Optional fields (shots,
+flash, velocity, aim-punch, spotted, active-weapon item index) degrade
+gracefully when missing; a failed weapon read is treated as an ordinary gun
+rather than disabling the aimbot.
+
+`cs2/input.rs` finds `CCSGOInput` through RTTI: locate the `10CCSGOInput`
+type-name string, follow its `type_info`, choose the longest vtable and read
+the object whose first qword points at it. This avoids hardcoded code
+signatures (the offsets file's signatures are Windows RVAs).
+
+`visibility_check` uses the game's `m_entitySpottedState::m_bSpotted` flag as
+an approximation, not a real trace. BVH/penetration checks are not ported;
+penetration fields are therefore absent from the config. FFA
+(`mp_teammates_are_enemies`) is not read; `target_friendlies` controls
+friendly fire instead.
+
 ## Render hook
 
 - `CViewRender` instance comes from the `view_render` global.
@@ -343,6 +377,14 @@ bomb_plant_alert.enabled (false)
 esp.enabled (false)
 esp.screen_width (1920)
 esp.screen_height (1080)
+aimbot.enabled (false), aimbot.enable_override (false),
+aimbot.mode (hold|toggle), aimbot.hotkey (none|mouse1|mouse2|mouse4|mouse5|
+  key:<sdl_scancode>|alt|ctrl|shift|space|tab|capslock),
+aimbot.target_friendlies (false), aimbot.distance_adjusted_fov (true),
+aimbot.start_bullet (0), aimbot.visibility_check (false),
+aimbot.flash_check (true), aimbot.fov (2.5), aimbot.smooth (5),
+aimbot.inertia (1), aimbot.prediction_time (0.05),
+aimbot.targeting_mode (fov|distance), aimbot.bones (head,neck,spine4..hip)
 glow.model.* / glow.outline.*:
   enabled (false), players (true), only_enemies (true),
   player_color_mode (player_or_team), player_blue_hue (215),

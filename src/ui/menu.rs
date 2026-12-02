@@ -18,7 +18,7 @@ use super::draw::{
 };
 use super::font;
 use super::UiStatus;
-use crate::config::{Config, GlowColorMode, GlowSettings};
+use crate::config::{AimHotkey, AimKeyMode, AimTargetingMode, Config, GlowColorMode, GlowSettings};
 
 pub const WIDTH: usize = 780;
 pub const HEIGHT: usize = 700;
@@ -49,6 +49,19 @@ enum Target {
     BombTimerShowDefuse,
     PlantAlertEnabled,
     EspEnabled,
+    AimbotEnabled,
+    AimbotFriendlies,
+    AimbotFlashCheck,
+    AimbotDistanceFov,
+    AimbotVisibility,
+    AimbotFov,
+    AimbotSmooth,
+    AimbotInertia,
+    AimbotPrediction,
+    AimbotStartBullet,
+    AimbotTargeting,
+    AimbotKeyMode,
+    AimbotHotkey,
     Glow { outline: bool, field: GlowField },
 }
 
@@ -81,7 +94,11 @@ impl Target {
 
     fn glow_ref<'a>(&self, config: &'a Config) -> Option<(&'a GlowSettings, GlowField)> {
         let (outline, field) = self.glow()?;
-        let settings = if outline { &config.outline_glow } else { &config.model_glow };
+        let settings = if outline {
+            &config.outline_glow
+        } else {
+            &config.model_glow
+        };
         Some((settings, field))
     }
 
@@ -91,6 +108,19 @@ impl Target {
             Target::BombTimerShowDefuse => Some(config.bomb_timer_show_defuse_countdown),
             Target::PlantAlertEnabled => Some(config.bomb_plant_alert_enabled),
             Target::EspEnabled => Some(config.esp_enabled),
+            Target::AimbotEnabled => Some(config.aimbot_enabled),
+            Target::AimbotFriendlies => Some(config.aimbot.target_friendlies),
+            Target::AimbotFlashCheck => Some(config.aimbot.flash_check),
+            Target::AimbotDistanceFov => Some(config.aimbot.distance_adjusted_fov),
+            Target::AimbotVisibility => Some(config.aimbot.visibility_check),
+            Target::AimbotFov
+            | Target::AimbotSmooth
+            | Target::AimbotInertia
+            | Target::AimbotPrediction
+            | Target::AimbotStartBullet
+            | Target::AimbotTargeting
+            | Target::AimbotKeyMode
+            | Target::AimbotHotkey => None,
             Target::Glow { .. } => {
                 let (settings, field) = self.glow_ref(config)?;
                 match field {
@@ -108,6 +138,19 @@ impl Target {
             Target::BombTimerShowDefuse => config.bomb_timer_show_defuse_countdown = value,
             Target::PlantAlertEnabled => config.bomb_plant_alert_enabled = value,
             Target::EspEnabled => config.esp_enabled = value,
+            Target::AimbotEnabled => config.aimbot_enabled = value,
+            Target::AimbotFriendlies => config.aimbot.target_friendlies = value,
+            Target::AimbotFlashCheck => config.aimbot.flash_check = value,
+            Target::AimbotDistanceFov => config.aimbot.distance_adjusted_fov = value,
+            Target::AimbotVisibility => config.aimbot.visibility_check = value,
+            Target::AimbotFov
+            | Target::AimbotSmooth
+            | Target::AimbotInertia
+            | Target::AimbotPrediction
+            | Target::AimbotStartBullet
+            | Target::AimbotTargeting
+            | Target::AimbotKeyMode
+            | Target::AimbotHotkey => {}
             Target::Glow { outline, field } => {
                 let settings = if outline {
                     &mut config.outline_glow
@@ -120,6 +163,58 @@ impl Target {
                     _ => {}
                 }
             }
+        }
+    }
+
+    fn number(&self, config: &Config) -> Option<f32> {
+        match *self {
+            Target::AimbotFov => Some(config.aimbot.fov),
+            Target::AimbotSmooth => Some(config.aimbot.smooth),
+            Target::AimbotInertia => Some(config.aimbot.inertia),
+            Target::AimbotPrediction => Some(config.aimbot.prediction_time),
+            Target::AimbotStartBullet => Some(config.aimbot.start_bullet as f32),
+            _ => None,
+        }
+    }
+
+    fn set_number(&self, config: &mut Config, value: f32) {
+        match *self {
+            Target::AimbotFov => config.aimbot.fov = value.clamp(0.0, 180.0),
+            Target::AimbotSmooth => config.aimbot.smooth = value.clamp(0.0, 19.0),
+            Target::AimbotInertia => config.aimbot.inertia = value.clamp(0.0, 1.0),
+            Target::AimbotPrediction => config.aimbot.prediction_time = value.clamp(0.0, 0.25),
+            Target::AimbotStartBullet => config.aimbot.start_bullet = value.max(0.0) as i32,
+            _ => {}
+        }
+    }
+
+    fn aim_targeting(&self, config: &Config) -> Option<AimTargetingMode> {
+        matches!(*self, Target::AimbotTargeting).then_some(config.aimbot.targeting_mode)
+    }
+
+    fn set_aim_targeting(&self, config: &mut Config, value: AimTargetingMode) {
+        if matches!(*self, Target::AimbotTargeting) {
+            config.aimbot.targeting_mode = value;
+        }
+    }
+
+    fn aim_key_mode(&self, config: &Config) -> Option<AimKeyMode> {
+        matches!(*self, Target::AimbotKeyMode).then_some(config.aimbot.mode)
+    }
+
+    fn set_aim_key_mode(&self, config: &mut Config, value: AimKeyMode) {
+        if matches!(*self, Target::AimbotKeyMode) {
+            config.aimbot.mode = value;
+        }
+    }
+
+    fn aim_hotkey(&self, config: &Config) -> Option<AimHotkey> {
+        matches!(*self, Target::AimbotHotkey).then_some(config.aimbot.hotkey)
+    }
+
+    fn set_aim_hotkey(&self, config: &mut Config, value: AimHotkey) {
+        if matches!(*self, Target::AimbotHotkey) {
+            config.aimbot.hotkey = value;
         }
     }
 
@@ -195,11 +290,21 @@ const COLOR_MODES: [(GlowColorMode, &str); 4] = [
     (GlowColorMode::EnemyAlly, "Свой / Враг"),
 ];
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 enum SettingKind {
     Flag,
     Hue,
     Mode,
+    Number {
+        min: i32,
+        max: i32,
+        scale: f32,
+        decimals: usize,
+        suffix: &'static str,
+    },
+    AimTargeting,
+    AimKeyMode,
+    AimHotkey,
 }
 
 #[derive(Clone, Copy)]
@@ -287,6 +392,10 @@ pub struct Menu {
     pub close_requested: bool,
     /// Settings panel whose close button was clicked this frame.
     closed_panel: Option<&'static str>,
+    /// Multi-option setting currently expanded in a detached panel.
+    open_choice: Option<String>,
+    /// True while waiting for the user to press a key/mouse button for the aimbot bind.
+    binding_hotkey: bool,
 }
 
 impl Menu {
@@ -320,6 +429,8 @@ impl Menu {
             changed: false,
             close_requested: false,
             closed_panel: None,
+            open_choice: None,
+            binding_hotkey: false,
         }
     }
 
@@ -335,6 +446,14 @@ impl Menu {
 
     pub fn is_hotkey(&self, code: u32) -> bool {
         self.hotkey != 0 && code == self.hotkey
+    }
+
+    pub fn is_binding_hotkey(&self) -> bool {
+        self.binding_hotkey
+    }
+
+    pub fn cancel_binding_hotkey(&mut self) {
+        self.binding_hotkey = false;
     }
 
     pub fn handle_event(&mut self, event: super::x11::InputEvent) -> Option<(i32, i32)> {
@@ -382,8 +501,7 @@ impl Menu {
                     // Panels may be dragged anywhere on the screen: their
                     // position is relative to the menu window, so the bounds
                     // are the screen, not the menu rectangle.
-                    let (screen_w, screen_h) =
-                        super::screen_size().unwrap_or((1920, 1080));
+                    let (screen_w, screen_h) = super::screen_size().unwrap_or((1920, 1080));
                     let min_x = 8 - self.window_x;
                     let max_x = (screen_w as i32 - DETACHED_W - 8 - self.window_x).max(min_x);
                     let min_y = 8 - self.window_y;
@@ -421,7 +539,14 @@ impl Menu {
         (self.window_x, self.window_y)
     }
 
-    pub fn set_input(&mut self, mouse_x: i32, mouse_y: i32, down: bool, pressed: bool, released: bool) {
+    pub fn set_input(
+        &mut self,
+        mouse_x: i32,
+        mouse_y: i32,
+        down: bool,
+        pressed: bool,
+        released: bool,
+    ) {
         self.mouse_x = mouse_x;
         self.mouse_y = mouse_y;
         self.mouse_down = down;
@@ -432,9 +557,17 @@ impl Menu {
     pub fn draw(&mut self, canvas: &mut dyn Surface, _status: &UiStatus) {
         self.widgets.clear();
         self.next_id = 1;
+        if let Some(hotkey) = super::take_bound_hotkey() {
+            self.config.aimbot.hotkey = hotkey;
+            self.changed = true;
+            self.binding_hotkey = false;
+        }
 
         let now = Instant::now();
-        let dt = now.duration_since(self.last_frame).as_secs_f32().clamp(0.0, 0.1);
+        let dt = now
+            .duration_since(self.last_frame)
+            .as_secs_f32()
+            .clamp(0.0, 0.1);
         self.last_frame = now;
         self.content_t = (self.content_t + dt / 0.16).min(1.0);
 
@@ -484,7 +617,12 @@ impl Menu {
         canvas.text(PAD + 16, brand_y, "VOID.RS", TEXT);
         let badge_x = PAD + 16 + font::text_width("VOID.RS") as i32 + 10;
         canvas.rect(badge_x, (HEADER_H - 18) / 2, 64, 18, 5, SURFACE, BORDER);
-        canvas.text(badge_x + 7, text_y((HEADER_H - 18) / 2, 18), "imgui-rs", MUTED);
+        canvas.text(
+            badge_x + 7,
+            text_y((HEADER_H - 18) / 2, 18),
+            "imgui-rs",
+            MUTED,
+        );
 
         // Tabs.
         let mut tab_x = badge_x + 64 + 14;
@@ -558,8 +696,7 @@ impl Menu {
                 } else {
                     // Place the panel beside the menu; it is a separate window
                     // and can then be dragged anywhere on the screen.
-                    let (screen_w, screen_h) =
-                        super::screen_size().unwrap_or((1920, 1080));
+                    let (screen_w, screen_h) = super::screen_size().unwrap_or((1920, 1080));
                     let offset = (self.detached.len() as i32 * 28).min(200);
                     let wanted = if index % COLS == 0 {
                         -(DETACHED_W + 8)
@@ -567,11 +704,11 @@ impl Menu {
                         WIDTH as i32 + 8
                     };
                     let min_x = 8 - self.window_x;
-                    let max_x =
-                        (screen_w as i32 - DETACHED_W - 8 - self.window_x).max(min_x);
+                    let max_x = (screen_w as i32 - DETACHED_W - 8 - self.window_x).max(min_x);
                     let x = wanted.clamp(min_x, max_x);
                     let min_y = 8 - self.window_y;
-                    let max_y = (screen_h as i32 - 460 - self.window_y).max(min_y);
+                    let panel_h = self.panel_height(id).unwrap_or(460);
+                    let max_y = (screen_h as i32 - panel_h - 8 - self.window_y).max(min_y);
                     let y = (HEADER_H + 24 + offset).clamp(min_y, max_y);
                     self.detached.push(Detached { id, x, y });
                 }
@@ -614,7 +751,13 @@ impl Menu {
             if hovered && !hint.is_empty() {
                 canvas.text(cx + 16, cy + CARD_H - 26, hint, fade(ACCENT));
             } else {
-                canvas.text_fit(cx + 16, cy + CARD_H - 26, card_w - 32, module.keys, fade(HINT));
+                canvas.text_fit(
+                    cx + 16,
+                    cy + CARD_H - 26,
+                    card_w - 32,
+                    module.keys,
+                    fade(HINT),
+                );
             }
 
             // Switch.
@@ -638,7 +781,6 @@ impl Menu {
                 7,
                 fade(lerp(MUTED, [255, 255, 255], anim)),
             );
-
 
             let id = self.reserve_id();
             let widget = Widget {
@@ -672,7 +814,6 @@ impl Menu {
             right,
             MUTED,
         );
-
     }
 
     /// Clears the one-frame input edges. Called after the panels were drawn,
@@ -698,9 +839,32 @@ impl Menu {
 
     /// Height of a settings panel, derived from the rows it shows.
     pub fn panel_height(&self, id: &str) -> Option<i32> {
-        let module = self.modules.iter().flatten().find(|module| module.id == id)?;
+        let module = self
+            .modules
+            .iter()
+            .flatten()
+            .find(|module| module.id == id)?;
         let rows: i32 = module.settings.iter().map(|s| setting_height(s.kind)).sum();
-        Some(rows + 24 + 40)
+        let extra = if let Some(open) = &self.open_choice {
+            module
+                .settings
+                .iter()
+                .find_map(|setting| {
+                    if format!("{}::{}", module.id, setting.label) != *open {
+                        return None;
+                    }
+                    let count = match setting.kind {
+                        SettingKind::AimTargeting | SettingKind::AimKeyMode => 2,
+                        SettingKind::Mode => COLOR_MODES.len(),
+                        _ => 0,
+                    };
+                    Some(count as i32 * 24)
+                })
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        Some(rows + 24 + 40 + extra)
     }
 
     pub fn take_closed_panel(&mut self) -> Option<&'static str> {
@@ -709,6 +873,10 @@ impl Menu {
 
     pub fn remove_panel(&mut self, id: &str) {
         self.detached.retain(|panel| panel.id != id);
+        if self.open_choice.as_ref().map(|key| key.starts_with(id)).unwrap_or(false) {
+            self.open_choice = None;
+        }
+        self.binding_hotkey = false;
     }
 
     /// Draws one detached settings panel into its own window.
@@ -761,7 +929,11 @@ impl Menu {
             20,
             18,
             5,
-            if close_hover { SURFACE_HOVER } else { PANEL_HEADER },
+            if close_hover {
+                SURFACE_HOVER
+            } else {
+                PANEL_HEADER
+            },
         );
         canvas.text(close_x + 6, 10, "x", MUTED);
         let close_id = self.reserve_id();
@@ -781,6 +953,7 @@ impl Menu {
 
         let mut by = 46;
         for setting in &module.settings {
+            let choice_key = format!("{}::{}", module.id, setting.label);
             match setting.kind {
                 SettingKind::Flag => {
                     let value = setting.target.flag(&self.config).unwrap_or(false);
@@ -868,6 +1041,302 @@ impl Menu {
                     }
                     by += setting_height(SettingKind::Hue);
                 }
+                SettingKind::Number {
+                    min,
+                    max,
+                    scale,
+                    decimals,
+                    suffix,
+                } => {
+                    let value = setting.target.number(&self.config).unwrap_or(0.0);
+                    canvas.text_fit(14, by, DETACHED_W - 90, setting.label, MUTED);
+                    let display = format!("{value:.decimals$}{suffix}");
+                    let value_w = font::text_width(&display) as i32;
+                    canvas.text(DETACHED_W - 14 - value_w, by, &display, TEXT);
+
+                    let track_x = 14;
+                    let track_w = DETACHED_W - 28;
+                    let track_y = by + 22;
+                    canvas.rect_filled(track_x, track_y, track_w, 4, 2, SURFACE_HOVER);
+                    let units = (value / scale).round().clamp(min as f32, max as f32) as i32;
+                    let fraction = (units - min) as f32 / (max - min).max(1) as f32;
+                    let filled = (track_w as f32 * fraction).round() as i32;
+                    if filled > 0 {
+                        canvas.rect_filled(track_x, track_y, filled, 4, 2, ACCENT);
+                    }
+                    canvas.rect_filled(track_x + filled - 3, track_y - 5, 7, 14, 3, ACCENT);
+
+                    let widget = self.reserve_id();
+                    let interaction = self.interact(Widget {
+                        id: widget,
+                        x: ox + track_x - 4,
+                        y: oy + track_y - 10,
+                        w: track_w + 8,
+                        h: 20,
+                        kind: Kind::Slider { min, max },
+                    });
+                    if let Some(value) = interaction.drag_value {
+                        setting
+                            .target
+                            .set_number(&mut self.config, value as f32 * scale);
+                        self.changed = true;
+                    }
+                    by += setting_height(setting.kind);
+                }
+                SettingKind::AimTargeting => {
+                    let mode = setting
+                        .target
+                        .aim_targeting(&self.config)
+                        .unwrap_or(AimTargetingMode::Fov);
+                    canvas.text_fit(14, by, DETACHED_W - 28, setting.label, MUTED);
+                    let select_y = by + 20;
+                    let select_w = DETACHED_W - 28;
+                    let hovered = self.hovered(ox + 14, oy + select_y, select_w, 22);
+                    canvas.rect(
+                        14,
+                        select_y,
+                        select_w,
+                        22,
+                        6,
+                        if hovered { SURFACE_HOVER } else { SURFACE },
+                        BORDER,
+                    );
+                    canvas.text_fit(
+                        20,
+                        text_y(select_y, 22),
+                        select_w - 40,
+                        aim_targeting_label(mode),
+                        TEXT,
+                    );
+                    canvas.text(14 + select_w - 18, text_y(select_y, 22), ">", MUTED);
+                    let widget = self.reserve_id();
+                    if self
+                        .interact(Widget {
+                            id: widget,
+                            x: ox + 14,
+                            y: oy + select_y,
+                            w: select_w,
+                            h: 22,
+                            kind: Kind::Button,
+                        })
+                        .clicked
+                    {
+                        if self.open_choice.as_deref() == Some(choice_key.as_str()) {
+                            self.open_choice = None;
+                        } else {
+                            self.open_choice = Some(choice_key.clone());
+                        }
+                    }
+                    let mut row_y = select_y + 24;
+                    if self.open_choice.as_deref() == Some(choice_key.as_str()) {
+                        for option in [AimTargetingMode::Fov, AimTargetingMode::Distance] {
+                            let option_hovered =
+                                self.hovered(ox + 14, oy + row_y, select_w, 22);
+                            if option_hovered {
+                                canvas.rect_filled(14, row_y, select_w, 22, 6, SURFACE_HOVER);
+                            }
+                            canvas.text_fit(
+                                20,
+                                text_y(row_y, 22),
+                                select_w - 16,
+                                aim_targeting_label(option),
+                                if option == mode { ACCENT } else { TEXT },
+                            );
+                            let option_widget = self.reserve_id();
+                            if self
+                                .interact(Widget {
+                                    id: option_widget,
+                                    x: ox + 14,
+                                    y: oy + row_y,
+                                    w: select_w,
+                                    h: 22,
+                                    kind: Kind::Button,
+                                })
+                                .clicked
+                            {
+                                setting.target.set_aim_targeting(&mut self.config, option);
+                                self.changed = true;
+                                self.open_choice = None;
+                            }
+                            row_y += 24;
+                        }
+                    }
+                    by += setting_height(setting.kind);
+                    if self.open_choice.as_deref() == Some(choice_key.as_str()) {
+                        by += 48;
+                    }
+                }
+                SettingKind::AimKeyMode => {
+                    let mode = setting
+                        .target
+                        .aim_key_mode(&self.config)
+                        .unwrap_or(AimKeyMode::Hold);
+                    canvas.text_fit(14, by, DETACHED_W - 28, setting.label, MUTED);
+                    let select_y = by + 20;
+                    let select_w = DETACHED_W - 28;
+                    let hovered = self.hovered(ox + 14, oy + select_y, select_w, 22);
+                    canvas.rect(
+                        14,
+                        select_y,
+                        select_w,
+                        22,
+                        6,
+                        if hovered { SURFACE_HOVER } else { SURFACE },
+                        BORDER,
+                    );
+                    canvas.text_fit(
+                        20,
+                        text_y(select_y, 22),
+                        select_w - 40,
+                        aim_key_mode_label(mode),
+                        TEXT,
+                    );
+                    canvas.text(14 + select_w - 18, text_y(select_y, 22), ">", MUTED);
+                    let widget = self.reserve_id();
+                    if self
+                        .interact(Widget {
+                            id: widget,
+                            x: ox + 14,
+                            y: oy + select_y,
+                            w: select_w,
+                            h: 22,
+                            kind: Kind::Button,
+                        })
+                        .clicked
+                    {
+                        if self.open_choice.as_deref() == Some(choice_key.as_str()) {
+                            self.open_choice = None;
+                        } else {
+                            self.open_choice = Some(choice_key.clone());
+                        }
+                    }
+                    let mut row_y = select_y + 24;
+                    if self.open_choice.as_deref() == Some(choice_key.as_str()) {
+                        for option in [AimKeyMode::Hold, AimKeyMode::Toggle] {
+                            let option_hovered =
+                                self.hovered(ox + 14, oy + row_y, select_w, 22);
+                            if option_hovered {
+                                canvas.rect_filled(14, row_y, select_w, 22, 6, SURFACE_HOVER);
+                            }
+                            canvas.text_fit(
+                                20,
+                                text_y(row_y, 22),
+                                select_w - 16,
+                                aim_key_mode_label(option),
+                                if option == mode { ACCENT } else { TEXT },
+                            );
+                            let option_widget = self.reserve_id();
+                            if self
+                                .interact(Widget {
+                                    id: option_widget,
+                                    x: ox + 14,
+                                    y: oy + row_y,
+                                    w: select_w,
+                                    h: 22,
+                                    kind: Kind::Button,
+                                })
+                                .clicked
+                            {
+                                setting.target.set_aim_key_mode(&mut self.config, option);
+                                self.changed = true;
+                                self.open_choice = None;
+                            }
+                            row_y += 24;
+                        }
+                    }
+                    by += setting_height(setting.kind);
+                    if self.open_choice.as_deref() == Some(choice_key.as_str()) {
+                        by += 48;
+                    }
+                }
+                SettingKind::AimHotkey => {
+                    let hotkey = setting
+                        .target
+                        .aim_hotkey(&self.config)
+                        .unwrap_or(AimHotkey::None);
+                    canvas.text_fit(14, by, DETACHED_W - 28, setting.label, MUTED);
+                    let select_y = by + 20;
+                    let select_w = DETACHED_W - 28;
+                    let box_w = if hotkey.is_none() {
+                        select_w
+                    } else {
+                        select_w - 26
+                    };
+                    let hovered = self.hovered(ox + 14, oy + select_y, box_w, 22);
+                    canvas.rect(
+                        14,
+                        select_y,
+                        box_w,
+                        22,
+                        6,
+                        if self.binding_hotkey {
+                            SURFACE_HOVER
+                        } else if hovered {
+                            SURFACE_HOVER
+                        } else {
+                            SURFACE
+                        },
+                        BORDER,
+                    );
+                    let display = if self.binding_hotkey {
+                        "Press a key...".to_owned()
+                    } else {
+                        aim_hotkey_display(hotkey)
+                    };
+                    canvas.text_fit(
+                        20,
+                        text_y(select_y, 22),
+                        box_w - 16,
+                        &display,
+                        if self.binding_hotkey { ACCENT } else { TEXT },
+                    );
+                    let widget = self.reserve_id();
+                    if self
+                        .interact(Widget {
+                            id: widget,
+                            x: ox + 14,
+                            y: oy + select_y,
+                            w: box_w,
+                            h: 22,
+                            kind: Kind::Button,
+                        })
+                        .clicked
+                    {
+                        self.binding_hotkey = true;
+                        crate::logging::info("menu: bind box clicked");
+                    }
+                    if !hotkey.is_none() {
+                        let clear_x = 14 + box_w + 4;
+                        let clear_hovered =
+                            self.hovered(ox + clear_x, oy + select_y, 22, 22);
+                        if clear_hovered {
+                            canvas.rect_filled(clear_x, select_y, 22, 22, 6, SURFACE_HOVER);
+                        }
+                        canvas.text(
+                            clear_x + 7,
+                            text_y(select_y, 22),
+                            "x",
+                            MUTED,
+                        );
+                        let clear_widget = self.reserve_id();
+                        if self
+                            .interact(Widget {
+                                id: clear_widget,
+                                x: ox + clear_x,
+                                y: oy + select_y,
+                                w: 22,
+                                h: 22,
+                                kind: Kind::Button,
+                            })
+                            .clicked
+                        {
+                            setting.target.set_aim_hotkey(&mut self.config, AimHotkey::None);
+                            self.changed = true;
+                            self.binding_hotkey = false;
+                        }
+                    }
+                    by += setting_height(setting.kind);
+                }
                 SettingKind::Mode => {
                     let mode = setting
                         .target
@@ -886,7 +1355,13 @@ impl Menu {
                         if hovered { SURFACE_HOVER } else { SURFACE },
                         BORDER,
                     );
-                    canvas.text_fit(20, text_y(select_y, 22), select_w - 40, mode_label(mode), TEXT);
+                    canvas.text_fit(
+                        20,
+                        text_y(select_y, 22),
+                        select_w - 40,
+                        mode_label(mode),
+                        TEXT,
+                    );
                     canvas.text(14 + select_w - 18, text_y(select_y, 22), ">", MUTED);
                     let widget = self.reserve_id();
                     if self
@@ -900,10 +1375,50 @@ impl Menu {
                         })
                         .clicked
                     {
-                        setting.target.set_mode(&mut self.config, next_mode(mode));
-                        self.changed = true;
+                        if self.open_choice.as_deref() == Some(choice_key.as_str()) {
+                            self.open_choice = None;
+                        } else {
+                            self.open_choice = Some(choice_key.clone());
+                        }
                     }
-                    by += setting_height(SettingKind::Mode);
+                    let mut row_y = select_y + 24;
+                    if self.open_choice.as_deref() == Some(choice_key.as_str()) {
+                        for (candidate, _) in COLOR_MODES {
+                            let option_hovered =
+                                self.hovered(ox + 14, oy + row_y, select_w, 22);
+                            if option_hovered {
+                                canvas.rect_filled(14, row_y, select_w, 22, 6, SURFACE_HOVER);
+                            }
+                            canvas.text_fit(
+                                20,
+                                text_y(row_y, 22),
+                                select_w - 16,
+                                mode_label(candidate),
+                                if candidate == mode { ACCENT } else { TEXT },
+                            );
+                            let option_widget = self.reserve_id();
+                            if self
+                                .interact(Widget {
+                                    id: option_widget,
+                                    x: ox + 14,
+                                    y: oy + row_y,
+                                    w: select_w,
+                                    h: 22,
+                                    kind: Kind::Button,
+                                })
+                                .clicked
+                            {
+                                setting.target.set_mode(&mut self.config, candidate);
+                                self.changed = true;
+                                self.open_choice = None;
+                            }
+                            row_y += 24;
+                        }
+                    }
+                    by += setting_height(setting.kind);
+                    if self.open_choice.as_deref() == Some(choice_key.as_str()) {
+                        by += 24 * COLOR_MODES.len() as i32;
+                    }
                 }
             }
         }
@@ -911,8 +1426,15 @@ impl Menu {
 
     fn button_at(&mut self, x: i32, y: i32, w: i32, h: i32) -> bool {
         let id = self.reserve_id();
-        self.interact(Widget { id, x, y, w, h, kind: Kind::Button })
-            .clicked
+        self.interact(Widget {
+            id,
+            x,
+            y,
+            w,
+            h,
+            kind: Kind::Button,
+        })
+        .clicked
     }
 
     fn interact(&mut self, widget: Widget) -> Interaction {
@@ -925,8 +1447,7 @@ impl Menu {
         let mut drag_value = None;
         if active && self.mouse_down {
             if let Kind::Slider { min, max } = widget.kind {
-                let fraction =
-                    (self.mouse_x - widget.x) as f32 / widget.w.max(1) as f32;
+                let fraction = (self.mouse_x - widget.x) as f32 / widget.w.max(1) as f32;
                 let value = min as f32 + fraction.clamp(0.0, 1.0) * (max - min) as f32;
                 drag_value = Some(value.round() as i32);
             }
@@ -936,7 +1457,10 @@ impl Menu {
             self.active = None;
         }
         self.widgets.push(widget);
-        Interaction { clicked, drag_value }
+        Interaction {
+            clicked,
+            drag_value,
+        }
     }
 
     fn hovered(&self, x: i32, y: i32, w: i32, h: i32) -> bool {
@@ -957,14 +1481,131 @@ fn text_y(top: i32, height: i32) -> i32 {
 fn setting_height(kind: SettingKind) -> i32 {
     match kind {
         SettingKind::Flag => 30,
-        SettingKind::Hue => 38,
-        SettingKind::Mode => 44,
+        SettingKind::Hue | SettingKind::Number { .. } => 38,
+        SettingKind::Mode
+        | SettingKind::AimTargeting
+        | SettingKind::AimKeyMode
+        | SettingKind::AimHotkey => 44,
     }
 }
 
 fn hue_color(hue: u16) -> [u8; 3] {
     let color = crate::features::hsb_to_rgb(hue as f32 / 360.0, 0.65, 0.95, 255);
     [color.r, color.g, color.b]
+}
+
+fn aim_targeting_label(mode: AimTargetingMode) -> &'static str {
+    match mode {
+        AimTargetingMode::Fov => "Ближе к прицелу (FOV)",
+        AimTargetingMode::Distance => "Ближе по дистанции",
+    }
+}
+
+fn aim_key_mode_label(mode: AimKeyMode) -> &'static str {
+    match mode {
+        AimKeyMode::Hold => "Удерживать",
+        AimKeyMode::Toggle => "Переключение",
+    }
+}
+
+fn aim_hotkey_label(hotkey: AimHotkey) -> &'static str {
+    match hotkey {
+        AimHotkey::None => "Нет (всегда)",
+        AimHotkey::Mouse1 => "Mouse1",
+        AimHotkey::Mouse2 => "Mouse2",
+        AimHotkey::Mouse4 => "Mouse4",
+        AimHotkey::Mouse5 => "Mouse5",
+        AimHotkey::Key(_) => "Клавиша",
+    }
+}
+
+fn aim_hotkey_display(hotkey: AimHotkey) -> String {
+    match hotkey {
+        AimHotkey::None => "None (always)".to_owned(),
+        AimHotkey::Mouse1 => "Mouse1".to_owned(),
+        AimHotkey::Mouse2 => "Mouse2".to_owned(),
+        AimHotkey::Mouse4 => "Mouse4".to_owned(),
+        AimHotkey::Mouse5 => "Mouse5".to_owned(),
+        AimHotkey::Key(code) => scancode_label(code),
+    }
+}
+
+fn scancode_label(code: u16) -> String {
+    match code {
+        4..=29 => {
+            let letter = (b'A' + (code - 4) as u8) as char;
+            letter.to_string()
+        }
+        30 => "1".to_owned(),
+        31 => "2".to_owned(),
+        32 => "3".to_owned(),
+        33 => "4".to_owned(),
+        34 => "5".to_owned(),
+        35 => "6".to_owned(),
+        36 => "7".to_owned(),
+        37 => "8".to_owned(),
+        38 => "9".to_owned(),
+        39 => "0".to_owned(),
+        40 => "Enter".to_owned(),
+        41 => "Escape".to_owned(),
+        42 => "Backspace".to_owned(),
+        43 => "Tab".to_owned(),
+        44 => "Space".to_owned(),
+        45 => "-".to_owned(),
+        46 => "=".to_owned(),
+        47 => "[".to_owned(),
+        48 => "]".to_owned(),
+        49 => "\\".to_owned(),
+        51 => ";".to_owned(),
+        52 => "'".to_owned(),
+        53 => "`".to_owned(),
+        54 => ",".to_owned(),
+        55 => ".".to_owned(),
+        56 => "/".to_owned(),
+        57 => "CapsLock".to_owned(),
+        58..=69 => format!("F{}", code - 57),
+        224 => "Ctrl".to_owned(),
+        225 => "Shift".to_owned(),
+        226 => "Alt".to_owned(),
+        227 => "Super".to_owned(),
+        _ => format!("Key {}", code),
+    }
+}
+
+fn next_hotkey(hotkey: AimHotkey) -> AimHotkey {
+    match hotkey {
+        AimHotkey::None => AimHotkey::Mouse5,
+        AimHotkey::Mouse5 => AimHotkey::Mouse4,
+        AimHotkey::Mouse4 => AimHotkey::Mouse1,
+        AimHotkey::Mouse1 => AimHotkey::Mouse2,
+        _ => AimHotkey::None,
+    }
+}
+
+fn draw_choice(
+    menu: &Menu,
+    canvas: &mut dyn Surface,
+    ox: i32,
+    oy: i32,
+    by: i32,
+    label: &str,
+    value: &str,
+) {
+    canvas.text_fit(14, by, DETACHED_W - 28, label, MUTED);
+    let select_y = by + 20;
+    let select_w = DETACHED_W - 28;
+    let hovered = menu.hovered(ox + 14, oy + select_y, select_w, 22);
+    canvas.rect(
+        14,
+        select_y,
+        select_w,
+        22,
+        6,
+        if hovered { SURFACE_HOVER } else { SURFACE },
+        BORDER,
+    );
+    canvas.text_fit(20, text_y(select_y, 22), select_w - 40, value, TEXT);
+    canvas.text(14 + select_w - 18, text_y(select_y, 22), ">", MUTED);
 }
 
 fn mode_label(mode: GlowColorMode) -> &'static str {
@@ -983,7 +1624,12 @@ fn next_mode(mode: GlowColorMode) -> GlowColorMode {
     COLOR_MODES[(index + 1) % COLOR_MODES.len()].0
 }
 
-fn glow_setting(label: &'static str, kind: SettingKind, outline: bool, field: GlowField) -> Setting {
+fn glow_setting(
+    label: &'static str,
+    kind: SettingKind,
+    outline: bool,
+    field: GlowField,
+) -> Setting {
     Setting {
         label,
         kind,
@@ -1003,19 +1649,72 @@ fn glow_module(
         name,
         desc,
         keys,
-        toggle: Target::Glow { outline, field: GlowField::Enabled },
+        toggle: Target::Glow {
+            outline,
+            field: GlowField::Enabled,
+        },
         settings: vec![
-            glow_setting("Только враги", SettingKind::Flag, outline, GlowField::OnlyEnemies),
-            glow_setting("Режим цвета", SettingKind::Mode, outline, GlowField::ColorMode),
-            glow_setting("Свой цвет: синий", SettingKind::Hue, outline, GlowField::PlayerBlue),
-            glow_setting("Свой цвет: зелёный", SettingKind::Hue, outline, GlowField::PlayerGreen),
-            glow_setting("Свой цвет: жёлтый", SettingKind::Hue, outline, GlowField::PlayerYellow),
-            glow_setting("Свой цвет: оранжевый", SettingKind::Hue, outline, GlowField::PlayerOrange),
-            glow_setting("Свой цвет: фиолетовый", SettingKind::Hue, outline, GlowField::PlayerPurple),
-            glow_setting("T (террористы)", SettingKind::Hue, outline, GlowField::TeamT),
+            glow_setting(
+                "Только враги",
+                SettingKind::Flag,
+                outline,
+                GlowField::OnlyEnemies,
+            ),
+            glow_setting(
+                "Режим цвета",
+                SettingKind::Mode,
+                outline,
+                GlowField::ColorMode,
+            ),
+            glow_setting(
+                "Свой цвет: синий",
+                SettingKind::Hue,
+                outline,
+                GlowField::PlayerBlue,
+            ),
+            glow_setting(
+                "Свой цвет: зелёный",
+                SettingKind::Hue,
+                outline,
+                GlowField::PlayerGreen,
+            ),
+            glow_setting(
+                "Свой цвет: жёлтый",
+                SettingKind::Hue,
+                outline,
+                GlowField::PlayerYellow,
+            ),
+            glow_setting(
+                "Свой цвет: оранжевый",
+                SettingKind::Hue,
+                outline,
+                GlowField::PlayerOrange,
+            ),
+            glow_setting(
+                "Свой цвет: фиолетовый",
+                SettingKind::Hue,
+                outline,
+                GlowField::PlayerPurple,
+            ),
+            glow_setting(
+                "T (террористы)",
+                SettingKind::Hue,
+                outline,
+                GlowField::TeamT,
+            ),
             glow_setting("CT (спецназ)", SettingKind::Hue, outline, GlowField::TeamCt),
-            glow_setting("Ниже 50 HP", SettingKind::Hue, outline, GlowField::LowHealth),
-            glow_setting("Выше 50 HP", SettingKind::Hue, outline, GlowField::HighHealth),
+            glow_setting(
+                "Ниже 50 HP",
+                SettingKind::Hue,
+                outline,
+                GlowField::LowHealth,
+            ),
+            glow_setting(
+                "Выше 50 HP",
+                SettingKind::Hue,
+                outline,
+                GlowField::HighHealth,
+            ),
             glow_setting("Свой", SettingKind::Hue, outline, GlowField::Ally),
             glow_setting("Враг", SettingKind::Hue, outline, GlowField::Enemy),
         ],
@@ -1033,7 +1732,7 @@ fn build_modules() -> (Vec<String>, Vec<Vec<Module>>) {
             keys: "bomb_timer.*",
             toggle: Target::BombTimerEnabled,
             settings: vec![Setting {
-                label: "Отсчёт дефьюза",
+                label: "Defuse Countdown",
                 kind: SettingKind::Flag,
                 target: Target::BombTimerShowDefuse,
             }],
@@ -1074,12 +1773,103 @@ fn build_modules() -> (Vec<String>, Vec<Vec<Module>>) {
         ),
     ];
 
+    let combat = vec![Module {
+        id: "aimbot",
+        name: "Aimbot",
+        desc: "Автонаведение по прямой записи углов",
+        keys: "aimbot.*",
+        toggle: Target::AimbotEnabled,
+        settings: vec![
+            Setting {
+                label: "Keybind",
+                kind: SettingKind::AimHotkey,
+                target: Target::AimbotHotkey,
+            },
+            Setting {
+                label: "Activation",
+                kind: SettingKind::AimKeyMode,
+                target: Target::AimbotKeyMode,
+            },
+            Setting {
+                label: "Targeting",
+                kind: SettingKind::AimTargeting,
+                target: Target::AimbotTargeting,
+            },
+            Setting {
+                label: "Flash Check",
+                kind: SettingKind::Flag,
+                target: Target::AimbotFlashCheck,
+            },
+            Setting {
+                label: "Dynamic FOV",
+                kind: SettingKind::Flag,
+                target: Target::AimbotDistanceFov,
+            },
+            Setting {
+                label: "FOV",
+                kind: SettingKind::Number {
+                    min: 0,
+                    max: 1800,
+                    scale: 0.1,
+                    decimals: 1,
+                    suffix: "°",
+                },
+                target: Target::AimbotFov,
+            },
+            Setting {
+                label: "Smooth",
+                kind: SettingKind::Number {
+                    min: 0,
+                    max: 190,
+                    scale: 0.1,
+                    decimals: 1,
+                    suffix: "",
+                },
+                target: Target::AimbotSmooth,
+            },
+            Setting {
+                label: "Inertia",
+                kind: SettingKind::Number {
+                    min: 0,
+                    max: 100,
+                    scale: 0.01,
+                    decimals: 2,
+                    suffix: "",
+                },
+                target: Target::AimbotInertia,
+            },
+            Setting {
+                label: "Prediction",
+                kind: SettingKind::Number {
+                    min: 0,
+                    max: 250,
+                    scale: 0.001,
+                    decimals: 3,
+                    suffix: "s",
+                },
+                target: Target::AimbotPrediction,
+            },
+            Setting {
+                label: "Start Bullet",
+                kind: SettingKind::Number {
+                    min: 0,
+                    max: 20,
+                    scale: 1.0,
+                    decimals: 0,
+                    suffix: "",
+                },
+                target: Target::AimbotStartBullet,
+            },
+        ],
+    }];
+
     let tabs = vec![
         "Bomb".to_owned(),
         "ESP".to_owned(),
         "Glow".to_owned(),
+        "Combat".to_owned(),
     ];
-    let modules = vec![bomb, esp, glow];
+    let modules = vec![bomb, esp, glow, combat];
     (tabs, modules)
 }
 
@@ -1147,11 +1937,17 @@ mod tests {
                     SettingKind::Flag => setting.target.flag(&menu.config).is_some(),
                     SettingKind::Hue => setting.target.hue(&menu.config).is_some(),
                     SettingKind::Mode => setting.target.mode(&menu.config).is_some(),
+                    SettingKind::Number { .. } => setting.target.number(&menu.config).is_some(),
+                    SettingKind::AimTargeting => {
+                        setting.target.aim_targeting(&menu.config).is_some()
+                    }
+                    SettingKind::AimKeyMode => setting.target.aim_key_mode(&menu.config).is_some(),
+                    SettingKind::AimHotkey => setting.target.aim_hotkey(&menu.config).is_some(),
                 };
                 assert!(bound, "setting {} is not bound", setting.label);
             }
         }
-        assert_eq!(toggles, 5);
+        assert_eq!(toggles, 6);
     }
 
     #[test]

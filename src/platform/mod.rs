@@ -137,6 +137,8 @@ pub fn is_readable(address: usize, len: usize) -> bool {
     imp::is_readable(address, len)
 }
 
+type RangeCache = std::sync::Mutex<Option<(std::time::Instant, Vec<(usize, usize)>)>>;
+
 /// Cached snapshot of the readable mappings (refreshed once per second).
 ///
 /// Pointers read out of game structures can be stale, or come from a layout
@@ -144,8 +146,7 @@ pub fn is_readable(address: usize, len: usize) -> bool {
 /// before dereferencing is what keeps a wrong pointer from raising SIGSEGV in
 /// the game process.
 pub fn readable_ranges() -> Vec<(usize, usize)> {
-    static CACHE: std::sync::Mutex<Option<(std::time::Instant, Vec<(usize, usize)>)>> =
-        std::sync::Mutex::new(None);
+    static CACHE: RangeCache = std::sync::Mutex::new(None);
 
     let mut guard = CACHE.lock().unwrap_or_else(|error| error.into_inner());
     if let Some((at, ranges)) = guard.as_ref() {
@@ -155,6 +156,42 @@ pub fn readable_ranges() -> Vec<(usize, usize)> {
     }
 
     let ranges = imp::readable_ranges().unwrap_or_default();
+    *guard = Some((std::time::Instant::now(), ranges.clone()));
+    ranges
+}
+
+/// Cached snapshot of the writable mappings (refreshed once per second).
+pub fn writable_ranges() -> Vec<(usize, usize)> {
+    static CACHE: RangeCache = std::sync::Mutex::new(None);
+
+    let mut guard = CACHE.lock().unwrap_or_else(|error| error.into_inner());
+    if let Some((at, ranges)) = guard.as_ref() {
+        if at.elapsed() < std::time::Duration::from_secs(1) {
+            return ranges.clone();
+        }
+    }
+
+    let ranges = imp::writable_ranges().unwrap_or_default();
+    *guard = Some((std::time::Instant::now(), ranges.clone()));
+    ranges
+}
+
+/// Cached snapshot of the executable mappings (refreshed once per second).
+pub fn executable_ranges() -> Vec<(usize, usize)> {
+    static CACHE: RangeCache = std::sync::Mutex::new(None);
+
+    fn refresh() -> Vec<(usize, usize)> {
+        imp::executable_ranges().unwrap_or_default()
+    }
+
+    let mut guard = CACHE.lock().unwrap_or_else(|error| error.into_inner());
+    if let Some((at, ranges)) = guard.as_ref() {
+        if at.elapsed() < std::time::Duration::from_secs(1) {
+            return ranges.clone();
+        }
+    }
+
+    let ranges = refresh();
     *guard = Some((std::time::Instant::now(), ranges.clone()));
     ranges
 }

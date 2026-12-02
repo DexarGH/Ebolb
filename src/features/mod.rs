@@ -4,11 +4,13 @@
 //! [`Frame`], which `overlay::OverlayRenderer` turns into draw commands; the
 //! full-screen X11 overlay (`overlay_window`) rasterizes them over the game.
 
+pub mod aimbot;
 mod bomb_timer;
 mod esp;
 mod glow;
 mod plant_alert;
 
+pub use aimbot::{angle_delta, angles_from_vector, angles_to_fov, distance_scale, vec2_clamp};
 pub use bomb_timer::BombTimer;
 pub use esp::Esp;
 pub use glow::{hsb_to_rgb, GlowColor, GlowStyle, GlowTarget, ModelGlow, OutlineGlow};

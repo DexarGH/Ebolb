@@ -10,7 +10,9 @@ use crate::pattern::{self, MemSegment, Pattern, PatternSpec, Resolved};
 use crate::platform::Module;
 
 pub mod imgui;
+pub mod input;
 pub mod patterns;
+pub mod schema;
 
 pub use crate::build::CLIENT_MODULE;
 
@@ -264,6 +266,14 @@ pub struct Offsets {
     pub bomb_blow_time: i32,
     pub bomb_defuser: i32,
     pub bomb_defuse_end: i32,
+
+    /// Schema-derived fields the aimbot needs. Resolved separately at startup
+    /// because the build-time dump only stores signature values; it stays
+    /// `None` when `libschemasystem.so` could not be inspected.
+    pub aim: Option<schema::AimOffsets>,
+    /// Live `CCSGOInput` object, found through RTTI. `None` means the aimbot
+    /// can only write `v_angle`; the input system may then overwrite it.
+    pub input: Option<input::InputOffsets>,
 }
 
 /// Names of the signatures that could not be resolved.
@@ -403,6 +413,8 @@ impl Offsets {
             bomb_blow_time: offset("bomb_blow_time")?,
             bomb_defuser: offset("bomb_defuser")?,
             bomb_defuse_end: offset("bomb_defuse_end")?,
+            aim: None,
+            input: None,
         })
     }
 
@@ -457,7 +469,10 @@ impl Offsets {
         }
         if self.scene_object_attributes == 0 {
             self.scene_object_attributes = resolver
-                .offset("scene_object_attributes", &patterns::SCENE_OBJECT_ATTRIBUTES)
+                .offset(
+                    "scene_object_attributes",
+                    &patterns::SCENE_OBJECT_ATTRIBUTES,
+                )
                 .unwrap_or(0);
         }
         if self.scene_object_renderable_flags == 0 {
@@ -475,7 +490,10 @@ impl Offsets {
         }
         if self.allocate_attribute_list == 0 {
             self.allocate_attribute_list = resolver
-                .address("allocate_attribute_list", &patterns::ALLOCATE_ATTRIBUTE_LIST)
+                .address(
+                    "allocate_attribute_list",
+                    &patterns::ALLOCATE_ATTRIBUTE_LIST,
+                )
                 .unwrap_or(0);
         }
         if self.set_scene_object_attribute == 0 {
@@ -526,13 +544,16 @@ impl Offsets {
         let player_color_index =
             resolver.offset("player_color_index", &patterns::PLAYER_COLOR_INDEX);
 
-        let render_component = resolver.offset("render_component", &patterns::ENTITY_RENDER_COMPONENT);
+        let render_component =
+            resolver.offset("render_component", &patterns::ENTITY_RENDER_COMPONENT);
         let scene_object_updaters =
             resolver.offset_i8("scene_object_updaters", &patterns::SCENE_OBJECT_UPDATERS);
         let scene_object_updater =
             resolver.offset_i8("scene_object_updater", &patterns::SCENE_OBJECT_UPDATER);
-        let scene_object_attributes =
-            resolver.offset("scene_object_attributes", &patterns::SCENE_OBJECT_ATTRIBUTES);
+        let scene_object_attributes = resolver.offset(
+            "scene_object_attributes",
+            &patterns::SCENE_OBJECT_ATTRIBUTES,
+        );
         let scene_object_renderable_flags = resolver.offset_i8(
             "scene_object_renderable_flags",
             &patterns::SCENE_OBJECT_RENDERABLE_FLAGS,
@@ -613,6 +634,8 @@ impl Offsets {
             bomb_blow_time: bomb_blow_time.unwrap(),
             bomb_defuser: bomb_defuser.unwrap(),
             bomb_defuse_end: bomb_defuse_end.unwrap(),
+            aim: None,
+            input: None,
         })
     }
 
