@@ -19,6 +19,22 @@ pub const ACCENT: Color = [168, 85, 247];
 pub const TITLE_BG: Color = [12, 12, 17];
 pub const SUCCESS: Color = [74, 222, 128];
 
+/// Mixes two colours; `t == 0.0` returns `a`, `t == 1.0` returns `b`.
+pub fn lerp(a: Color, b: Color, t: f32) -> Color {
+    let t = t.clamp(0.0, 1.0);
+    [
+        (a[0] as f32 + (b[0] as f32 - a[0] as f32) * t).round() as u8,
+        (a[1] as f32 + (b[1] as f32 - a[1] as f32) * t).round() as u8,
+        (a[2] as f32 + (b[2] as f32 - a[2] as f32) * t).round() as u8,
+    ]
+}
+
+/// Ease-out curve used by the menu transitions.
+pub fn ease_out(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    1.0 - (1.0 - t) * (1.0 - t) * (1.0 - t)
+}
+
 /// Drawing primitives shared by the software canvas and the in-game ImGui
 /// backend. Coordinates are logical pixels relative to the menu origin.
 pub trait Surface {
@@ -28,12 +44,20 @@ pub trait Surface {
     fn line(&mut self, x: i32, y: i32, w: i32, h: i32, color: Color);
     fn text(&mut self, x: i32, y: i32, text: &str, color: Color);
     fn text_muted(&mut self, x: i32, y: i32, text: &str);
+    /// Draws `text`, shortening it with `..` so it never leaves `max_w`.
+    fn text_fit(&mut self, x: i32, y: i32, max_w: i32, text: &str, color: Color);
 }
 
 pub struct Canvas<'a> {
     pub pixels: &'a mut [u8],
     pub width: usize,
     pub height: usize,
+    /// Offset of the drawn area inside the buffer. Used when the window is
+    /// larger than the drawn menu (the menu window is screen-sized while only
+    /// the menu rectangle is drawn).
+    origin: (i32, i32),
+    /// Size of the drawn area.
+    logical: (i32, i32),
     masks: [u32; 3],
 }
 
@@ -44,14 +68,36 @@ impl<'a> Canvas<'a> {
             pixels,
             width,
             height,
+            origin: (0, 0),
+            logical: (width as i32, height as i32),
             masks,
         }
     }
 
+    /// Draws into `width` x `height` at `(x, y)`, leaving the rest of the
+    /// buffer untouched.
+    pub fn with_origin(mut self, x: i32, y: i32, width: usize, height: usize) -> Self {
+        self.origin = (x, y);
+        self.logical = (width as i32, height as i32);
+        self
+    }
+
     pub fn clear(&mut self, color: Color) {
         let pixel = self.pack(color[0], color[1], color[2]);
-        for chunk in self.pixels.chunks_exact_mut(4) {
-            chunk.copy_from_slice(&pixel);
+        let (left, top) = self.origin;
+        let x0 = left.max(0);
+        let y0 = top.max(0);
+        let x1 = (left + self.logical.0).min(self.width as i32);
+        let y1 = (top + self.logical.1).min(self.height as i32);
+        for row in y0..y1 {
+            let begin = (row as usize * self.width + x0 as usize) * 4;
+            let finish = (row as usize * self.width + x1 as usize) * 4;
+            if begin >= finish {
+                continue;
+            }
+            for chunk in self.pixels[begin..finish].chunks_exact_mut(4) {
+                chunk.copy_from_slice(&pixel);
+            }
         }
     }
 
@@ -73,12 +119,14 @@ impl<'a> Canvas<'a> {
         if w <= 0 || h <= 0 {
             return;
         }
+        let x = x + self.origin.0;
+        let y = y + self.origin.1;
         let radius = radius.clamp(0, w.min(h) / 2);
         let pixel = self.pack(color[0], color[1], color[2]);
-        let x0 = x.max(0);
-        let y0 = y.max(0);
-        let x1 = (x + w).min(self.width as i32);
-        let y1 = (y + h).min(self.height as i32);
+        let x0 = x.max(self.origin.0);
+        let y0 = y.max(self.origin.1);
+        let x1 = (x + w).min(self.origin.0 + self.logical.0);
+        let y1 = (y + h).min(self.origin.1 + self.logical.1);
 
         for row in y0..y1 {
             let mut inset = 0i32;
@@ -112,13 +160,19 @@ impl<'a> Canvas<'a> {
     }
 
     pub fn text(&mut self, x: i32, y: i32, text: &str, color: Color) {
+        let x = x + self.origin.0;
+        let y = y + self.origin.1;
         let mut cursor = x;
         for ch in text.chars() {
             let index = font::glyph_index(ch).unwrap_or_else(|| font::glyph_index('?').unwrap());
             let glyph = &font::GLYPHS[index * GLYPH_BYTES..(index + 1) * GLYPH_BYTES];
             for row in 0..GLYPH_H {
                 let py = y + row as i32;
-                if py < 0 || py >= self.height as i32 {
+                if py < self.origin.1
+                    || py >= self.origin.1 + self.logical.1
+                    || py < 0
+                    || py >= self.height as i32
+                {
                     continue;
                 }
                 for col in 0..GLYPH_W {
@@ -127,7 +181,11 @@ impl<'a> Canvas<'a> {
                         continue;
                     }
                     let px = cursor + col as i32;
-                    if px < 0 || px >= self.width as i32 {
+                    if px < self.origin.0
+                        || px >= self.origin.0 + self.logical.0
+                        || px < 0
+                        || px >= self.width as i32
+                    {
                         continue;
                     }
                     let offset = (py as usize * self.width + px as usize) * 4;
@@ -140,6 +198,21 @@ impl<'a> Canvas<'a> {
 
     pub fn text_muted(&mut self, x: i32, y: i32, text: &str) {
         self.text(x, y, text, MUTED);
+    }
+
+    /// Draws `text` and truncates it with `..` when it is wider than `max_w`.
+    pub fn text_fit(&mut self, x: i32, y: i32, max_w: i32, text: &str, color: Color) {
+        let max_chars = max_w.max(0) as usize / font::ADVANCE;
+        if font::text_width(text) <= max_w.max(0) as usize {
+            self.text(x, y, text, color);
+            return;
+        }
+        if max_chars < 3 {
+            return;
+        }
+        let mut fitted: String = text.chars().take(max_chars - 2).collect();
+        fitted.push_str("..");
+        self.text(x, y, &fitted, color);
     }
 
     pub fn text_width(text: &str) -> usize {
@@ -216,6 +289,10 @@ impl Surface for Canvas<'_> {
     fn text_muted(&mut self, x: i32, y: i32, text: &str) {
         Canvas::text_muted(self, x, y, text);
     }
+
+    fn text_fit(&mut self, x: i32, y: i32, max_w: i32, text: &str, color: Color) {
+        Canvas::text_fit(self, x, y, max_w, text, color);
+    }
 }
 
 #[cfg(test)]
@@ -245,5 +322,30 @@ mod tests {
     #[test]
     fn text_width_tracks_advance() {
         assert_eq!(Canvas::text_width("abc"), font::ADVANCE * 3);
+    }
+
+    #[test]
+    fn text_fit_keeps_long_text_inside_its_box() {
+        let mut pixels = [0u8; 160 * 24 * 4];
+        let mut canvas = Canvas::new(&mut pixels, 160, 24, [0xff0000, 0xff00, 0xff]);
+        canvas.text_fit(0, 0, 80, "abcdefghijklmnopqrstuvwxyz", TEXT);
+        // Only the first 8 columns of the canvas may contain pixels.
+        let mut rightmost = 0usize;
+        for row in 0..24 {
+            for col in 0..160 {
+                let offset = (row * 160 + col) * 4;
+                if canvas.pixels[offset..offset + 4] != [0, 0, 0, 0] {
+                    rightmost = rightmost.max(col);
+                }
+            }
+        }
+        assert!(rightmost < 80, "text leaked to column {rightmost}");
+    }
+
+    #[test]
+    fn lerp_mixes_colours() {
+        assert_eq!(lerp([0, 0, 0], [10, 20, 30], 0.0), [0, 0, 0]);
+        assert_eq!(lerp([0, 0, 0], [10, 20, 30], 1.0), [10, 20, 30]);
+        assert_eq!(lerp([0, 0, 0], [10, 20, 30], 0.5), [5, 10, 15]);
     }
 }

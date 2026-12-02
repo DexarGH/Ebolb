@@ -8,8 +8,11 @@
 
 pub mod w2s;
 
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use crate::cs2::{self, Offsets};
-use crate::platform;
+use crate::{logging, platform};
 
 pub type Matrix = [[f32; 4]; 4];
 
@@ -79,6 +82,36 @@ pub struct Game<'offsets> {
 /// first: game pointers can be stale or follow a layout that changed with an
 /// update, and a bad one must be skipped instead of faulting the game.
 const ENTITY_READ_SPAN: usize = 0x1800;
+
+/// `void SetSceneObjectAttributeFloat4(attributes, hash, value[4])` on Linux:
+/// the four floats arrive as two `double`s.
+type SetSceneObjectAttribute = unsafe extern "C" fn(*mut c_void, u32, f64, f64);
+
+/// `CSceneSystem::AllocateAttributeList`, used when a scene object has no
+/// attribute list yet.
+type AllocateAttributeList = unsafe extern "C" fn(*mut c_void, *mut c_void);
+
+/// `CSceneObject::m_nRenderableFlags` bits of scene objects model glow must
+/// leave alone: Osiris skips the viewmodel and objects culled from the
+/// first-person view.
+const SCENEOBJECTFLAG_VIEWMODEL_LAYER: u64 = 1 << 8;
+const SCENEOBJECTFLAG_PIPELINE_SPECIFIC_2: u64 = 1 << 50;
+
+static MODEL_GLOW_WARNED: AtomicBool = AtomicBool::new(false);
+
+/// Packs four floats the way the game's attribute setter expects them: two
+/// `double`s holding the same 16 bytes.
+fn pack_attribute(values: [f32; 4]) -> (f64, f64) {
+    let mut bytes = [0u8; 16];
+    for (index, value) in values.iter().enumerate() {
+        bytes[index * 4..index * 4 + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    let mut low = [0u8; 8];
+    low.copy_from_slice(&bytes[..8]);
+    let mut high = [0u8; 8];
+    high.copy_from_slice(&bytes[8..]);
+    (f64::from_le_bytes(low), f64::from_le_bytes(high))
+}
 
 fn add(base: usize, offset: i32) -> Option<usize> {
     let address = base as i64 + offset as i64;
@@ -466,6 +499,224 @@ impl<'offsets> Game<'offsets> {
         players
     }
 
+    /// Turns the engine's glow outline on for every target and off for every
+    /// entity that stopped being a target.
+    ///
+    /// CS2 renders a custom glow when `CGlowProperty::m_iGlowType` is 3 and
+    /// `m_bGlowing` is set; `m_glowColorOverride` supplies the colour. This is
+    /// the same property the game uses for its own highlight effects, so it is
+    /// written every tick (the client resets it between frames). `applied`
+    /// remembers what was written so disabling a feature clears the glow
+    /// instead of leaving players lit. This is Osiris' *outline* glow; model
+    /// glow uses [`Self::apply_model_glow`].
+    pub unsafe fn apply_outline_glow(&self, targets: &[(usize, [u8; 4])], applied: &mut Vec<usize>) {
+        for &(entity, color) in targets {
+            self.set_glow(entity, Some(color));
+        }
+        for &entity in applied.iter() {
+            if !targets.iter().any(|(target, _)| *target == entity) {
+                self.set_glow(entity, None);
+            }
+        }
+        applied.clear();
+        applied.extend(targets.iter().map(|(entity, _)| *entity));
+    }
+
+    unsafe fn set_glow(&self, entity: usize, color: Option<[u8; 4]>) -> bool {
+        let Some(glow) = add(entity, cs2::ENTITY_GLOW as i32) else {
+            return false;
+        };
+        if !self.readable(glow, 0x58) {
+            return false;
+        }
+        match color {
+            Some([r, g, b, a]) => {
+                let packed = r as u32 | (g as u32) << 8 | (b as u32) << 16 | (a as u32) << 24;
+                platform::write::<i32>(glow + cs2::GLOW_TYPE, cs2::GLOW_TYPE_CUSTOM);
+                platform::write::<u32>(glow + cs2::GLOW_COLOR_OVERRIDE, packed);
+                platform::write::<[f32; 3]>(
+                    glow + cs2::GLOW_COLOR,
+                    [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0],
+                );
+                platform::write::<u8>(glow + cs2::GLOW_SCREEN_HIGHLIGHT, 0);
+                platform::write::<u8>(glow + cs2::GLOW_ACTIVE, 1);
+                true
+            }
+            None => {
+                platform::write::<u8>(glow + cs2::GLOW_ACTIVE, 0);
+                platform::write::<i32>(glow + cs2::GLOW_TYPE, 0);
+                true
+            }
+        }
+    }
+
+    /// Address of the entity's `CRenderComponent`.
+    unsafe fn render_component(&self, entity: usize) -> Option<usize> {
+        if self.offsets.render_component == 0 {
+            return None;
+        }
+        platform::read_ptr(add(entity, self.offsets.render_component)?)
+    }
+
+    /// Scene object handles of a render component: `(memory, count)`.
+    ///
+    /// `CRenderComponent` holds a `CUtlVector<SceneObjectUpdaterHandle_t*>`:
+    /// a data pointer, an `i32` size and an `i32` capacity.
+    unsafe fn scene_objects(&self, render_component: usize) -> Option<(usize, usize)> {
+        let base = add(render_component, self.offsets.scene_object_updaters)?;
+        let memory = platform::read_ptr(base)?;
+        let size = platform::read::<i32>(base + cs2::UTIL_VECTOR_SIZE)?;
+        let capacity = platform::read::<i32>(base + cs2::UTIL_VECTOR_SIZE + 4)?;
+        if memory == 0 || !(1..=64).contains(&size) || capacity < size {
+            return None;
+        }
+        if !self.readable(memory, size as usize * std::mem::size_of::<usize>()) {
+            return None;
+        }
+        Some((memory, size as usize))
+    }
+
+    /// Applies the game's spawn-protection model glow, exactly like Osiris'
+    /// `ModelGlow`.
+    ///
+    /// `CGlowProperty` only produces an outline, so model glow goes through the
+    /// entity's scene objects: `C_BaseEntity::applySpawnProtectionEffect` walks
+    /// the `CRenderComponent` updaters and writes the two attributes the game
+    /// itself writes while a player is spawn-protected —
+    /// `SpawnInvulnerability` and `InvulnerabilityColor` — which tint and bloom
+    /// the whole model.
+    pub unsafe fn apply_model_glow(&self, targets: &[(usize, [u8; 4])], applied: &mut Vec<usize>) {
+        if targets.is_empty() && applied.is_empty() {
+            return;
+        }
+        if !self.model_glow_ready() {
+            if !MODEL_GLOW_WARNED.swap(true, Ordering::SeqCst) {
+                logging::warn("model glow: scene-object offsets unavailable; rerun osiris-dumper");
+            }
+            return;
+        }
+
+        for &(entity, color) in targets {
+            self.set_model_glow(entity, Some(color));
+        }
+        for &entity in applied.iter() {
+            if !targets.iter().any(|(target, _)| *target == entity) {
+                self.set_model_glow(entity, None);
+            }
+        }
+        applied.clear();
+        applied.extend(targets.iter().map(|(entity, _)| *entity));
+    }
+
+    /// True when the signatures model glow needs were resolved.
+    fn model_glow_ready(&self) -> bool {
+        self.offsets.render_component > 0
+            && self.offsets.scene_object_updaters > 0
+            && self.offsets.scene_object_updater > 0
+            && self.offsets.scene_object_attributes > 0
+            && self.offsets.set_scene_object_attribute != 0
+    }
+
+    unsafe fn set_model_glow(&self, entity: usize, color: Option<[u8; 4]>) -> bool {
+        let setter = self.offsets.set_scene_object_attribute;
+        if setter == 0 {
+            return false;
+        }
+        let Some(render_component) = self.render_component(entity) else {
+            return false;
+        };
+        let Some((memory, size)) = self.scene_objects(render_component) else {
+            return false;
+        };
+        let set_attribute: SetSceneObjectAttribute = std::mem::transmute(setter);
+
+        let mut touched = false;
+        for index in 0..size {
+            let Some(handle) = platform::read_ptr(memory + index * 8) else {
+                continue;
+            };
+            let Some(scene) = add(handle, self.offsets.scene_object_updater)
+                .filter(|address| self.readable(*address, 8))
+                .and_then(|address| platform::read_ptr(address))
+            else {
+                continue;
+            };
+            if scene == 0 || !self.readable(scene, 0x40) {
+                continue;
+            }
+
+            // Osiris skips the viewmodel and objects culled from the
+            // first-person view, otherwise the player's own weapon glows. The
+            // offset is optional: without it every scene object is treated as
+            // part of the world.
+            let flags_offset = self.offsets.scene_object_renderable_flags;
+            if flags_offset > 0 {
+                let flags = platform::read::<u64>(scene + flags_offset as usize).unwrap_or(0);
+                if flags & (SCENEOBJECTFLAG_VIEWMODEL_LAYER | SCENEOBJECTFLAG_PIPELINE_SPECIFIC_2)
+                    != 0
+                {
+                    continue;
+                }
+            }
+
+            let Some(attributes_address) = add(scene, self.offsets.scene_object_attributes) else {
+                continue;
+            };
+            let Some(attributes) = self.attributes(attributes_address, scene) else {
+                continue;
+            };
+
+            let strength = if color.is_some() { 1.0 } else { 0.0 };
+            let (low, high) = pack_attribute([strength; 4]);
+            set_attribute(
+                attributes as *mut c_void,
+                cs2::GLOW_SPAWN_INVULNERABILITY,
+                low,
+                high,
+            );
+            if let Some([red, green, blue, _]) = color {
+                let (low, high) = pack_attribute([
+                    red as f32 / 255.0,
+                    green as f32 / 255.0,
+                    blue as f32 / 255.0,
+                    0.0,
+                ]);
+                set_attribute(
+                    attributes as *mut c_void,
+                    cs2::GLOW_INVULNERABILITY_COLOR,
+                    low,
+                    high,
+                );
+            }
+            touched = true;
+        }
+        touched
+    }
+
+    /// Attribute list of a scene object, allocated through the scene system
+    /// when the object has none yet (Osiris' `SceneObject::attributes`).
+    unsafe fn attributes(&self, attributes_address: usize, scene: usize) -> Option<usize> {
+        if let Some(attributes) = platform::read_ptr(attributes_address) {
+            if attributes != 0 && self.readable(attributes, 16) {
+                return Some(attributes);
+            }
+        }
+
+        let scene_system = self.offsets.scene_system;
+        let allocate = self.offsets.allocate_attribute_list;
+        if scene_system == 0 || allocate == 0 || !self.readable(allocate, 8) {
+            return None;
+        }
+        let system = platform::read_ptr(scene_system)?;
+        if system == 0 {
+            return None;
+        }
+        let allocate: AllocateAttributeList = std::mem::transmute(allocate);
+        allocate(system as *mut c_void, scene as *mut c_void);
+        platform::read_ptr(attributes_address)
+            .filter(|attributes| *attributes != 0 && self.readable(*attributes, 16))
+    }
+
     pub unsafe fn snapshot(&self) -> Snapshot {
         let curtime = self.curtime().unwrap_or(0.0);
         let local_pawn = self.local_pawn();
@@ -494,5 +745,18 @@ mod tests {
     fn add_handles_offsets() {
         assert_eq!(add(0x1000, 0x20), Some(0x1020));
         assert_eq!(add(10, -20), None);
+    }
+
+    #[test]
+    fn attribute_values_are_packed_as_two_doubles() {
+        let values = [1.0f32, 0.5, 0.0, 0.0];
+        let (low, high) = pack_attribute(values);
+
+        let mut expected = [0u8; 16];
+        for (index, value) in values.iter().enumerate() {
+            expected[index * 4..index * 4 + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        assert_eq!(low.to_le_bytes(), expected[..8]);
+        assert_eq!(high.to_le_bytes(), expected[8..]);
     }
 }

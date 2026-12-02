@@ -137,6 +137,40 @@ type CreateWindowEx = unsafe extern "C" fn(
     *mut c_void,
 ) -> c_ulong;
 type RaiseWindow = unsafe extern "C" fn(*mut c_void, c_ulong) -> c_int;
+type GetInputFocus = unsafe extern "C" fn(*mut c_void, *mut c_ulong, *mut c_int) -> c_int;
+type QueryTree = unsafe extern "C" fn(
+    *mut c_void,
+    c_ulong,
+    *mut c_ulong,
+    *mut c_ulong,
+    *mut *mut c_ulong,
+    *mut c_uint,
+) -> c_int;
+type QueryPointerFn = unsafe extern "C" fn(
+    *mut c_void,
+    c_ulong,
+    *mut c_ulong,
+    *mut c_ulong,
+    *mut c_int,
+    *mut c_int,
+    *mut c_int,
+    *mut c_int,
+    *mut c_uint,
+) -> c_int;
+type GetWindowProperty = unsafe extern "C" fn(
+    *mut c_void,
+    c_ulong,
+    c_ulong,
+    c_long,
+    c_long,
+    c_int,
+    c_ulong,
+    *mut c_ulong,
+    *mut c_int,
+    *mut c_ulong,
+    *mut c_ulong,
+    *mut *mut u8,
+) -> c_int;
 type ShapeCombineRectangles = unsafe extern "C" fn(
     *mut c_void,
     c_ulong,
@@ -281,6 +315,10 @@ struct Xlib {
     create_colormap: CreateColormap,
     create_window_ex: CreateWindowEx,
     raise_window: RaiseWindow,
+    get_input_focus: GetInputFocus,
+    query_tree: QueryTree,
+    get_window_property: GetWindowProperty,
+    query_pointer: QueryPointerFn,
 }
 
 impl Xlib {
@@ -347,6 +385,10 @@ impl Xlib {
                 create_colormap: symbol!("XCreateColormap", CreateColormap),
                 create_window_ex: symbol!("XCreateWindow", CreateWindowEx),
                 raise_window: symbol!("XRaiseWindow", RaiseWindow),
+                get_input_focus: symbol!("XGetInputFocus", GetInputFocus),
+                query_tree: symbol!("XQueryTree", QueryTree),
+                get_window_property: symbol!("XGetWindowProperty", GetWindowProperty),
+                query_pointer: symbol!("XQueryPointer", QueryPointerFn),
             })
         }
     }
@@ -375,6 +417,7 @@ const INPUT_OUTPUT: c_uint = 1;
 const TRUE_COLOR: c_int = 4;
 const VISUAL_MASK_SCREEN_DEPTH_CLASS: c_long = (1 << 1) | (1 << 2) | (1 << 3);
 const ALLOC_NONE: c_int = 0;
+const SHAPE_BOUNDING: c_int = 0;
 const SHAPE_INPUT: c_int = 2;
 const SHAPE_SET: c_int = 0;
 const EVENT_MASK: c_long = (1 << 0) | (1 << 1) | (1 << 2) | (1 << 3) | (1 << 6) | (1 << 14);
@@ -392,6 +435,15 @@ const PROP_MODE_REPLACE: c_int = 0;
 const PROP_MODE_APPEND: c_int = 1;
 const ATOM: c_ulong = 4;
 const XC_LEFT_PTR: c_uint = 68;
+
+/// `XRectangle`, used by the shape extension.
+#[repr(C)]
+struct XRectangle {
+    x: i16,
+    y: i16,
+    width: u16,
+    height: u16,
+}
 
 #[repr(C)]
 struct SetWindowAttributes {
@@ -447,6 +499,11 @@ pub struct Window {
     colormap: c_ulong,
     insert_keycode: u32,
     grabbed: bool,
+    pointer_grabbed: bool,
+    keyboard_grabbed: bool,
+    /// Window the pointer is confined to while grabbed (0 = no confinement).
+    /// Only used when the menu has no floating panels to reach.
+    confine: c_ulong,
     x: i32,
     y: i32,
 }
@@ -498,12 +555,12 @@ impl Window {
             (lib.select_input)(display, window, EVENT_MASK);
 
             let window_type = (lib.intern_atom)(display, c"_NET_WM_WINDOW_TYPE".as_ptr(), 0);
-            let popup_menu =
+            let window_type_value =
                 (lib.intern_atom)(display, c"_NET_WM_WINDOW_TYPE_POPUP_MENU".as_ptr(), 0);
             let state = (lib.intern_atom)(display, c"_NET_WM_STATE".as_ptr(), 0);
             let above = (lib.intern_atom)(display, c"_NET_WM_STATE_ABOVE".as_ptr(), 0);
-            if window_type != 0 && popup_menu != 0 {
-                let values = [popup_menu];
+            if window_type != 0 && window_type_value != 0 {
+                let values = [window_type_value];
                 (lib.change_property)(
                     display,
                     window,
@@ -528,9 +585,12 @@ impl Window {
                     1,
                 );
             }
-            let skip_taskbar = (lib.intern_atom)(display, c"_NET_WM_STATE_SKIP_TASKBAR".as_ptr(), 0);
-            if state != 0 && skip_taskbar != 0 {
-                let values = [skip_taskbar];
+            for name in [c"_NET_WM_STATE_SKIP_TASKBAR", c"_NET_WM_STATE_SKIP_PAGER"] {
+                let atom = (lib.intern_atom)(display, name.as_ptr(), 0);
+                if state == 0 || atom == 0 {
+                    continue;
+                }
+                let values = [atom];
                 (lib.change_property)(
                     display,
                     window,
@@ -548,7 +608,7 @@ impl Window {
             let insert_keycode = (lib.keysym_to_keycode)(display, insert_keysym) as u32;
             let cursor = (lib.create_font_cursor)(display, XC_LEFT_PTR);
 
-            Some(Self {
+            let window = Self {
                 lib,
                 display,
                 root,
@@ -564,9 +624,18 @@ impl Window {
                 colormap: 0,
                 insert_keycode,
                 grabbed: false,
+                pointer_grabbed: false,
+                keyboard_grabbed: false,
+                confine: 0,
                 x: initial_x,
                 y: initial_y,
-            })
+            };
+            // The input region must stay the whole window even after
+            // [`Self::clip_to`] shrinks the bounding shape. Otherwise the menu
+            // would only eat the pointer inside its drawn rectangle and hand
+            // the rest of the screen to the game.
+            window.accept_input_everywhere();
+            Some(window)
         }
     }
 
@@ -578,7 +647,33 @@ impl Window {
     /// overlay is not created, because either one would hide the game or eat
     /// the player's input.
     pub fn open_overlay(width: usize, height: usize) -> Option<Self> {
-        let shape = shape_library()?;
+        // Without the shape extension the window would not be click-through and
+        // would eat the player's input, so no overlay is created at all.
+        shape_library()?;
+        let window = Self::open_argb(width, height)?;
+        window.reject_input();
+        window.set_visible(true);
+        Some(window)
+    }
+
+    /// Full-screen ARGB window for the menu.
+    ///
+    /// The menu is drawn over a translucent backdrop, so the game stays visible
+    /// behind it and the game's pixels show through where the backdrop is the
+    /// top layer. Unlike [`Self::open_overlay`] the window keeps its input
+    /// region: every pointer position on the screen belongs to it while the
+    /// menu is open, which is what stops CS2 from being activated.
+    pub fn open_menu(width: usize, height: usize) -> Option<Self> {
+        let window = Self::open_argb(width, height)?;
+        window.accept_input_everywhere();
+        Some(window)
+    }
+
+    /// 32-bit TrueColor window with per-pixel alpha, invisible until mapped.
+    ///
+    /// It carries no input shape of its own: the overlay makes it click-through
+    /// and the menu makes it take the whole window.
+    fn open_argb(width: usize, height: usize) -> Option<Self> {
         let lib = Xlib::load()?;
         unsafe {
             let display = (lib.open_display)(std::ptr::null());
@@ -655,10 +750,66 @@ impl Window {
                 );
             }
 
-            // Empty input shape -> the window is click-through.
-            (shape.combine_rectangles)(
+            let gc = (lib.create_gc)(display, window, 0, std::ptr::null_mut());
+            let cursor = (lib.create_font_cursor)(display, XC_LEFT_PTR);
+            let insert_keysym = (lib.string_to_keysym)(c"Insert".as_ptr());
+            let insert_keycode = (lib.keysym_to_keycode)(display, insert_keysym) as u32;
+            (lib.flush)(display);
+
+            Some(Self {
+                lib,
                 display,
+                root,
                 window,
+                gc,
+                image: std::ptr::null_mut(),
+                cursor,
+                width,
+                height,
+                masks,
+                depth: 32,
+                visual,
+                colormap,
+                insert_keycode,
+                grabbed: false,
+                pointer_grabbed: false,
+                keyboard_grabbed: false,
+                confine: 0,
+                x: 0,
+                y: 0,
+            })
+        }
+    }
+
+    /// Small override-redirect window for a floating settings panel.
+    ///
+    /// Unlike [`Self::open_overlay`] it uses the default visual (the panel is
+    /// opaque) and keeps the whole window as its input region. That region is
+    /// what makes a panel usable: while the pointer is over it the X server
+    /// delivers motion and clicks to this process instead of letting them fall
+    /// through to CS2's window, which is what used to give the game the focus
+    /// as soon as the player aimed at a slider (a focus-follows-mouse window
+    /// manager activates the game on the `EnterNotify` the pointer generated
+    /// underneath the click-through panel). Keyboard focus stays with the menu
+    /// window; the menu thread polls the panel's own event queue and handles
+    /// those events in menu coordinates.
+    pub fn open_panel(width: usize, height: usize) -> Option<Self> {
+        Self::open(width, height)
+    }
+
+    pub fn size(&self) -> (usize, usize) {
+        (self.width, self.height)
+    }
+
+    /// Empties the input region: the pointer passes through the window.
+    pub fn reject_input(&self) {
+        let Some(shape) = shape_library() else {
+            return;
+        };
+        unsafe {
+            (shape.combine_rectangles)(
+                self.display,
+                self.window,
                 SHAPE_INPUT,
                 0,
                 0,
@@ -667,37 +818,229 @@ impl Window {
                 SHAPE_SET,
                 0,
             );
-
-            let gc = (lib.create_gc)(display, window, 0, std::ptr::null_mut());
-            (lib.map_window)(display, window);
-            (lib.raise_window)(display, window);
-            (lib.flush)(display);
-
-            let window = Self {
-                lib,
-                display,
-                root,
-                window,
-                gc,
-                image: std::ptr::null_mut(),
-                cursor: 0,
-                width,
-                height,
-                masks,
-                depth: 32,
-                visual,
-                colormap,
-                insert_keycode: 0,
-                grabbed: false,
-                x: 0,
-                y: 0,
-            };
-            Some(window)
+            (self.lib.flush)(self.display);
         }
     }
 
-    pub fn size(&self) -> (usize, usize) {
-        (self.width, self.height)
+    /// Byte offset of the alpha channel inside one pixel of this window.
+    pub fn alpha_offset(&self) -> usize {
+        let used = self.masks[0] | self.masks[1] | self.masks[2];
+        let unused = !used;
+        if unused == 0 {
+            3
+        } else {
+            unused.trailing_zeros() as usize / 8
+        }
+    }
+
+    /// Makes the whole window receive pointer input, independently of its
+    /// bounding shape.
+    ///
+    /// A window's input region follows the bounding shape unless an input shape
+    /// is set, and [`Self::clip_to`] shrinks the bounding shape to the menu
+    /// rectangle. Setting the input shape to the full window keeps the pointer
+    /// on the menu's window everywhere over it, so the game window underneath
+    /// never gets an `EnterNotify` and cannot be activated while the menu is
+    /// open.
+    pub fn accept_input_everywhere(&self) {
+        let Some(shape) = shape_library() else {
+            return;
+        };
+        let mut rectangle = XRectangle {
+            x: 0,
+            y: 0,
+            width: self.width.min(u16::MAX as usize) as u16,
+            height: self.height.min(u16::MAX as usize) as u16,
+        };
+        unsafe {
+            (shape.combine_rectangles)(
+                self.display,
+                self.window,
+                SHAPE_INPUT,
+                0,
+                0,
+                &mut rectangle as *mut _ as *mut c_void,
+                1,
+                SHAPE_SET,
+                0,
+            );
+            (self.lib.flush)(self.display);
+        }
+    }
+
+    /// Clips the window to a rounded rectangle, so the corners are really
+    /// transparent instead of paint over the game.
+    pub fn round_corners(&self, radius: i32) {
+        self.clip_to(0, 0, self.width, self.height, radius);
+    }
+
+    /// Clips **drawing** (the bounding shape) to a rounded rectangle at
+    /// `(left, top)`. The input shape is not touched, so the window can be much
+    /// larger than the part it draws.
+    ///
+    /// The menu relies on exactly that: its window is screen-sized and eats
+    /// every pointer event ([`Self::accept_input_everywhere`]), while the
+    /// bounding shape clips it to the menu rectangle. Without the separate
+    /// input region the area around the menu belonged to CS2's window, and a
+    /// focus-follows-mouse window manager activated the game as soon as the
+    /// crosshair left the menu.
+    pub fn clip_to(&self, left: i32, top: i32, width: usize, height: usize, radius: i32) {
+        let Some(shape) = shape_library() else {
+            return;
+        };
+        let width = width as i32;
+        let height = height as i32;
+        if width <= 0 || height <= 0 {
+            return;
+        }
+        let radius = radius.clamp(0, (width.min(height) / 2).max(0));
+        let mut rectangles: Vec<XRectangle> = Vec::with_capacity(radius as usize * 2 + 1);
+        for row in 0..radius {
+            let dy = (radius - row) as f32;
+            let inside = ((radius * radius) as f32 - dy * dy).max(0.0).sqrt();
+            let inset = (radius as f32 - inside).ceil() as i32;
+            let row_width = (width - inset * 2).max(1) as u16;
+            rectangles.push(XRectangle {
+                x: (left + inset) as i16,
+                y: (top + row) as i16,
+                width: row_width,
+                height: 1,
+            });
+            rectangles.push(XRectangle {
+                x: (left + inset) as i16,
+                y: (top + height - 1 - row) as i16,
+                width: row_width,
+                height: 1,
+            });
+        }
+        if height - radius * 2 > 0 {
+            rectangles.push(XRectangle {
+                x: left as i16,
+                y: (top + radius) as i16,
+                width: width as u16,
+                height: (height - radius * 2) as u16,
+            });
+        }
+        unsafe {
+            (shape.combine_rectangles)(
+                self.display,
+                self.window,
+                SHAPE_BOUNDING,
+                0,
+                0,
+                rectangles.as_mut_ptr() as *mut c_void,
+                rectangles.len() as c_int,
+                SHAPE_SET,
+                0,
+            );
+            (self.lib.flush)(self.display);
+        }
+    }
+
+    /// True when the window that the window manager (or, without one, the
+    /// input focus) considers active belongs to this process, i.e. the game.
+    /// `None` means the information is unavailable.
+    pub fn process_focused(&self) -> Option<bool> {
+        let own_pid = std::process::id();
+        let pid_atom = unsafe { (self.lib.intern_atom)(self.display, c"_NET_WM_PID".as_ptr(), 0) };
+        let active_atom =
+            unsafe { (self.lib.intern_atom)(self.display, c"_NET_ACTIVE_WINDOW".as_ptr(), 0) };
+
+        if active_atom != 0 {
+            if let Some(active) = self.property_u32(self.root, active_atom) {
+                let active = active as c_ulong;
+                if active == self.window {
+                    return Some(true);
+                }
+                if active != 0 {
+                    return self.window_process(active, pid_atom, own_pid);
+                }
+            }
+        }
+
+        unsafe {
+            let mut focus: c_ulong = 0;
+            let mut revert: c_int = 0;
+            (self.lib.get_input_focus)(self.display, &mut focus, &mut revert);
+            // 0 is `None`, 1 is `PointerRoot`.
+            if focus <= 1 {
+                return None;
+            }
+            if focus == self.window {
+                return Some(true);
+            }
+            self.window_process(focus, pid_atom, own_pid)
+        }
+    }
+
+    /// Walks `window` and its parents looking for `_NET_WM_PID`.
+    fn window_process(&self, window: c_ulong, pid_atom: c_ulong, own_pid: u32) -> Option<bool> {
+        if pid_atom == 0 {
+            return None;
+        }
+        let mut current = window;
+        for _ in 0..8 {
+            if let Some(pid) = self.property_u32(current, pid_atom) {
+                return Some(pid == own_pid);
+            }
+            match self.parent_of(current) {
+                Some((root, parent)) if parent != 0 && parent != root => current = parent,
+                _ => break,
+            }
+        }
+        None
+    }
+
+    fn parent_of(&self, window: c_ulong) -> Option<(c_ulong, c_ulong)> {
+        unsafe {
+            let mut root: c_ulong = 0;
+            let mut parent: c_ulong = 0;
+            let mut children: *mut c_ulong = std::ptr::null_mut();
+            let mut count: c_uint = 0;
+            let status = (self.lib.query_tree)(
+                self.display,
+                window,
+                &mut root,
+                &mut parent,
+                &mut children,
+                &mut count,
+            );
+            if !children.is_null() {
+                (self.lib.free)(children as *mut c_void);
+            }
+            (status != 0).then_some((root, parent))
+        }
+    }
+
+    /// First 32-bit item of a window property.
+    fn property_u32(&self, window: c_ulong, atom: c_ulong) -> Option<u32> {
+        unsafe {
+            let mut actual_type: c_ulong = 0;
+            let mut actual_format: c_int = 0;
+            let mut items: c_ulong = 0;
+            let mut bytes_after: c_ulong = 0;
+            let mut data: *mut u8 = std::ptr::null_mut();
+            let status = (self.lib.get_window_property)(
+                self.display,
+                window,
+                atom,
+                0,
+                1,
+                0,
+                0,
+                &mut actual_type,
+                &mut actual_format,
+                &mut items,
+                &mut bytes_after,
+                &mut data,
+            );
+            if status != 0 || data.is_null() {
+                return None;
+            }
+            let value = (actual_format == 32 && items > 0).then(|| *(data as *const c_ulong) as u32);
+            (self.lib.free)(data as *mut c_void);
+            value
+        }
     }
 
     pub fn raise(&self) {
@@ -709,6 +1052,11 @@ impl Window {
 
     pub fn insert_keycode(&self) -> u32 {
         self.insert_keycode
+    }
+
+    /// True while the menu owns the pointer and keyboard grabs.
+    pub fn grabbed(&self) -> bool {
+        self.grabbed
     }
 
     pub fn x(&self) -> i32 {
@@ -742,24 +1090,24 @@ impl Window {
         }
     }
 
-    pub fn grab_input(&mut self) {
+    /// Starts owning the input. With `confine` the pointer stays inside the
+    /// menu window (used when there are no floating panels to reach).
+    ///
+    /// The grab is best-effort: CS2 keeps its own pointer grab for mouse-look
+    /// while it has the focus, so this can be refused until the focus is ours.
+    /// It is retried by [`Self::maintain_input`]; the menu does not depend on
+    /// it, because the pointer is also pulled back into the menu.
+    pub fn grab_input(&mut self, confine: bool) {
         if self.grabbed {
             return;
         }
         unsafe {
             (self.lib.map_window)(self.display, self.window);
             (self.lib.flush)(self.display);
-            (self.lib.grab_pointer)(
-                self.display,
-                self.window,
-                0,
-                (1 << 2) | (1 << 3) | (1 << 6),
-                GRAB_MODE_ASYNC,
-                GRAB_MODE_ASYNC,
-                0,
-                self.cursor,
-                CURRENT_TIME,
-            );
+        }
+        self.confine = if confine { self.window } else { 0 };
+        self.pointer_grabbed = self.grab_pointer_now() == 0;
+        self.keyboard_grabbed = unsafe {
             (self.lib.grab_keyboard)(
                 self.display,
                 self.window,
@@ -767,7 +1115,14 @@ impl Window {
                 GRAB_MODE_ASYNC,
                 GRAB_MODE_ASYNC,
                 CURRENT_TIME,
+            ) == 0
+        };
+        if !self.pointer_grabbed {
+            crate::logging::warn(
+                "menu: another client holds the pointer grab; retrying while open",
             );
+        }
+        unsafe {
             (self.lib.set_input_focus)(self.display, self.window, REVERT_TO_PARENT, CURRENT_TIME);
             (self.lib.warp_pointer)(
                 self.display,
@@ -785,7 +1140,221 @@ impl Window {
         self.grabbed = true;
     }
 
-    pub fn release_input(&mut self) {
+    fn grab_pointer_now(&self) -> c_int {
+        unsafe {
+            (self.lib.grab_pointer)(
+                self.display,
+                self.window,
+                0,
+                (1 << 2) | (1 << 3) | (1 << 6),
+                GRAB_MODE_ASYNC,
+                GRAB_MODE_ASYNC,
+                self.confine,
+                self.cursor,
+                CURRENT_TIME,
+            )
+        }
+    }
+
+    /// Root coordinates of the pointer, or `None` when X cannot report it.
+    pub fn pointer(&self) -> Option<(i32, i32)> {
+        unsafe {
+            let (mut root, mut child) = (0 as c_ulong, 0 as c_ulong);
+            let (mut root_x, mut root_y) = (0, 0);
+            let (mut window_x, mut window_y) = (0, 0);
+            let mut mask = 0 as c_uint;
+            let status = (self.lib.query_pointer)(
+                self.display,
+                self.window,
+                &mut root,
+                &mut child,
+                &mut root_x,
+                &mut root_y,
+                &mut window_x,
+                &mut window_y,
+                &mut mask,
+            );
+            (status != 0).then_some((root_x, root_y))
+        }
+    }
+
+    /// Moves the pointer to root coordinates `(x, y)`.
+    pub fn warp(&self, x: i32, y: i32) {
+        unsafe {
+            (self.lib.warp_pointer)(
+                self.display,
+                0,
+                self.window,
+                0,
+                0,
+                0,
+                0,
+                x,
+                y,
+            );
+            (self.lib.flush)(self.display);
+        }
+    }
+
+    /// Keeps the menu in control while it is open.
+    ///
+    /// The game keeps running its own input handling (SDL re-centres the
+    /// pointer and raw input bypasses X grabs), so the pointer or keyboard
+    /// grabs can be dropped or the focus stolen while the player moves the
+    /// crosshair. This re-asserts focus and re-acquires whichever grab was
+    /// lost. Called on every tick while the menu is open.
+    pub fn maintain_input(&mut self, confine: bool) {
+        if !self.grabbed {
+            return;
+        }
+        let wanted = if confine { self.window } else { 0 };
+        if wanted != self.confine {
+            self.confine = wanted;
+            self.pointer_grabbed = false;
+            unsafe {
+                (self.lib.ungrab_pointer)(self.display, CURRENT_TIME);
+            }
+        }
+        unsafe {
+            let mut focus: c_ulong = 0;
+            let mut revert: c_int = 0;
+            (self.lib.get_input_focus)(self.display, &mut focus, &mut revert);
+            if focus != self.window {
+                (self.lib.set_input_focus)(
+                    self.display,
+                    self.window,
+                    REVERT_TO_PARENT,
+                    CURRENT_TIME,
+                );
+                // A window that lost the focus can end up below the game.
+                (self.lib.raise_window)(self.display, self.window);
+            }
+            if !self.pointer_grabbed {
+                self.pointer_grabbed = self.grab_pointer_now() == 0;
+            }
+            if !self.keyboard_grabbed {
+                self.keyboard_grabbed = (self.lib.grab_keyboard)(
+                    self.display,
+                    self.window,
+                    0,
+                    GRAB_MODE_ASYNC,
+                    GRAB_MODE_ASYNC,
+                    CURRENT_TIME,
+                ) == 0;
+            }
+            (self.lib.flush)(self.display);
+        }
+    }
+
+    /// Focuses the game's own window, so CS2 gets its mouse-look back after the
+    /// menu closes.
+    pub fn focus_game_window(&self) {
+        let Some(window) = self.game_window() else {
+            return;
+        };
+        unsafe {
+            (self.lib.set_input_focus)(self.display, window, REVERT_TO_PARENT, CURRENT_TIME);
+            (self.lib.flush)(self.display);
+        }
+    }
+
+    /// Top-level window of this process other than the menu itself.
+    fn game_window(&self) -> Option<c_ulong> {
+        let pid_atom =
+            unsafe { (self.lib.intern_atom)(self.display, c"_NET_WM_PID".as_ptr(), 0) };
+        if pid_atom == 0 {
+            return None;
+        }
+        let own_pid = std::process::id();
+        for child in self.child_windows(self.root) {
+            if child == self.window {
+                continue;
+            }
+            if self.property_u32(child, pid_atom) == Some(own_pid) {
+                return Some(child);
+            }
+            // The window manager reparents clients into a frame that has no
+            // `_NET_WM_PID`, so the client itself is one level down.
+            for nested in self.child_windows(child) {
+                if nested != self.window && self.property_u32(nested, pid_atom) == Some(own_pid) {
+                    return Some(nested);
+                }
+            }
+        }
+        None
+    }
+
+    fn child_windows(&self, window: c_ulong) -> Vec<c_ulong> {
+        unsafe {
+            let mut root: c_ulong = 0;
+            let mut parent: c_ulong = 0;
+            let mut children: *mut c_ulong = std::ptr::null_mut();
+            let mut count: c_uint = 0;
+            let status = (self.lib.query_tree)(
+                self.display,
+                window,
+                &mut root,
+                &mut parent,
+                &mut children,
+                &mut count,
+            );
+            if status == 0 || children.is_null() {
+                return Vec::new();
+            }
+            let values = std::slice::from_raw_parts(children, count as usize).to_vec();
+            (self.lib.free)(children as *mut c_void);
+            values
+        }
+    }
+
+    /// Gives the window the keyboard focus.
+    pub fn focus(&self) {
+        unsafe {
+            (self.lib.set_input_focus)(self.display, self.window, REVERT_TO_PARENT, CURRENT_TIME);
+            (self.lib.flush)(self.display);
+        }
+    }
+
+    /// `(pointer, keyboard)` grab state, for the menu's startup log.
+    pub fn grabs(&self) -> (bool, bool) {
+        (self.pointer_grabbed, self.keyboard_grabbed)
+    }
+
+    /// Shows or hides the window without destroying it (used for panels and
+    /// for the menu losing focus).
+    pub fn set_visible(&self, visible: bool) {
+        unsafe {
+            if visible {
+                (self.lib.map_window)(self.display, self.window);
+                (self.lib.raise_window)(self.display, self.window);
+            } else {
+                (self.lib.unmap_window)(self.display, self.window);
+            }
+            (self.lib.flush)(self.display);
+        }
+    }
+
+    /// Ungrabs the pointer and keyboard (and optionally focuses the game) but
+    /// leaves the window mapped, so a fade-out can still be painted.
+    pub fn release_grabs(&mut self, restore_game_focus: bool) {
+        if !self.grabbed {
+            return;
+        }
+        unsafe {
+            (self.lib.ungrab_keyboard)(self.display, CURRENT_TIME);
+            (self.lib.ungrab_pointer)(self.display, CURRENT_TIME);
+            (self.lib.flush)(self.display);
+        }
+        self.pointer_grabbed = false;
+        self.keyboard_grabbed = false;
+        if restore_game_focus {
+            self.focus_game_window();
+        }
+    }
+
+    /// Releases the input and hides the window. With `restore_game_focus` the
+    /// game window is focused again, so mouse-look resumes without a click.
+    pub fn release_input(&mut self, restore_game_focus: bool) {
         if !self.grabbed {
             return;
         }
@@ -796,6 +1365,12 @@ impl Window {
             (self.lib.flush)(self.display);
         }
         self.grabbed = false;
+        self.pointer_grabbed = false;
+        self.keyboard_grabbed = false;
+        self.confine = 0;
+        if restore_game_focus {
+            self.focus_game_window();
+        }
     }
 
     pub fn move_to(&mut self, x: i32, y: i32) {
@@ -845,7 +1420,30 @@ impl Window {
     }
 
     pub fn present(&mut self, pixels: &mut [u8]) {
+        self.present_region(pixels, 0, 0, self.width, self.height);
+    }
+
+    /// Shows a `width` x `height` region of the buffer at its own position.
+    ///
+    /// The menu window is screen-sized while only the menu rectangle is drawn,
+    /// so only that region needs to be sent to the server every frame; the rest
+    /// is clipped by the bounding shape.
+    pub fn present_region(
+        &mut self,
+        pixels: &mut [u8],
+        x: usize,
+        y: usize,
+        width: usize,
+        height: usize,
+    ) {
         if pixels.len() != self.width * self.height * 4 {
+            return;
+        }
+        let x = x.min(self.width);
+        let y = y.min(self.height);
+        let width = width.min(self.width - x);
+        let height = height.min(self.height - y);
+        if width == 0 || height == 0 {
             return;
         }
         unsafe {
@@ -872,12 +1470,12 @@ impl Window {
                 self.window,
                 self.gc,
                 self.image,
-                0,
-                0,
-                0,
-                0,
-                self.width as c_uint,
-                self.height as c_uint,
+                x as c_int,
+                y as c_int,
+                x as c_int,
+                y as c_int,
+                width as c_uint,
+                height as c_uint,
             );
             (self.lib.flush)(self.display);
         }

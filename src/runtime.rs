@@ -46,6 +46,11 @@ struct Shared {
     features: Vec<Box<dyn Feature>>,
     renderer: Box<dyn Renderer>,
     frame: Frame,
+    /// Entities whose glow outline was last written, so it can be cleared when
+    /// a player stops being a glow target.
+    outline_glow_applied: Vec<usize>,
+    /// Entities whose model glow was last applied, see [`Self::outline_glow_applied`].
+    model_glow_applied: Vec<usize>,
     last_tick: Instant,
     last_status_log: Instant,
     last_entity_log: Instant,
@@ -85,6 +90,35 @@ impl Shared {
         for feature in &mut self.features {
             feature.update(&settings, &snapshot, &mut self.frame);
         }
+
+        // Both glows are engine state, not draw commands: write them every
+        // tick for the current targets. They are different effects, though:
+        // the outline is the `CGlowProperty` shell, model glow is the game's
+        // spawn-protection effect on the entity's scene objects.
+        let collect = |targets: &[crate::features::GlowTarget]| {
+            let mut colors: Vec<(usize, [u8; 4])> = Vec::new();
+            for target in targets {
+                if !colors.iter().any(|(entity, _)| *entity == target.entity) {
+                    colors.push((
+                        target.entity,
+                        [
+                            target.color.r,
+                            target.color.g,
+                            target.color.b,
+                            target.color.a,
+                        ],
+                    ));
+                }
+            }
+            colors
+        };
+        let outline = collect(&self.frame.outline_glow);
+        let model = collect(&self.frame.model_glow);
+        unsafe {
+            game.apply_outline_glow(&outline, &mut self.outline_glow_applied);
+            game.apply_model_glow(&model, &mut self.model_glow_applied);
+        }
+
         self.renderer.render(&self.frame);
         self.ticks = self.ticks.wrapping_add(1);
 
@@ -350,6 +384,8 @@ fn run() {
         features,
         renderer,
         frame: Frame::default(),
+        outline_glow_applied: Vec::new(),
+        model_glow_applied: Vec::new(),
         last_tick: Instant::now(),
         last_status_log: Instant::now(),
         last_entity_log: Instant::now(),

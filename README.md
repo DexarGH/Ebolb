@@ -75,10 +75,26 @@ LD_PRELOAD=/absolute/path/to/target/release/libosiris.so %command%
 `libscenesystem.so` Dear ImGui в этой сборке CS2 не рендерится (игра ни разу
 не вызывает `ImGui::Render` — это тулзовый путь движка), поэтому меню рисует
 само себя: свой поток, свой `X11`-оверлей, программный растеризатор. Вкладки
-`Features`, `Glow` и `Status` покрывают все настройки конфига и показывают
-живые данные рантайма. Изменения сразу сохраняются в
-`~/OsirisCS2/configs/default.cfg` и подхватываются hot-reload'ом. Закрыть
-меню — `INSERT` или крестик.
+`Bomb`, `ESP` и `Glow` показывают только те модули, которые реально есть в
+конфиге: переключатель карточки пишет тот же ключ, что читает рантайм,
+ползунки меняют реальные hue, а `ПКМ` по карточке открывает панель настроек.
+Панель настроек — отдельное окно: её можно перетащить за заголовок в любое
+место экрана. Изменения сразу сохраняются в `~/OsirisCS2/configs/default.cfg`
+и подхватываются hot-reload'ом. Закрыть меню — `INSERT` или крестик. Если
+фокус уходит из игры, меню (вместе с панелями) скрывается и само появляется
+снова, когда игра возвращает фокус.
+
+Пока меню открыто, оно полностью забирает ввод: окно размером с экран и
+область ввода — всё окно целиком, поэтому куда бы ни ушёл курсор, он остаётся
+над окном меню, CS2 не получает `EnterNotify` и не может перехватить
+управление. Само окно полупрозрачное: через фон просвечивает игра, а
+прямоугольник меню остаётся непрозрачным. Фон рисуется один раз при открытии,
+а при перетаскивании меню перерисовывается только освобождённый участок —
+«следов» предыдущих кадров не остаётся. Каждый тик меню ещё и перезахватывает
+клавиатурный фокус и перезабирает свои grab'ы, если игра их отняла, а также
+поднимает окно над CS2 (иначе игра может быть активирована поверх меню);
+`XGrabPointer` с confine для этого не годится — CS2 сам держит указатель для
+mouse-look, и такой захват отклоняется.
 
 Чтобы запустить сеть без меню (CI, headless), установите `OSIRIS_NO_UI=1`.
 
@@ -185,15 +201,19 @@ cargo build --release
   на чужое оружие
 * Переключатель: `bomb_plant_alert.enabled`
 
-### ESP
+### ESP (Player Info In World)
 
+* Рисуется как `PlayerInfoInWorld` в оригинальном Osiris: под моделью игрока
+  стрелка в цвете команды с чёрной тенью, под ней число HP (красный → зелёный)
+  с такой же тенью. Рамок и полос здоровья нет — upstream тоже их не рисует
+* Фильтр эвристический: жив, команда T/CT, здоровье `1..100`; локальный игрок
+  не рисуется
 * **Box data**: 8-угольная проекция пока не портирована — сейчас простая модель
   по origin с приблизительной высотой игрока
-* Фильтр эвристический: жив, команда T/CT, здоровье `1..100`
-* Размер экрана берётся из конфига (`esp.screen_width`, `esp.screen_height`)
+* Размер экрана берётся из реального X11-дисплея (fallback — конфиг)
 * `Frame.player_boxes` содержит позицию, размер, здоровье, команду и флаг local
-* Команды отрисовки публикуются в `overlay::DrawList`; встроенного оверлея
-  поверх игры пока нет (см. `Overlay status` в `.ai.readme`)
+* Команды отрисовки публикуются в `overlay::DrawList` и растеризуются
+  полноэкранным X11-окном с прозрачным фоном (`overlay_window.rs`)
 
 ### Model Glow / Outline Glow
 
@@ -208,8 +228,17 @@ cargo build --release
   неизвестное отношение врагом (`value_or(true)`)
 * Пока только игроки: оружие, бомба, гранаты, дефьюз-киты и заложники не
   классифицируются
-* **Не применяется в игре**: нужны scene object updater и вызовы
-  `SetSceneObjectAttributeFloat4` / `ManageGlowSceneObject` из игрового потока
+* **Outline** применяется через `CGlowProperty` модели игрока: каждый тик
+  пишутся `m_iGlowType = 3`, `m_glowColorOverride` и `m_bGlowing` (смещения из
+  дампа схемы клиента, см. `cs2::ENTITY_GLOW`); это именно контур, как
+  `OutlineGlow` у Osiris
+* **Model** glow, как у Osiris, идёт через scene object'ы: на них пишутся те же
+  атрибуты, что игра ставит на время спавн-защиты — `SpawnInvulnerability` и
+  `InvulnerabilityColor` (murmur2-хеши в `cs2::GLOW_SPAWN_INVULNERABILITY`).
+  Модель подсвечивается целиком, а не контуром. Смещения цепочки
+  `CRenderComponent → updaters → CSceneObject → attributes` не входят в дамп и
+  определяются один раз структурной проверкой (`Game::scene_layout`); если
+  цепочка не сошлась, model glow отключается с warn в лог
 
 ### Signature Diagnostics
 
@@ -275,7 +304,7 @@ glow.outline.player_color_mode = team
 Текущий todo — довести наблюдаемую часть до реального вида:
 
 * **Render**:
-  * Применение glow через scene objects и игровые функции
+  * Glow для большего числа сущностей (сейчас только игроки)
   * Масштабирование меню/ESP под нестандартный DPI
 * **New**:
   * Glow для оружия, бомбы, гранат, дефьюз-китов и заложников
@@ -385,9 +414,13 @@ update `src/cs2/patterns.rs` and restart the game.
 <details>
 <summary>Why is ESP not drawn / glow not visible?</summary>
 
-There is no GPU backend yet. `OverlayRenderer` builds `DrawList` commands, and
-glow features publish `GlowTarget`s, but neither is applied to the game. This
-is the next big step after the ImGui/scene-object layer.
+ESP is rasterized by the full-screen X11 overlay (`overlay_window.rs`): if it
+is missing, check `osiris.log` for `esp overlay: no 32-bit ARGB visual or
+libXext`. Outline glow is written into each player's `CGlowProperty` every tick;
+if it does not show, the `m_Glow` offset in `src/cs2/mod.rs` no longer matches
+the game build (rerun `osiris-dumper`). Model glow uses the scene-object
+attribute chain: when it cannot be validated (e.g. outside a match), the log
+repeats once: `model glow: scene-object chain not resolved yet; retrying`.
 
 </details>
 

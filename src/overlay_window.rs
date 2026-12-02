@@ -43,6 +43,7 @@ pub fn start() {
 
 fn run() {
     let (width, height) = screen_size();
+    let mut last_module_check = std::time::Instant::now();
     let Some(mut window) = open_overlay(width, height) else {
         logging::warn(
             "esp overlay: no 32-bit ARGB visual or libXext; screen drawing disabled",
@@ -59,25 +60,50 @@ fn run() {
     let channels = channel_offsets(window.pixel_masks());
 
     let mut pixels = vec![0u8; width * height * 4];
-    let mut was_empty = true;
+    let mut mapped = true;
 
     loop {
+        // The game process is gone: stop drawing and drop the overlay window.
+        if last_module_check.elapsed() >= std::time::Duration::from_secs(1) {
+            last_module_check = std::time::Instant::now();
+            let maps_ok = std::fs::read_to_string("/proc/self/maps")
+                .map(|maps| {
+                    maps.lines().any(|line| {
+                        line.split_whitespace()
+                            .last()
+                            .map(|p| {
+                                std::path::Path::new(p)
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    == Some(crate::build::CLIENT_MODULE)
+                            })
+                            .unwrap_or(false)
+                    })
+                })
+                .unwrap_or(true);
+            if !maps_ok {
+                return;
+            }
+        }
         let commands = current_draw_list()
             .map(|list| list.commands)
             .unwrap_or_default();
 
         if commands.is_empty() {
-            if was_empty {
-                std::thread::sleep(Duration::from_millis(16));
-                continue;
+            if mapped {
+                // Unmap so the transparent full-screen window stops covering the
+                // desktop (and the GNOME top bar) while there is nothing to draw.
+                window.set_visible(false);
+                mapped = false;
             }
-            pixels.fill(0);
-            window.present(&mut pixels);
-            was_empty = true;
             std::thread::sleep(Duration::from_millis(16));
             continue;
         }
 
+        if !mapped {
+            window.set_visible(true);
+            mapped = true;
+        }
         pixels.fill(0);
         let mut canvas = Canvas {
             pixels: &mut pixels,
@@ -105,12 +131,18 @@ fn run() {
                 DrawCommand::Text { x, y, text, color } => {
                     canvas.text(*x, *y, text, *color);
                 }
+                DrawCommand::Triangle {
+                    x,
+                    y,
+                    width: arrow_width,
+                    height: arrow_height,
+                    color,
+                } => canvas.fill_triangle(*x, *y, *arrow_width, *arrow_height, *color),
             }
         }
 
         window.present(&mut pixels);
         window.raise();
-        was_empty = false;
         std::thread::sleep(Duration::from_millis(16));
     }
 }
@@ -213,6 +245,25 @@ impl Canvas<'_> {
         self.fill_rect(x, y + height - t, width, t, color);
         self.fill_rect(x, y, t, height, color);
         self.fill_rect(x + width - t, y, t, height, color);
+    }
+
+    /// Fills a triangle whose apex points down.
+    fn fill_triangle(&mut self, x: f32, y: f32, width: f32, height: f32, color: [u8; 4]) {
+        if width <= 0.0 || height <= 0.0 {
+            return;
+        }
+        let rows = height.ceil() as i32;
+        let top = y.floor() as i32;
+        let center = x + width * 0.5;
+        for row in 0..rows {
+            let progress = (row as f32 + 0.5) / rows as f32;
+            let half = width * 0.5 * (1.0 - progress);
+            let start = (center - half).floor() as i32;
+            let end = (center + half).ceil() as i32;
+            for column in start..end {
+                self.blend(column, top + row, color);
+            }
+        }
     }
 
     fn text(&mut self, x: f32, y: f32, text: &str, color: [u8; 4]) {

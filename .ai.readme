@@ -41,7 +41,8 @@ src/features/mod.rs Frame + Feature trait + default_features()
 src/features/glow.rs ModelGlow/OutlineGlow decision + color layer
 src/hooks.rs        VmtHook (copy table; hook/install/uninstall)
 src/overlay.rs      Renderer, NullRenderer, DrawList, OverlayRenderer
-src/ingame_ui.rs    menu host: X11 window thread + INSERT detection (X11 + SDL)
+src/ingame_ui.rs    menu host: menu + floating panel X11 windows, INSERT
+src/overlay_window.rs full-screen ARGB X11 ESP overlay thread
 src/ui/mod.rs       status/pending config/status helpers
 src/ui/x11.rs       dlopen libX11, override-redirect window, input grabs
 src/ui/draw.rs      software rasterizer + Surface trait
@@ -87,6 +88,61 @@ src/bin/osiris-diag.rs read-only signature report for a PID
    thread: that stalled CS2 at injection. The menu has its own thread.
    `GRAB_MODE_ASYNC` in `ui/x11.rs` must stay `1` — `0` is `GrabModeSync`
    and freezes all further pointer/keyboard events.
+
+   Input ownership while the menu is open is **not** based on `XGrabPointer`:
+   CS2 keeps its own pointer grab for mouse-look, so ours is refused. The menu
+   instead runs `Window::maintain_input()` every 10 ms tick, which re-asserts
+   `XSetInputFocus` and re-acquires whichever grab was lost. The pointer is not
+   warped and not confined any more (the old `keep_pointer_inside()` is gone):
+   the window itself is what blocks the game.
+
+   **The menu window is screen-sized while it is open** (`ingame_ui::open_window`
+   asks `x11::screen_size()`, then `move_to(0, 0)`) and is an ARGB window
+   (`x11::Window::open_menu`). It is **not** clipped to the menu rectangle any
+   more: the whole window is visible, the backdrop is translucent (premultiplied
+   black at alpha 150) and the menu rectangle is opaque. The backdrop is painted
+   once when the menu is shown and the per-frame paint covers only the area the
+   menu just left (see `ingame_ui::fill_dim` / `mark_opaque`); the presented
+   region is the union of the old and new menu rectangles, so there is no trail
+   of previous frames when the menu is dragged.
+
+   The window's input region stays the whole window (`accept_input_everywhere`,
+   the `ShapeInput` rectangle set to the full window). Nothing outside the menu
+   is clickable-through to the game.
+
+   The window is also re-raised (`Window::raise`) every tick while it is open:
+   a managed window (the game) can be raised over an override-redirect one when
+   CS2 is activated, which would hand the pointer back to the game and make the
+   backdrop disappear — that was the observed "settings panel removes the fill"
+   regression. Raising every tick keeps the backdrop on top.
+
+   Never move or resize that window: only the menu rectangle moves
+   (`ingame_ui::move_menu` updates `origin` and the menu state). Root
+   coordinates equal window coordinates because the window sits at `(0, 0)`;
+   event positions are shifted by `-origin` before the menu sees them and only
+   `origin..origin+WIDTH/HEIGHT` is presented.    The old 140 px `BARRIER` margin was not enough for exactly this reason.
+
+   The backdrop fades in over ~160 ms and fades out over ~160 ms on a
+   user-initiated close (`DIM_ALPHA` ramped in `ingame_ui::run`); while fading
+   the whole screen is repainted each frame, afterwards only the area the menu
+   just left. The overlay unmapps its window whenever there is nothing to draw,
+   so it no longer covers the desktop/GNOME top bar while empty.
+
+   The menu and overlay threads check `/proc/self/maps` once a second and exit
+   (unmapping their windows) only when the client module is genuinely gone;
+   a transient read failure is treated as "still loaded" so the menu does not
+   go deaf to INSERT after a workspace switch. The passive Insert grab is also
+   re-established every second.
+
+   Settings panels are separate override-redirect windows with a **full input
+   region** (`x11::Window::open_panel` = `Window::open`). Each panel's event
+   queue is drained by `ingame_ui::drain_panel_events` and its panel-local
+   coordinates are shifted by the panel's menu offset, because panel widgets
+   are laid out in menu coordinates (`Menu::draw_panel`). Never give a panel an
+   empty input shape again: the pointer then falls through to CS2's window, its
+   `EnterNotify` lets a focus-follows-mouse WM activate the game and hover a
+   slider hands the mouse back to CS2. Panel header drags start from the
+   `ButtonPress` branch of `Menu::handle_event` (kind 4), not from `KeyPress`.
 
 `runtime::start()` is latched by `STARTED`; `stop()` cannot be followed by a
 restart in the same process and does not join the thread. Shutdown sets
@@ -182,13 +238,31 @@ Ported from upstream `Features/Visuals/ModelGlow` + `OutlineGlow`:
 - Player entities now carry `entity` (address) and `is_enemy`;
   `Snapshot` carries `local_team`.
 
-**Not applied to the game yet.** Upstream applies glow through scene object
-updaters / scene-object attributes (`applyGlow` / `applySpawnProtectionEffect`),
-which requires render component traversal, attribute-list allocation, and calls
-into `SetSceneObjectAttributeFloat4`/`ManageGlowSceneObject`. Those calls are
-unverified against the current build and unsafe off the render thread; hooking
-and applying them is the next step. `Frame.model_glow` / `outline_glow` hold
-`GlowTarget { entity, team, color, style }` with final RGBA.
+**Two different game effects, like upstream.**
+
+- **Outline** (`Game::apply_outline_glow`) writes the player's `CGlowProperty`
+  (`ENTITY_GLOW = 0xd68` from the client schema dump): `m_iGlowType = 3`,
+  `m_glowColorOverride`, `m_fGlowColor`, `m_bGlowing = 1`. This is a glow shell
+  around the model — Osiris' `OutlineGlow`.
+- **Model** (`Game::apply_model_glow`) does what Osiris' `ModelGlow` does and
+  what the game does for spawn protection: it sets the scene-object attributes
+  `SpawnInvulnerability = 1` and `InvulnerabilityColor = <rgba>` (murmur2 hashes
+  `0x244EC9B0` / `0xB2CAF4DF`) through the scanned
+  `SetSceneObjectAttributeFloat4` (Linux ABI: the four floats arrive as two
+  `double`s, see `pack_attribute`). Clearing writes `SpawnInvulnerability = 0`.
+
+`C_BaseEntity::m_pRenderComponent`, `SceneObjectUpdaterHandle_t::sceneObject`
+and `CSceneObject::attributes` come from the corresponding Osiris patterns. The
+vector offset inside `CRenderComponent` is *not* trustworthy from the upstream
+pattern (it is read as one byte at the start of a wildcard run), so
+`Game::scene_layout` discovers it once by walking `0..0x80` in steps of 8 and
+validating the whole chain (vector pointer/size/capacity, handle, scene object,
+non-null readable attribute list). The validated layout is cached in
+`SCENE_LAYOUT`; nothing is called until one candidate passes.
+
+`runtime::Shared` calls both every tick and keeps one `applied` list per pass,
+so turning a feature off clears its own effect. `Frame.model_glow` /
+`outline_glow` hold `GlowTarget { entity, team, color, style }` with final RGBA.
 
 Only players are supported. Weapons, bombs, grenades, defuse kits and hostages
 need entity-class classification, which is not ported.
@@ -331,10 +405,10 @@ reported once. Reload is mtime-based (no watcher). Save is temp file + rename.
 - `features`: bomb timer, plant alert, ESP gating, glow filters/colors,
   HSB primaries, health interpolation, player hue with team fallback,
   fallback for unknown enemy.
-- `overlay`: empty frame, ESP box, timer/alert text.
+- `overlay`: empty frame, player info in world (arrow + health), timer/alert text.
 - `platform::linux`: attaches to self, reads its own ELF magic.
 
-Nothing tests real game memory or the glow application.
+Nothing tests real game memory or the glow property writes.
 
 ## Gotchas
 
@@ -357,7 +431,7 @@ Nothing tests real game memory or the glow application.
 
 ## Remaining upstream features (not ported)
 
-Model/outline glow for non-player entities, glow application (scene objects),
-ImGui/overlay rendering, entity class lookup/names, ConVars, client mode hooks,
+Model/outline glow for non-player entities, ImGui rendering, entity class
+lookup/names, ConVars, client mode hooks,
 inline hooks, SDL PeepEvents, DefusingAlert, PostRoundTimer, KillfeedPreserver,
 PlayerInfoInWorld, SniperRifles, custom allocator.

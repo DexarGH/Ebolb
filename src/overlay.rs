@@ -4,10 +4,11 @@
 //! UI. That code is gone. Features publish a [`Frame`], a [`Renderer`] turns it
 //! into draw commands, and a graphics backend displays them.
 //!
-//! [`OverlayRenderer`] produces a backend-neutral [`DrawList`]. Nothing consumes
-//! it yet: CS2 renders with Vulkan and Panorama owns the UI, and its bundled
-//! ImGui is never rendered, so there is no draw list to append to. The menu in
-//! [`crate::ingame_ui`] draws through the software rasterizer instead.
+//! [`OverlayRenderer`] produces a backend-neutral [`DrawList`]. CS2 renders with
+//! Vulkan and Panorama owns the UI, so there is no draw list to append to; the
+//! list is published and rasterized by the full-screen X11 overlay in
+//! [`crate::overlay_window`]. The menu in [`crate::ingame_ui`] draws through the
+//! same software rasterizer.
 //!
 //! The runtime ticks from the game thread (`render_hook`) when the
 //! `CViewRender::OnRenderStart` hook installs successfully, which is where a
@@ -16,6 +17,7 @@
 use std::sync::Mutex;
 
 use crate::features::Frame;
+use crate::ui::font;
 
 pub trait Renderer: Send {
     fn render(&mut self, frame: &Frame);
@@ -44,6 +46,15 @@ pub enum DrawCommand {
         x: f32,
         y: f32,
         text: String,
+        color: [u8; 4],
+    },
+    /// Filled triangle whose apex points down; `(x, y)` is the top-left corner
+    /// of its bounding box. Used by the player position arrow.
+    Triangle {
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
         color: [u8; 4],
     },
 }
@@ -76,35 +87,79 @@ pub struct OverlayRenderer {
     pub draw_list: DrawList,
 }
 
-const BOX_COLOR: [u8; 4] = [255, 0, 0, 255];
+/// Team 2 (T) is orange, team 3 (CT) is blue, like the original Osiris
+/// default colours.
+fn team_color(team: u8) -> [u8; 4] {
+    if team == 2 {
+        [255, 178, 64, 255]
+    } else {
+        [120, 180, 255, 255]
+    }
+}
+
+/// Health bar colour: red at 1 HP, green at 100 HP.
+fn health_color(health: i32) -> [u8; 4] {
+    let fraction = health.clamp(0, 100) as f32 / 100.0;
+    [
+        ((1.0 - fraction) * 255.0).round() as u8,
+        (fraction * 255.0).round() as u8,
+        0,
+        255,
+    ]
+}
+
+const SHADOW: [u8; 4] = [0, 0, 0, 220];
+
+/// Size of the position arrow drawn under the player's feet.
+const ARROW_WIDTH: f32 = 12.0;
+const ARROW_HEIGHT: f32 = 7.0;
+/// Space between the arrow and the health number.
+const TEXT_GAP: f32 = 4.0;
 const TIMER_COLOR: [u8; 4] = [255, 200, 0, 255];
 const ALERT_COLOR: [u8; 4] = [255, 80, 80, 255];
 
 impl Renderer for OverlayRenderer {
     fn render(&mut self, frame: &Frame) {
         self.draw_list.commands.clear();
+        let mut commands = Vec::new();
 
+        // Player info in world, the way Osiris draws it: a small arrow under
+        // the model that marks the player, with the health number below it.
+        // There is no box and no health bar — upstream anchors a panel at the
+        // player's feet (position arrow, health, weapon) instead.
         for player_box in &frame.player_boxes {
-            let color = if player_box.team == 2 {
-                [255, 190, 80, 255]
-            } else {
-                [150, 200, 250, 255]
-            };
+            let center_x = (player_box.x + player_box.width * 0.5).round();
+            let feet_y = (player_box.y + player_box.height).round();
 
-            self.draw_list.commands.push(DrawCommand::Rectangle {
-                x: player_box.x,
-                y: player_box.y,
-                width: player_box.width,
-                height: player_box.height,
-                color: BOX_COLOR,
-                filled: false,
-                thickness: 1.0,
+            commands.push(DrawCommand::Triangle {
+                x: center_x - ARROW_WIDTH * 0.5 + 1.0,
+                y: feet_y + 1.0,
+                width: ARROW_WIDTH,
+                height: ARROW_HEIGHT,
+                color: SHADOW,
             });
-            self.draw_list.commands.push(DrawCommand::Text {
-                x: player_box.x,
-                y: player_box.y - 14.0,
-                text: format!("{} hp", player_box.health),
-                color,
+            commands.push(DrawCommand::Triangle {
+                x: center_x - ARROW_WIDTH * 0.5,
+                y: feet_y,
+                width: ARROW_WIDTH,
+                height: ARROW_HEIGHT,
+                color: team_color(player_box.team),
+            });
+
+            let health = player_box.health.clamp(0, 100).to_string();
+            let text_x = center_x - (health.chars().count() * font::ADVANCE) as f32 / 2.0;
+            let text_y = feet_y + ARROW_HEIGHT + TEXT_GAP;
+            commands.push(DrawCommand::Text {
+                x: text_x + 1.0,
+                y: text_y + 1.0,
+                text: health.clone(),
+                color: SHADOW,
+            });
+            commands.push(DrawCommand::Text {
+                x: text_x,
+                y: text_y,
+                text: health,
+                color: health_color(player_box.health),
             });
         }
 
@@ -113,7 +168,7 @@ impl Renderer for OverlayRenderer {
             if let Some(defuse) = timer.defuse_seconds_left {
                 text.push_str(&format!("  defuse {defuse:.1}s"));
             }
-            self.draw_list.commands.push(DrawCommand::Text {
+            commands.push(DrawCommand::Text {
                 x: 20.0,
                 y: 20.0,
                 text,
@@ -122,7 +177,7 @@ impl Renderer for OverlayRenderer {
         }
 
         if let Some(alert) = &frame.plant_alert {
-            self.draw_list.commands.push(DrawCommand::Text {
+            commands.push(DrawCommand::Text {
                 x: 20.0,
                 y: 40.0,
                 text: format!("Planting {:.1}s", alert.seconds_to_arming_end),
@@ -130,20 +185,7 @@ impl Renderer for OverlayRenderer {
             });
         }
 
-        // The game glow pipeline is not reachable, so the glow features also
-        // publish screen-space outlines for the same targets.
-        for glow in &frame.screen_glow {
-            self.draw_list.commands.push(DrawCommand::Rectangle {
-                x: glow.x,
-                y: glow.y,
-                width: glow.width,
-                height: glow.height,
-                color: glow.color,
-                filled: false,
-                thickness: glow.thickness,
-            });
-        }
-
+        self.draw_list.commands = commands;
         publish_draw_list(&self.draw_list);
     }
 }
@@ -161,7 +203,7 @@ mod tests {
     }
 
     #[test]
-    fn player_box_becomes_outline_and_health_text() {
+    fn player_box_draws_position_arrow_and_health_text() {
         let frame = Frame {
             player_boxes: vec![PlayerBox {
                 x: 10.0,
@@ -178,26 +220,36 @@ mod tests {
         let mut renderer = OverlayRenderer::default();
         renderer.render(&frame);
 
-        assert_eq!(renderer.draw_list.commands.len(), 2);
-        assert!(matches!(
-            &renderer.draw_list.commands[0],
-            DrawCommand::Rectangle {
-                x: 10.0,
-                y: 20.0,
-                width: 30.0,
-                height: 60.0,
-                filled: false,
-                thickness: 1.0,
-                ..
+        // Arrow shadow, arrow, health shadow, health text — no box, no bar.
+        assert_eq!(renderer.draw_list.commands.len(), 4);
+        assert_eq!(
+            renderer.draw_list.commands[0],
+            DrawCommand::Triangle {
+                x: 20.0,
+                y: 81.0,
+                width: 12.0,
+                height: 7.0,
+                color: SHADOW,
             }
-        ));
+        );
         assert_eq!(
             renderer.draw_list.commands[1],
+            DrawCommand::Triangle {
+                x: 19.0,
+                y: 80.0,
+                width: 12.0,
+                height: 7.0,
+                color: [255, 178, 64, 255],
+            }
+        );
+        // Centred under the feet: 2 glyphs * 8px advance.
+        assert_eq!(
+            renderer.draw_list.commands[3],
             DrawCommand::Text {
-                x: 10.0,
-                y: 6.0,
-                text: "87 hp".to_owned(),
-                color: [255, 190, 80, 255],
+                x: 17.0,
+                y: 91.0,
+                text: "87".to_owned(),
+                color: health_color(87),
             }
         );
     }

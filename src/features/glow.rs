@@ -2,11 +2,14 @@
 //!
 //! This is the data layer of upstream `ModelGlow` / `OutlineGlow`: which
 //! players glow, which hue every color mode produces, and the HSB → RGB
+//! conversion. The two passes are different game effects: model glow applies
+//! the game's spawn-protection attributes to the entity's scene objects, while
+//! outline glow writes `CGlowProperty`. Which
+//! players glow, which hue every color mode produces, and the HSB → RGB
 //! conversion (ported from `Utils/ColorUtils.h`). It publishes
-//! [`GlowTarget`]s through [`Frame`]; actually attaching a glow to the CS2
-//! model requires the game's scene-object pipeline and is intentionally not
-//! performed here (the runtime may read memory from a non-game thread; calling
-//! unverified game functions from there would risk a crash).
+//! [`GlowTarget`]s through [`Frame`]; attaching them to the game is the
+//! runtime's job (`Game::apply_model_glow` / `Game::apply_outline_glow`), which
+//! writes engine state instead of draw commands.
 //!
 //! `PlayerOrTeamColor` uses the controller's competitive teammate color and
 //! falls back to the team hue when the optional player-color signatures are

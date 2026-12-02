@@ -68,6 +68,34 @@ mod linux {
             .add(11)
             .read();
 
+    // Scene objects (model glow)
+    /// `C_BaseEntity::m_pRenderComponent`.
+    pub const ENTITY_RENDER_COMPONENT: PatternSpec =
+        PatternSpec::new("49 8B BC 24 ? ? ? ? 48 85 FF 74 ? 8B 47")
+            .add(4)
+            .read();
+    /// `CRenderComponent::sceneObjectUpdaters` (`mov rax, [rdi+disp8]`).
+    pub const SCENE_OBJECT_UPDATERS: PatternSpec =
+        PatternSpec::new("? ? ? 48 8B 47 ? 48 63 F6 48 8B 34").add(6).read_i8();
+    /// `SceneObjectUpdaterHandle_t::sceneObject` (`mov rax, [rsi+disp8]`).
+    pub const SCENE_OBJECT_UPDATER: PatternSpec =
+        PatternSpec::new("74 ? 48 8B 46 ? C3").add(5).read_i8();
+    /// `CSceneObject::attributes` (`mov r10, [r14+disp32]`).
+    pub const SCENE_OBJECT_ATTRIBUTES: PatternSpec =
+        PatternSpec::new("74 ? 4D 8B A6 ? ? ? ? 4D").add(5).read();
+    /// `CSceneObject::m_nRenderableFlags` (`mov rdx, [r12+disp8]`).
+    pub const SCENE_OBJECT_RENDERABLE_FLAGS: PatternSpec =
+        PatternSpec::new("49 8B 54 24 ? 48 89 D0").add(4).read_i8();
+    /// Global `CSceneSystem*` (RIP-relative displacement before the test).
+    pub const SCENE_SYSTEM: PatternSpec =
+        PatternSpec::new("? ? ? ? F6 84 02 ? ? ? ? ? 75 ? 66").abs(4);
+    /// `CSceneSystem::AllocateAttributeList`.
+    pub const ALLOCATE_ATTRIBUTE_LIST: PatternSpec =
+        PatternSpec::new("55 BF ? ? ? ? 48 89 E5 41 55 41 54 49");
+    /// `SetSceneObjectAttributeFloat4` (Linux ABI: two packed `double`s).
+    pub const SET_SCENE_OBJECT_ATTRIBUTE: PatternSpec =
+        PatternSpec::new("55 66 0F 6E D6 48 89 E5 53 48");
+
     // Carried C4
     pub const C4_IS_PLANTING: PatternSpec =
         PatternSpec::new("? ? ? ? 00 75 ? 48 63 87 ? ? ? ? 48").read();
