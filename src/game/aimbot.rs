@@ -10,9 +10,7 @@ use std::mem::size_of;
 
 use crate::config::{AimSettings, AimTargetingMode};
 use crate::cs2::schema::AimOffsets;
-use crate::features::aimbot::{
-    angle_delta, angles_from_vector, angles_to_fov, distance_scale, vec2_clamp,
-};
+use crate::features::aimbot::{angle_delta, angles_from_vector, angles_to_fov, vec2_clamp};
 use crate::game::{Game, Snapshot, Vec2, Vec3};
 use crate::platform;
 
@@ -197,12 +195,7 @@ impl Game<'_> {
 
                 let target_angle = self.angle_to_target(eye_position, point, aim_punch);
                 let fov = angles_to_fov(view_angles, target_angle);
-                let fov_limit = settings.fov
-                    * if settings.distance_adjusted_fov {
-                        distance_scale(distance)
-                    } else {
-                        1.0
-                    };
+                let fov_limit = settings.fov;
                 if !fov.is_finite() || fov > fov_limit {
                     continue;
                 }

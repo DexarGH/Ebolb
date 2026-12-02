@@ -12,7 +12,7 @@ mod plant_alert;
 
 pub use aimbot::{angle_delta, angles_from_vector, angles_to_fov, distance_scale, vec2_clamp};
 pub use bomb_timer::BombTimer;
-pub use esp::Esp;
+pub use esp::{Esp, FovCircle};
 pub use glow::{hsb_to_rgb, GlowColor, GlowStyle, GlowTarget, ModelGlow, OutlineGlow};
 pub use plant_alert::BombPlantAlert;
 
@@ -35,6 +35,14 @@ pub struct PlantAlertView {
     pub seconds_to_arming_end: f32,
 }
 
+/// Screen-space circle showing the aimbot FOV.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FovCircleView {
+    pub x: f32,
+    pub y: f32,
+    pub radius: f32,
+}
+
 /// Screen-space box for a player (foundation for an ESP overlay).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PlayerBox {
@@ -55,6 +63,7 @@ pub struct Frame {
     pub player_boxes: Vec<PlayerBox>,
     pub model_glow: Vec<GlowTarget>,
     pub outline_glow: Vec<GlowTarget>,
+    pub fov_circle: Option<FovCircleView>,
 }
 
 impl Frame {
@@ -64,6 +73,7 @@ impl Frame {
         self.player_boxes.clear();
         self.model_glow.clear();
         self.outline_glow.clear();
+        self.fov_circle = None;
     }
 }
 
@@ -80,6 +90,7 @@ pub fn default_features() -> Vec<Box<dyn Feature>> {
         Box::new(Esp::default()),
         Box::new(ModelGlow::default()),
         Box::new(OutlineGlow::default()),
+        Box::new(FovCircle::default()),
     ]
 }
 

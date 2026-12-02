@@ -250,7 +250,6 @@ pub struct AimSettings {
     pub mode: AimKeyMode,
     pub hotkey: AimHotkey,
     pub target_friendlies: bool,
-    pub distance_adjusted_fov: bool,
     pub start_bullet: i32,
     /// Only aim at players the game has marked as spotted.
     pub visibility_check: bool,
@@ -262,6 +261,8 @@ pub struct AimSettings {
     pub prediction_time: f32,
     pub targeting_mode: AimTargetingMode,
     pub bones: Vec<u8>,
+    /// Draw an aimbot FOV circle on the overlay.
+    pub fov_circle: bool,
 }
 
 impl Default for AimSettings {
@@ -271,9 +272,8 @@ impl Default for AimSettings {
             mode: AimKeyMode::Hold,
             hotkey: AimHotkey::None,
             target_friendlies: false,
-            distance_adjusted_fov: true,
             start_bullet: 0,
-            visibility_check: false,
+            visibility_check: true,
             flash_check: true,
             fov: 2.5,
             smooth: 5.0,
@@ -281,6 +281,7 @@ impl Default for AimSettings {
             prediction_time: 0.05,
             targeting_mode: AimTargetingMode::Fov,
             bones: vec![7, 6, 5, 4, 3, 2, 1],
+            fov_circle: true,
         }
     }
 }
@@ -296,11 +297,6 @@ impl AimSettings {
             output,
             "aimbot.target_friendlies = {}",
             self.target_friendlies
-        );
-        let _ = writeln!(
-            output,
-            "aimbot.distance_adjusted_fov = {}",
-            self.distance_adjusted_fov
         );
         let _ = writeln!(output, "aimbot.start_bullet = {}", self.start_bullet);
         let _ = writeln!(
@@ -319,6 +315,7 @@ impl AimSettings {
             self.targeting_mode.as_str()
         );
         let _ = writeln!(output, "aimbot.bones = {}", serialize_bones(&self.bones));
+        let _ = writeln!(output, "aimbot.fov_circle = {}", self.fov_circle);
     }
 
     fn parse(&mut self, name: &str, value: &str) -> bool {
@@ -335,7 +332,6 @@ impl AimSettings {
                 }
             }
             "target_friendlies" => self.target_friendlies = parse_bool(value),
-            "distance_adjusted_fov" => self.distance_adjusted_fov = parse_bool(value),
             "start_bullet" => {
                 if let Ok(start) = value.trim().parse::<i32>() {
                     self.start_bullet = start.max(0);
@@ -354,6 +350,7 @@ impl AimSettings {
                     self.targeting_mode = mode;
                 }
             }
+            "fov_circle" => self.fov_circle = parse_bool(value),
             "bones" => self.bones = parse_bones(value),
             _ => return false,
         }

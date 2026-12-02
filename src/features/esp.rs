@@ -6,7 +6,7 @@
 //! are an approximation: only the entity origin is known, so the head is
 //! assumed to be [`PLAYER_HEIGHT`] units above the feet.
 
-use super::{Feature, Frame, PlayerBox};
+use super::{Feature, Frame, FovCircleView, PlayerBox};
 use crate::config::Config;
 use crate::game::{w2s, Matrix, Snapshot, Vec3};
 
@@ -60,6 +60,38 @@ pub(crate) fn screen_box(
         box_width,
         box_height,
     ))
+}
+
+/// Draws the aimbot FOV circle on the overlay.
+#[derive(Default)]
+pub struct FovCircle;
+
+impl Feature for FovCircle {
+    fn name(&self) -> &'static str {
+        "fov_circle"
+    }
+
+    fn update(&mut self, config: &Config, _world: &Snapshot, frame: &mut Frame) {
+        if !config.aimbot_enabled || !config.aimbot.fov_circle {
+            return;
+        }
+        let (width, height) = projection_size(config);
+        let fov = config.aimbot.fov.clamp(0.1, 180.0);
+        let screen_fov = 90.0_f32;
+        let radius = (height * 0.5)
+            * (fov.to_radians().tan()
+                / (screen_fov * 0.5).to_radians().tan())
+                .abs();
+        let radius = radius.min(width.min(height) * 0.5);
+        if radius <= 0.0 {
+            return;
+        }
+        frame.fov_circle = Some(FovCircleView {
+            x: width * 0.5,
+            y: height * 0.5,
+            radius,
+        });
+    }
 }
 
 impl Feature for Esp {

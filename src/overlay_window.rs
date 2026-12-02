@@ -138,6 +138,20 @@ fn run() {
                     height: arrow_height,
                     color,
                 } => canvas.fill_triangle(*x, *y, *arrow_width, *arrow_height, *color),
+                DrawCommand::Circle {
+                    x,
+                    y,
+                    radius,
+                    color,
+                    thickness,
+                    filled,
+                } => {
+                    if *filled {
+                        canvas.fill_circle(*x, *y, *radius, *color);
+                    } else {
+                        canvas.stroke_circle(*x, *y, *radius, *color, *thickness);
+                    }
+                }
             }
         }
 
@@ -294,6 +308,45 @@ impl Canvas<'_> {
                 }
             }
             cursor += font::ADVANCE as i32;
+        }
+    }
+
+    /// Fills a circle centered at `(cx, cy)`.
+    fn fill_circle(&mut self, cx: f32, cy: f32, radius: f32, color: [u8; 4]) {
+        if radius <= 0.0 {
+            return;
+        }
+        let r = radius.ceil() as i32;
+        let cx = cx.round() as i32;
+        let cy = cy.round() as i32;
+        for dy in -r..=r {
+            let half = (radius * radius - dy as f32 * dy as f32).sqrt();
+            let x0 = (cx as f32 - half).floor() as i32;
+            let x1 = (cx as f32 + half).ceil() as i32;
+            for x in x0..=x1 {
+                self.blend(x, cy + dy, color);
+            }
+        }
+    }
+
+    /// Strokes a circle outline centered at `(cx, cy)`.
+    fn stroke_circle(&mut self, cx: f32, cy: f32, radius: f32, color: [u8; 4], thickness: f32) {
+        if radius <= 0.0 {
+            return;
+        }
+        let t = thickness.max(1.0);
+        let outer = radius + t * 0.5;
+        let inner = (radius - t * 0.5).max(0.0);
+        let r = outer.ceil() as i32;
+        let cx = cx.round() as i32;
+        let cy = cy.round() as i32;
+        for dy in -r..=r {
+            for dx in -r..=r {
+                let d = ((dx * dx + dy * dy) as f32).sqrt();
+                if d >= inner && d <= outer {
+                    self.blend(cx + dx, cy + dy, color);
+                }
+            }
         }
     }
 

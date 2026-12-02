@@ -52,7 +52,6 @@ enum Target {
     AimbotEnabled,
     AimbotFriendlies,
     AimbotFlashCheck,
-    AimbotDistanceFov,
     AimbotVisibility,
     AimbotFov,
     AimbotSmooth,
@@ -62,6 +61,7 @@ enum Target {
     AimbotTargeting,
     AimbotKeyMode,
     AimbotHotkey,
+    AimbotFovCircle,
     Glow { outline: bool, field: GlowField },
 }
 
@@ -111,8 +111,8 @@ impl Target {
             Target::AimbotEnabled => Some(config.aimbot_enabled),
             Target::AimbotFriendlies => Some(config.aimbot.target_friendlies),
             Target::AimbotFlashCheck => Some(config.aimbot.flash_check),
-            Target::AimbotDistanceFov => Some(config.aimbot.distance_adjusted_fov),
             Target::AimbotVisibility => Some(config.aimbot.visibility_check),
+            Target::AimbotFovCircle => Some(config.aimbot.fov_circle),
             Target::AimbotFov
             | Target::AimbotSmooth
             | Target::AimbotInertia
@@ -141,8 +141,8 @@ impl Target {
             Target::AimbotEnabled => config.aimbot_enabled = value,
             Target::AimbotFriendlies => config.aimbot.target_friendlies = value,
             Target::AimbotFlashCheck => config.aimbot.flash_check = value,
-            Target::AimbotDistanceFov => config.aimbot.distance_adjusted_fov = value,
             Target::AimbotVisibility => config.aimbot.visibility_check = value,
+            Target::AimbotFovCircle => config.aimbot.fov_circle = value,
             Target::AimbotFov
             | Target::AimbotSmooth
             | Target::AimbotInertia
@@ -1747,16 +1747,15 @@ fn build_modules() -> (Vec<String>, Vec<Vec<Module>>) {
         },
     ];
 
-    let esp = vec![Module {
-        id: "esp",
-        name: "Player ESP",
-        desc: "Боксы игроков на экране",
-        keys: "esp.enabled",
-        toggle: Target::EspEnabled,
-        settings: Vec::new(),
-    }];
-
-    let glow = vec![
+    let esp = vec![
+        Module {
+            id: "esp",
+            name: "Player ESP",
+            desc: "Боксы игроков на экране",
+            keys: "esp.enabled",
+            toggle: Target::EspEnabled,
+            settings: Vec::new(),
+        },
         glow_module(
             "model_glow",
             "Model Glow",
@@ -1772,6 +1771,15 @@ fn build_modules() -> (Vec<String>, Vec<Vec<Module>>) {
             true,
         ),
     ];
+
+    let hud = vec![Module {
+        id: "fov_circle",
+        name: "FOV Circle",
+        desc: "Круг FOV аимбота на экране",
+        keys: "aimbot.fov_circle",
+        toggle: Target::AimbotFovCircle,
+        settings: Vec::new(),
+    }];
 
     let combat = vec![Module {
         id: "aimbot",
@@ -1801,9 +1809,9 @@ fn build_modules() -> (Vec<String>, Vec<Vec<Module>>) {
                 target: Target::AimbotFlashCheck,
             },
             Setting {
-                label: "Dynamic FOV",
+                label: "Wall Check",
                 kind: SettingKind::Flag,
-                target: Target::AimbotDistanceFov,
+                target: Target::AimbotVisibility,
             },
             Setting {
                 label: "FOV",
@@ -1866,10 +1874,10 @@ fn build_modules() -> (Vec<String>, Vec<Vec<Module>>) {
     let tabs = vec![
         "Bomb".to_owned(),
         "ESP".to_owned(),
-        "Glow".to_owned(),
+        "HUD".to_owned(),
         "Combat".to_owned(),
     ];
-    let modules = vec![bomb, esp, glow, combat];
+    let modules = vec![bomb, esp, hud, combat];
     (tabs, modules)
 }
 
@@ -1947,7 +1955,7 @@ mod tests {
                 assert!(bound, "setting {} is not bound", setting.label);
             }
         }
-        assert_eq!(toggles, 6);
+        assert_eq!(toggles, 7);
     }
 
     #[test]

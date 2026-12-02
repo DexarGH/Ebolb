@@ -57,6 +57,15 @@ pub enum DrawCommand {
         height: f32,
         color: [u8; 4],
     },
+    /// Circle centered at `(x, y)`.
+    Circle {
+        x: f32,
+        y: f32,
+        radius: f32,
+        color: [u8; 4],
+        thickness: f32,
+        filled: bool,
+    },
 }
 
 /// Commands for one frame.
@@ -182,6 +191,17 @@ impl Renderer for OverlayRenderer {
                 y: 40.0,
                 text: format!("Planting {:.1}s", alert.seconds_to_arming_end),
                 color: ALERT_COLOR,
+            });
+        }
+
+        if let Some(circle) = &frame.fov_circle {
+            commands.push(DrawCommand::Circle {
+                x: circle.x,
+                y: circle.y,
+                radius: circle.radius,
+                color: [255, 255, 255, 180],
+                thickness: 2.0,
+                filled: false,
             });
         }
 
