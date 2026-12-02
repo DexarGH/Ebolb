@@ -15,7 +15,7 @@
 //! module, resolve signatures, then hand the state to the hook.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::build;
@@ -53,6 +53,16 @@ struct Shared {
     /// Entities whose model glow was last applied, see [`Self::outline_glow_applied`].
     model_glow_applied: Vec<usize>,
     aimbot: AimbotState,
+    /// Collision BVH used by the geometry-based wall check (optional).
+    collision_bvh: Option<Arc<crate::parser::bvh::Bvh>>,
+    /// Path of the mesh currently loaded into `collision_bvh`.
+    loaded_mesh_path: String,
+    /// Map whose physics the current BVH belongs to; used to detect a map change.
+    map_name: String,
+    /// Earliest time to sample the current map name again.
+    map_check_at: Instant,
+    /// Earliest time to retry automatic mesh detection.
+    mesh_retry_at: Instant,
     /// Last sampled state of the configured aim hotkey, for edge-triggered
     /// `toggle` mode.
     aimbot_hotkey_down: bool,
@@ -85,11 +95,68 @@ impl Shared {
         self.config.reload_if_changed();
         let settings = self.config.get();
 
+        // Collision geometry: prefer the live physics world (real collision,
+        // like deadlocked) and fall back to a mesh file. Retry until the live
+        // BVH is available, so a file fallback gets upgraded once in-game.
+        // Building the BVH is CPU-heavy, so only do it on the polling thread.
+        let now = Instant::now();
+        if now >= self.map_check_at {
+            self.map_check_at = now + Duration::from_secs(1);
+            if let Some(map) = self.offsets.current_map() {
+                if !map.is_empty() && map != self.map_name {
+                    if !self.map_name.is_empty() {
+                        logging::info(format!(
+                            "map changed to {map}; rebuilding collision BVH"
+                        ));
+                        self.collision_bvh = None;
+                        self.loaded_mesh_path.clear();
+                        self.mesh_retry_at = now;
+                    }
+                    self.map_name = map;
+                }
+            }
+        }
+        if !game_thread && self.loaded_mesh_path != "<live>" && now >= self.mesh_retry_at {
+            self.mesh_retry_at = now + Duration::from_secs(5);
+            if let Some(bvh) = crate::map::read::read_bvh() {
+                logging::info(format!(
+                    "built collision BVH from game physics: {} triangles",
+                    bvh.all_triangles().len()
+                ));
+                self.collision_bvh = Some(Arc::new(bvh));
+                self.loaded_mesh_path = "<live>".to_string();
+            } else if self.collision_bvh.is_none() {
+                let configured_path = settings.aimbot.collision_mesh_path.clone();
+                if !configured_path.is_empty() && configured_path != self.loaded_mesh_path {
+                    match crate::map::load::load_mesh(&configured_path) {
+                        Some(mesh) => {
+                            logging::info(format!(
+                                "loaded collision mesh: {} triangles",
+                                mesh.len()
+                            ));
+                            self.collision_bvh =
+                                Some(Arc::new(crate::parser::bvh::Bvh::from_mesh(&mesh)));
+                        }
+                        None => {
+                            logging::warn(format!(
+                                "failed to load collision mesh from {}",
+                                configured_path
+                            ));
+                            self.collision_bvh = None;
+                        }
+                    }
+                    self.loaded_mesh_path = configured_path;
+                }
+            }
+        }
+
         // Disjoint field borrows: the game only borrows the offsets, while
         // features and the frame are mutated below.
+        let collision_bvh = self.collision_bvh.clone();
         let game = Game {
             offsets: &self.offsets,
             game_thread,
+            collision_bvh,
         };
         let snapshot = unsafe { game.snapshot() };
 
@@ -467,6 +534,47 @@ fn run() {
     }
 
     let config = ConfigStore::open(paths::config_file());
+    let configured_mesh_path = config.get().aimbot.collision_mesh_path.clone();
+    let (collision_bvh, loaded_mesh_path) = if let Some(bvh) = crate::map::read::read_bvh() {
+        logging::info(format!(
+            "built collision BVH from game physics: {} triangles",
+            bvh.all_triangles().len()
+        ));
+        (Some(Arc::new(bvh)), "<live>".to_string())
+    } else if let Some(mesh) = crate::map::autodetect::auto_load_mesh() {
+        logging::info(format!(
+            "auto-loaded collision mesh: {} triangles",
+            mesh.len()
+        ));
+        (
+            Some(Arc::new(crate::parser::bvh::Bvh::from_mesh(&mesh))),
+            "<auto>".to_string(),
+        )
+    } else if !configured_mesh_path.is_empty() {
+        match crate::map::load::load_mesh(&configured_mesh_path) {
+            Some(mesh) => {
+                logging::info(format!(
+                    "loaded collision mesh for geometry wall check: {} triangles",
+                    mesh.len()
+                ));
+                (
+                    Some(Arc::new(crate::parser::bvh::Bvh::from_mesh(&mesh))),
+                    configured_mesh_path.clone(),
+                )
+            }
+            None => {
+                logging::warn(format!(
+                    "failed to load collision mesh from {configured_mesh_path}"
+                ));
+                (None, configured_mesh_path.clone())
+            }
+        }
+    } else {
+        (None, configured_mesh_path.clone())
+    };
+    if collision_bvh.is_none() {
+        logging::warn("no collision BVH yet; wall check falls back to spotted flag");
+    }
     let features = default_features();
     let feature_count = features.len();
     let renderer: Box<dyn Renderer> = Box::new(OverlayRenderer::default());
@@ -479,6 +587,11 @@ fn run() {
         outline_glow_applied: Vec::new(),
         model_glow_applied: Vec::new(),
         aimbot: AimbotState::default(),
+        collision_bvh,
+        loaded_mesh_path,
+        map_name: String::new(),
+        map_check_at: Instant::now(),
+        mesh_retry_at: Instant::now(),
         aimbot_hotkey_down: false,
         aimbot_hotkey_active: false,
         last_tick: Instant::now(),

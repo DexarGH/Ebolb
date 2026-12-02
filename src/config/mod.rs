@@ -241,7 +241,7 @@ impl AimHotkey {
 
 /// Aim settings ported from deadlocked's `AimbotConfig`. Sensitivity and
 /// penetration checks are absent because VibeKill writes view angles in-process
-/// and has no ray-trace/BVH implementation.
+/// and the map BVH is only used for the geometry-based wall check.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AimSettings {
     /// Ignore the hotkey and keep the aimbot active while the master switch is
@@ -263,6 +263,9 @@ pub struct AimSettings {
     pub bones: Vec<u8>,
     /// Draw an aimbot FOV circle on the overlay.
     pub fov_circle: bool,
+    /// Path to a collision mesh file (OBJ or Source 1 BSP) used by the
+    /// geometry-based wall check. Empty disables it (falls back to spotted).
+    pub collision_mesh_path: String,
 }
 
 impl Default for AimSettings {
@@ -282,6 +285,7 @@ impl Default for AimSettings {
             targeting_mode: AimTargetingMode::Fov,
             bones: vec![7, 6, 5, 4, 3, 2, 1],
             fov_circle: true,
+            collision_mesh_path: String::new(),
         }
     }
 }
@@ -316,6 +320,7 @@ impl AimSettings {
         );
         let _ = writeln!(output, "aimbot.bones = {}", serialize_bones(&self.bones));
         let _ = writeln!(output, "aimbot.fov_circle = {}", self.fov_circle);
+        let _ = writeln!(output, "aimbot.collision_mesh_path = {}", self.collision_mesh_path);
     }
 
     fn parse(&mut self, name: &str, value: &str) -> bool {
@@ -351,6 +356,7 @@ impl AimSettings {
                 }
             }
             "fov_circle" => self.fov_circle = parse_bool(value),
+            "collision_mesh_path" => self.collision_mesh_path = value.to_string(),
             "bones" => self.bones = parse_bones(value),
             _ => return false,
         }

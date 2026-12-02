@@ -154,10 +154,6 @@ impl Game<'_> {
             if !include_friendlies && player.team == local_team {
                 continue;
             }
-            if settings.visibility_check && !self.is_spotted(player.entity, aim) {
-                continue;
-            }
-
             let lead = if aim.velocity > 0 {
                 self.read_field::<Vec3>(player.entity, aim.velocity)
                     .unwrap_or_default()
@@ -182,7 +178,29 @@ impl Game<'_> {
                 }
             }
 
+            // Without a BVH the spotted flag is the only visibility signal, so
+            // it gates the whole player. With a BVH each bone is checked
+            // individually below, like deadlocked: one visible bone must not
+            // let the aimbot pick an occluded bone with a smaller FOV.
+            if settings.visibility_check
+                && self.collision_bvh.is_none()
+                && !self.is_spotted(player.entity, aim)
+            {
+                continue;
+            }
+
+            let from = glam::Vec3::new(eye_position.x, eye_position.y, eye_position.z);
             for bone_position in &bone_positions {
+                if settings.visibility_check {
+                    if let Some(bvh) = self.collision_bvh.as_deref() {
+                        let to =
+                            glam::Vec3::new(bone_position.x, bone_position.y, bone_position.z);
+                        if !bvh.has_line_of_sight(from, to) {
+                            continue;
+                        }
+                    }
+                }
+
                 let point = *bone_position + lead;
                 if !point.is_finite() {
                     continue;
@@ -323,11 +341,36 @@ impl Game<'_> {
         if aim.entity_spotted_state <= 0 {
             return true;
         }
-        let Some(offset) = aim.entity_spotted_state.checked_add(0x8) else {
-            return true;
+        let state_off = aim.entity_spotted_state as usize;
+        let base = match entity.checked_add(state_off) {
+            Some(v) => v,
+            None => return true,
         };
-        self.read_field::<u8>(entity, offset)
-            .is_some_and(|value| value != 0)
+
+        // `m_entitySpottedState` is an embedded `EntitySpottedState_t`; both
+        // child offsets come from the live schema, with fixed fallbacks.
+        let spotted_off = if aim.spotted >= 0 {
+            aim.spotted as usize
+        } else {
+            0x8
+        };
+        let mask_off = if aim.spotted_mask >= 0 {
+            aim.spotted_mask as usize
+        } else {
+            0xc
+        };
+
+        let spotted = if self.readable(base + spotted_off, 1) {
+            platform::read::<u8>(base + spotted_off).unwrap_or(0) != 0
+        } else {
+            true
+        };
+        let mask = if self.readable(base + mask_off, size_of::<u64>()) {
+            platform::read::<u64>(base + mask_off).unwrap_or(0)
+        } else {
+            0
+        };
+        spotted || mask != 0
     }
 
     unsafe fn aim_punch(&self, pawn: usize, aim: &AimOffsets) -> Vec2 {

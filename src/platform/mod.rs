@@ -231,6 +231,30 @@ pub unsafe fn read_ptr(address: usize) -> Option<usize> {
     read::<usize>(address).filter(|value| *value != 0)
 }
 
+/// Reads a NUL-terminated string, stopping at the first unmapped byte.
+/// Returns `None` for a null address or an empty string.
+pub fn read_cstring(address: usize, max: usize) -> Option<String> {
+    if address == 0 {
+        return None;
+    }
+
+    let ranges = readable_ranges();
+    let mut bytes = Vec::with_capacity(32);
+    for offset in 0..max {
+        let current = address.checked_add(offset)?;
+        if !contains_readable(&ranges, current, 1) {
+            return None;
+        }
+        let byte = unsafe { read::<u8>(current)? };
+        if byte == 0 {
+            break;
+        }
+        bytes.push(byte);
+    }
+
+    (!bytes.is_empty()).then(|| String::from_utf8_lossy(&bytes).into_owned())
+}
+
 /// Writes a `Copy` value to an arbitrary address.
 pub unsafe fn write<T: Copy>(address: usize, value: T) -> bool {
     if address == 0 {

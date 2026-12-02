@@ -295,9 +295,13 @@ type-name string, follow its `type_info`, choose the longest vtable and read
 the object whose first qword points at it. This avoids hardcoded code
 signatures (the offsets file's signatures are Windows RVAs).
 
-`visibility_check` uses the game's `m_entitySpottedState::m_bSpotted` flag as
-an approximation, not a real trace. BVH/penetration checks are not ported;
-penetration fields are therefore absent from the config. FFA
+`visibility_check` reads the live collision BVH from the game's `VPhysWorld`
+(`map/read.rs`, ported from deadlocked's `cs2/bvh.rs`) and checks each bone with
+`Bvh::has_line_of_sight`: eye position to bone. The BVH is built once after the
+map loads, on the polling thread; until it is available the check falls back to
+the game's `m_entitySpottedState::m_bSpottedByMask` flag. Penetration
+(`estimate_penetration_damage`) is ported but not wired into the aimbot, so
+penetration fields stay absent from the config. FFA
 (`mp_teammates_are_enemies`) is not read; `target_friendlies` controls
 friendly fire instead.
 

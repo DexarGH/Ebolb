@@ -177,6 +177,9 @@ pub struct Game<'offsets> {
     /// with the engine while it updates the same scene node, which locks the
     /// game up (the polling thread froze CS2 on its first tick).
     pub game_thread: bool,
+    /// Optional collision BVH of the current map, used by the geometry-based
+    /// wall check. `None` falls back to the game's spotted flag (engine API).
+    pub collision_bvh: Option<std::sync::Arc<crate::parser::bvh::Bvh>>,
 }
 
 /// Largest span of an entity we touch, starting at its `C_BaseEntity`

@@ -16,7 +16,15 @@
 compile_error!("Osiris is Linux-only; Windows support was removed.");
 
 pub mod build;
+pub mod bvh;
 pub mod config;
+pub mod parser;
+
+pub use parser::bvh::*;
+pub mod geometry;
+pub mod map;
+pub mod trace;
+pub mod vpk;
 pub mod cs2;
 pub mod features;
 pub mod game;

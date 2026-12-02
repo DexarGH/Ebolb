@@ -23,6 +23,8 @@ use crate::platform;
 
 /// Module that owns the schema type system.
 pub const SCHEMA_MODULE: &str = "libschemasystem.so";
+/// Module whose schema scope holds the physics mesh/hull layouts.
+pub const PHYSICS_MODULE: &str = "libvphysics2.so";
 
 /// `mov rax, [rip+disp32]; lea rdx, [rip+disp32]; mov r9, r13` — the global
 /// `SchemaSystem*` loader.
@@ -66,6 +68,10 @@ pub struct AimOffsets {
     pub aim_punch_services: i32,
     /// `C_CSPlayerPawn::m_entitySpottedState`.
     pub entity_spotted_state: i32,
+    /// `EntitySpottedState_t::m_bSpotted` (relative to the struct above).
+    pub spotted: i32,
+    /// `EntitySpottedState_t::m_bSpottedByMask` (relative to the struct above).
+    pub spotted_mask: i32,
     /// `CCSPlayer_AimPunchServices` cache vector (derived from the schema).
     pub aim_punch_cache: i32,
     /// `C_EconEntity::m_AttributeManager`.
@@ -94,6 +100,8 @@ impl AimOffsets {
             skeleton_instance: 0x80,
             aim_punch_services: 0x1520,
             entity_spotted_state: 0x2d18,
+            spotted: 0x8,
+            spotted_mask: 0xc,
             aim_punch_cache: 0x88,
             weapon_attribute_manager: 0x1218,
             weapon_item: 0x50,
@@ -133,6 +141,8 @@ impl AimOffsets {
             &mut self.entity_spotted_state,
             fallback.entity_spotted_state,
         );
+        merge(&mut self.spotted, fallback.spotted);
+        merge(&mut self.spotted_mask, fallback.spotted_mask);
         merge(&mut self.aim_punch_cache, fallback.aim_punch_cache);
         merge(
             &mut self.weapon_attribute_manager,
@@ -161,12 +171,94 @@ impl AimOffsets {
             skeleton_instance: field("CBodyComponentSkeletonInstance", "m_skeletonInstance"),
             aim_punch_services: field("C_CSPlayerPawn", "m_pAimPunchServices"),
             entity_spotted_state: field("C_CSPlayerPawn", "m_entitySpottedState"),
+            spotted: field("EntitySpottedState_t", "m_bSpotted"),
+            spotted_mask: field("EntitySpottedState_t", "m_bSpottedByMask"),
             aim_punch_cache,
             weapon_attribute_manager: field("C_EconEntity", "m_AttributeManager"),
             weapon_item: field("C_AttributeContainer", "m_Item"),
             weapon_item_definition_index: field("C_EconItemView", "m_iItemDefinitionIndex"),
         }
     }
+}
+
+/// Field offsets of the physics mesh and hull structs, used to read the live
+/// collision BVH from the game's `VPhysWorld`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PhysicsOffsets {
+    /// `RnMesh_t::m_Vertices`.
+    pub mesh_vertices: i32,
+    /// `RnMesh_t::m_Triangles`.
+    pub mesh_triangles: i32,
+    /// `RnHull_t::m_VertexPositions`.
+    pub hull_vertices: i32,
+    /// `RnHull_t::m_Edges`.
+    pub hull_edges: i32,
+    /// `RnHull_t::m_Faces`.
+    pub hull_faces: i32,
+}
+
+impl PhysicsOffsets {
+    /// Field offsets from a known CS2 build, used when the physics schema
+    /// scope is unavailable. These layouts are stable across builds unlike
+    /// the client offsets, but the live schema is still preferred.
+    pub const fn fallback() -> Self {
+        Self {
+            mesh_vertices: 0x30,
+            mesh_triangles: 0x48,
+            hull_vertices: 0x70,
+            hull_edges: 0xc8,
+            hull_faces: 0xe0,
+        }
+    }
+
+    fn is_ready(&self) -> bool {
+        self.mesh_vertices > 0
+            && self.mesh_triangles > 0
+            && self.hull_vertices > 0
+            && self.hull_edges > 0
+            && self.hull_faces > 0
+    }
+
+    fn fill_missing(&mut self, fallback: &Self) {
+        let merge = |value: &mut i32, fallback: i32| {
+            if *value <= 0 {
+                *value = fallback;
+            }
+        };
+        merge(&mut self.mesh_vertices, fallback.mesh_vertices);
+        merge(&mut self.mesh_triangles, fallback.mesh_triangles);
+        merge(&mut self.hull_vertices, fallback.hull_vertices);
+        merge(&mut self.hull_edges, fallback.hull_edges);
+        merge(&mut self.hull_faces, fallback.hull_faces);
+    }
+}
+
+/// Resolves the physics mesh/hull field offsets from the live schema, falling
+/// back to known layouts when `libvphysics2.so` is missing from the schema.
+pub fn resolve_physics_offsets() -> PhysicsOffsets {
+    let mut offsets = live_physics_offsets().unwrap_or_default();
+    offsets.fill_missing(&PhysicsOffsets::fallback());
+    offsets
+}
+
+fn live_physics_offsets() -> Option<PhysicsOffsets> {
+    let module = platform::find_module(SCHEMA_MODULE)?;
+    let schema_system = match pattern::resolve(&module, &SCHEMA_SYSTEM) {
+        Ok(Resolved::Address(address)) if address != 0 => address,
+        _ => return None,
+    };
+
+    let schema = Schema::new(&Reader::new(), schema_system)?;
+    let physics = schema.library(PHYSICS_MODULE)?;
+    let field = |class: &str, name: &str| physics.offset_allow_zero(class, name);
+    let offsets = PhysicsOffsets {
+        mesh_vertices: field("RnMesh_t", "m_Vertices")?,
+        mesh_triangles: field("RnMesh_t", "m_Triangles")?,
+        hull_vertices: field("RnHull_t", "m_VertexPositions")?,
+        hull_edges: field("RnHull_t", "m_Edges")?,
+        hull_faces: field("RnHull_t", "m_Faces")?,
+    };
+    offsets.is_ready().then_some(offsets)
 }
 
 /// Resolves the aimbot offsets from the live schema. Returns `None` when the
@@ -321,6 +413,11 @@ impl ModuleScope {
     fn offset(&self, class: &str, field: &str) -> Option<i32> {
         self.classes.get(class)?.offset(field)
     }
+
+    /// Like [`Self::offset`], but accepts a field that lives at offset zero.
+    fn offset_allow_zero(&self, class: &str, field: &str) -> Option<i32> {
+        self.classes.get(class)?.offset_allow_zero(field)
+    }
 }
 
 struct Class {
@@ -366,11 +463,26 @@ impl Class {
     fn offset(&self, field: &str) -> Option<i32> {
         self.fields.get(field).copied().filter(|offset| *offset > 0)
     }
+
+    fn offset_allow_zero(&self, field: &str) -> Option<i32> {
+        self.fields.get(field).copied()
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::AimOffsets;
+    use super::{AimOffsets, PhysicsOffsets};
+
+    #[test]
+    fn physics_fallback_has_every_required_field() {
+        let fallback = PhysicsOffsets::fallback();
+        assert!(fallback.is_ready());
+        assert_eq!(fallback.mesh_vertices, 0x30);
+        assert_eq!(fallback.mesh_triangles, 0x48);
+        assert_eq!(fallback.hull_vertices, 0x70);
+        assert_eq!(fallback.hull_edges, 0xc8);
+        assert_eq!(fallback.hull_faces, 0xe0);
+    }
 
     #[test]
     fn fallback_has_every_required_field() {

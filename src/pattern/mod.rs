@@ -167,6 +167,10 @@ pub enum Op {
     Abs(usize),
     /// Dereference the pointer stored at the located address.
     Get,
+    /// Resolve a RIP-relative displacement and then dereference the pointer it
+    /// points at (deadlocked's `scan_ptr`: `get_relative_address` followed by
+    /// `read`).
+    AbsGet(usize),
 }
 
 /// A signature plus the transformation applied to the match.
@@ -206,8 +210,14 @@ impl PatternSpec {
         self
     }
 
+    /// Dereferences the result. Combined with [`Self::abs`] this becomes a
+    /// `scan_ptr` (`get_relative_address(...)` then `read`), which is what
+    /// globals such as `vphys_world` and `SchemaSystem` need.
     pub const fn get(mut self) -> Self {
-        self.op = Op::Get;
+        self.op = match self.op {
+            Op::Abs(next_instruction) => Op::AbsGet(next_instruction),
+            _ => Op::Get,
+        };
         self
     }
 }
@@ -378,6 +388,11 @@ pub fn scan_segments(
         Op::Get => read_ptr(result.address())
             .map(Resolved::Address)
             .ok_or_else(|| "pattern result points to null".to_owned()),
+        Op::AbsGet(next_instruction) => result
+            .abs(next_instruction)
+            .and_then(&read_ptr)
+            .map(Resolved::Address)
+            .ok_or_else(|| "pattern result points to null".to_owned()),
     };
 
     match resolved {
@@ -485,6 +500,27 @@ mod tests {
         let scan = scan_segments(&segments, &missing, |_| None);
         assert_eq!(scan.matches, 0);
         assert!(scan.resolved.is_none());
+        assert!(scan.error.is_none());
+    }
+
+    #[test]
+    fn abs_then_get_dereferences_the_relative_pointer() {
+        // `48 8B 05 10 00 00 00 C3` at 0x1001: displacement at 0x1004, next
+        // instruction is 4 bytes later, so the pointer lives at 0x1018.
+        let bytes = [0x90, 0x48, 0x8B, 0x05, 0x10, 0x00, 0x00, 0x00, 0xC3];
+        let segments = [MemSegment {
+            start: 0x1000,
+            bytes: &bytes,
+        }];
+        let spec = PatternSpec::new("48 8B 05 ? ? ? ? C3")
+            .add(3)
+            .abs(4)
+            .get();
+
+        let scan = scan_segments(&segments, &spec, |address| {
+            (address == 0x1018).then_some(0xBEEF)
+        });
+        assert_eq!(scan.resolved, Some(Resolved::Address(0xBEEF)));
         assert!(scan.error.is_none());
     }
 

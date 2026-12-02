@@ -29,6 +29,8 @@ pub use dump::{DUMPED, DUMP_SOURCE, IMGUI_DUMPED};
 
 /// `GlobalVars::curtime` (after 48 bytes of padding in the original struct).
 pub const GLOBAL_VARS_CURTIME: usize = 0x30;
+/// `GlobalVars::m_szMapName` (pointer to the current map's VPK name).
+pub const GLOBAL_VARS_MAP_NAME: usize = 0x198;
 
 /// `sizeof(cs2::CEntityIdentity)`.
 pub const ENTITY_IDENTITY_SIZE: usize = 112;
@@ -637,6 +639,15 @@ impl Offsets {
             aim: None,
             input: None,
         })
+    }
+
+    /// Current map name from `GlobalVars`, empty while the map is loading.
+    pub fn current_map(&self) -> Option<String> {
+        let global_vars =
+            unsafe { crate::platform::read_ptr(self.global_vars) }?;
+        let name_address = global_vars.checked_add(GLOBAL_VARS_MAP_NAME)?;
+        let name = unsafe { crate::platform::read_ptr(name_address) }?;
+        crate::platform::read_cstring(name, 128)
     }
 
     pub fn summary(&self) -> String {
