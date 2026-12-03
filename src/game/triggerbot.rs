@@ -205,17 +205,20 @@ unsafe fn set_attack_button() {
     }
 
     let Some(controller) = platform::read_ptr(controller_global) else {
+        logging::debug("triggerbot hook: controller ptr unreadable");
         return;
     };
     let get_sequence: GetCurrentSequence = std::mem::transmute(get_sequence);
     let sequence = get_sequence(controller);
     if sequence < 0 {
+        logging::debug(format!("triggerbot hook: sequence={} (<0)", sequence));
         return;
     }
 
     let get_cmd: GetCUserCmd = std::mem::transmute(get_cmd);
     let command = get_cmd(controller, sequence);
     if command == 0 {
+        logging::debug(format!("triggerbot hook: command=0 for seq={}", sequence));
         return;
     }
 
@@ -224,7 +227,19 @@ unsafe fn set_attack_button() {
             continue;
         };
         if let Some(buttons) = platform::read::<u64>(address) {
-            let _ = platform::write::<u64>(address, buttons | IN_ATTACK);
+            let new_buttons = buttons | IN_ATTACK;
+            let ok = platform::write::<u64>(address, new_buttons);
+            if logging::enabled(logging::Level::Debug) {
+                logging::debug(format!(
+                    "triggerbot hook: seq={} cmd={:#x} off={:#x} before={:#x} after={:#x} write_ok={}",
+                    sequence, command, offset, buttons, new_buttons, ok
+                ));
+            }
+        } else {
+            logging::debug(format!(
+                "triggerbot hook: cannot read buttons at cmd={:#x}+{:#x}",
+                command, offset
+            ));
         }
     }
 }
