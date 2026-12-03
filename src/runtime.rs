@@ -223,6 +223,9 @@ impl Shared {
             // Recoil control writes the same angle fields as the aimbot, so it
             // only runs while the aimbot is idle.
             if settings.rcs.enabled {
+                if aim_wrote && settings.rcs.only_when_aimbot_inactive {
+                    logging::debug("rcs: skipped (aimbot wrote this tick)");
+                }
                 unsafe {
                     game.rcs(&settings.rcs, &snapshot, aim_wrote, &mut self.rcs);
                 }
@@ -732,14 +735,17 @@ fn run() {
             }
             if let Some(input) = offsets.input {
                 let mut installed_now = false;
+                let mut install_failed = false;
                 with_shared(|shared| {
-                    if !shared.trigger_hook_installed
-                        && unsafe {
+                    if !shared.trigger_hook_installed {
+                        if unsafe {
                             triggerbot::install(input, offsets.local_player_controller)
+                        } {
+                            shared.trigger_hook_installed = true;
+                            installed_now = true;
+                        } else {
+                            install_failed = true;
                         }
-                    {
-                        shared.trigger_hook_installed = true;
-                        installed_now = true;
                     }
                 });
                 if installed_now {
@@ -747,6 +753,11 @@ fn run() {
                         "CCSGOInput::CreateMove hook installed; triggerbot can fire",
                     );
                 }
+                if install_failed {
+                    logging::warn("triggerbot: CreateMove hook install FAILED");
+                }
+            } else {
+                logging::warn("triggerbot: offsets.input is None (RTTI lookup failed); hook not installed");
             }
             last_hook_attempt = Instant::now();
         }

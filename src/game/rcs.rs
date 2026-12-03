@@ -15,6 +15,7 @@
 use std::collections::VecDeque;
 
 use crate::config::RcsSettings;
+use crate::logging;
 use crate::features::aimbot::{
     compute_max_acceleration_component, record_acceleration, soft_clamp_acceleration, vec2_clamp,
     AccelTuning,
@@ -104,15 +105,23 @@ impl Game<'_> {
         aim_active: bool,
         state: &mut RcsState,
     ) -> bool {
-        if !self.game_thread
-            || !settings.enabled
-            || (settings.only_when_aimbot_inactive && aim_active)
-        {
+        if !self.game_thread {
+            return false;
+        }
+        if !settings.enabled {
+            if logging::enabled(logging::Level::Debug) {
+                logging::debug("rcs: disabled in config");
+            }
             state.reset();
+            return false;
+        }
+        if settings.only_when_aimbot_inactive && aim_active {
+            // Aimbot wrote angles this tick; RCS stays idle to avoid fighting.
             return false;
         }
 
         let Some(aim) = self.offsets.aim.as_ref().filter(|aim| aim.is_ready()) else {
+            logging::debug("rcs: aim offsets missing/not ready");
             state.reset();
             return false;
         };
@@ -129,6 +138,7 @@ impl Game<'_> {
             weapon_class,
             WeaponClass::Unknown | WeaponClass::Knife | WeaponClass::Grenade
         ) {
+            logging::debug(format!("rcs: disallowed weapon class {:?}", weapon_class));
             state.reset();
             return false;
         }
@@ -156,6 +166,7 @@ impl Game<'_> {
         };
 
         if shots_fired < 1 {
+            logging::debug(format!("rcs: shots_fired={} (<1), waiting", shots_fired));
             state.reset();
             state.previous = punch;
             return false;
@@ -235,7 +246,16 @@ impl Game<'_> {
             state.reset();
             return false;
         }
-        self.write_angles(local_pawn, aim, next)
+        let wrote = self.write_angles(local_pawn, aim, next);
+        if !wrote {
+            logging::warn("rcs: write_angles failed");
+        } else if logging::enabled(logging::Level::Debug) {
+            logging::debug(format!(
+                "rcs: wrote step=({:.3},{:.3}) punch=({:.3},{:.3}) shots={}",
+                step.x, step.y, punch.x, punch.y, shots_fired
+            ));
+        }
+        wrote
     }
 }
 

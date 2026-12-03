@@ -18,6 +18,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::build::CLIENT_MODULE;
 use crate::config::TriggerbotSettings;
 use crate::cs2::input::InputOffsets;
+use crate::logging;
 use crate::cs2::{patterns, schema::AimOffsets};
 use crate::features::aimbot::angles_to_fov;
 use crate::game::{add, Game, Snapshot, Vec2, Vec3};
@@ -252,6 +253,7 @@ impl Game<'_> {
             state.mouse_down = true;
             state.shot_start = None;
             state.shot_end = Some(now + state.shot_duration);
+            logging::info("triggerbot: firing (IN_ATTACK down)");
         }
         if state.shot_end.is_some_and(|shot_end| now >= shot_end) {
             state.mouse_down = false;
@@ -260,6 +262,7 @@ impl Game<'_> {
         let shot_in_progress = state.shot_start.is_some() || state.shot_end.is_some();
 
         let Some(aim) = self.offsets.aim.as_ref().filter(|aim| aim.is_ready()) else {
+            logging::debug("triggerbot: aim offsets missing/not ready");
             state.reset();
             return false;
         };
@@ -273,19 +276,23 @@ impl Game<'_> {
         };
 
         if !self.trigger_checks(settings, local_pawn, local_team, aim) {
+            logging::debug("triggerbot: trigger_checks failed");
             state.reset();
             return false;
         }
 
         let Some(target) = self.crosshair_target(local_pawn, aim) else {
+            logging::debug("triggerbot: no crosshair target");
             state.reset();
             return false;
         };
         if !self.trigger_target_valid(settings, target, local_team, aim) {
+            logging::debug(format!("triggerbot: target {:x} invalid", target));
             state.reset();
             return false;
         }
         if settings.head_only && !self.crosshair_on_head(local_pawn, target, world, aim) {
+            logging::debug("triggerbot: not on head");
             state.reset();
             return false;
         }
@@ -301,6 +308,7 @@ impl Game<'_> {
 
         state.shot_duration = Duration::from_millis(settings.shot_duration_ms);
         state.shot_start = Some(now + sample_delay(settings.delay_min_ms, settings.delay_max_ms));
+        logging::info(format!("triggerbot: scheduled shot on target {:x}", target));
         false
     }
 
