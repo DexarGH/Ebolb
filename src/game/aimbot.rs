@@ -33,6 +33,7 @@ impl AimbotState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WeaponClass {
     Unknown,
+    Pistol,
     Knife,
     Grenade,
     Sniper,
@@ -42,6 +43,7 @@ pub(crate) enum WeaponClass {
 impl WeaponClass {
     pub(crate) fn from_index(index: i32) -> Self {
         match index {
+            1 | 2 | 3 | 4 | 30 | 32 | 36 | 61 | 63 | 64 => Self::Pistol,
             9 | 11 | 38 | 40 => Self::Sniper,
             42 | 59 | 500..=526 => Self::Knife,
             43..=48 => Self::Grenade,
