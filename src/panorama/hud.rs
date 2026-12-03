@@ -10,11 +10,13 @@ use crate::features::Frame;
 /// One-shot script that creates the HUD root, the text labels and the ESP pool.
 pub const CREATE_SCRIPT: &str = r##"(function(){
   var hud = $.GetContextPanel();
-  if ($('#VK_HUD_ROOT')) {
+  var root = hud.FindChildTraverse('VK_HUD_ROOT');
+  if (root && root.FindChildTraverse('VK_ESP')) {
     hud.SetAttributeString('vk_hud_ready', '1');
     return;
   }
-  var root = $.CreatePanel('Panel', hud, 'VK_HUD_ROOT', {
+  if (root) root.DeleteAsync(0);
+  root = $.CreatePanel('Panel', hud, 'VK_HUD_ROOT', {
     hittest: false,
     style: 'width:100%; height:100%; position:0px 0px; flow-children:none;'
   });
@@ -23,21 +25,21 @@ pub const CREATE_SCRIPT: &str = r##"(function(){
   var bomb = $.CreatePanel('Label', root, 'VK_BombTimer', {
     hittest: false,
     text: '',
-    style: 'position:20px 20px; font-size:22px; font-weight:bold; color:#ffc800ff; text-shadow:0px 1px 3px 3 #000000ff;'
+    style: 'position:20px 20px; font-size:22px; font-weight:bold; color:#ffd25aff; background-color:#0a0a10c8; border:1px solid #ffd25a33; border-radius:6px; padding:6px 12px; text-shadow:0px 1px 3px 3 #000000ff; white-space:nowrap;'
   });
   bomb.visible = false;
 
   var plant = $.CreatePanel('Label', root, 'VK_PlantAlert', {
     hittest: false,
     text: '',
-    style: 'position:20px 48px; font-size:20px; font-weight:bold; color:#ff5050ff; text-shadow:0px 1px 3px 3 #000000ff;'
+    style: 'position:20px 58px; font-size:20px; font-weight:bold; color:#ff6b6bff; background-color:#0a0a10c8; border:1px solid #ff6b6b33; border-radius:6px; padding:6px 12px; text-shadow:0px 1px 3px 3 #000000ff; white-space:nowrap;'
   });
   plant.visible = false;
 
   var debug = $.CreatePanel('Label', root, 'VK_Debug', {
     hittest: false,
     text: '',
-    style: 'position:20px 78px; font-size:15px; color:#eeeeeeff; text-shadow:0px 1px 2px 2 #000000ff;'
+    style: 'position:20px 96px; font-size:14px; color:#eeeeeeff; background-color:#0a0a10b0; border-radius:5px; padding:6px 10px; text-shadow:0px 1px 2px 2 #000000ff; white-space:nowrap;'
   });
   debug.visible = false;
 
@@ -81,7 +83,9 @@ pub fn update_script(
     debug_enabled: bool,
 ) -> String {
     let mut script = String::with_capacity(1024 + frame.player_boxes.len() * 96);
-    script.push_str("(function(){var root=$('#VK_HUD_ROOT');if(!root)return;");
+    script.push_str(
+        "(function(){var hud=$.GetContextPanel();var root=hud.FindChildTraverse('VK_HUD_ROOT');if(!root)return;",
+    );
     script.push_str(if in_game {
         "root.visible=true;"
     } else {
@@ -93,33 +97,33 @@ pub fn update_script(
         if let Some(defuse) = timer.defuse_seconds_left {
             text.push_str(&format!("  defuse {defuse:.1}s"));
         }
-        script.push_str("var b=$('#VK_BombTimer');b.visible=true;b.text=");
+        script.push_str("var b=root.FindChildTraverse('VK_BombTimer');b.visible=true;b.text=");
         script.push_str(&js_str(&text));
         script.push(';');
     } else {
-        script.push_str("$('#VK_BombTimer').visible=false;");
+        script.push_str("var b=root.FindChildTraverse('VK_BombTimer');if(b)b.visible=false;");
     }
 
     if let Some(alert) = &frame.plant_alert {
-        script.push_str("var p=$('#VK_PlantAlert');p.visible=true;p.text=");
+        script.push_str("var p=root.FindChildTraverse('VK_PlantAlert');p.visible=true;p.text=");
         script.push_str(&js_str(&format!(
             "Planting {:.1}s",
             alert.seconds_to_arming_end
         )));
         script.push(';');
     } else {
-        script.push_str("$('#VK_PlantAlert').visible=false;");
+        script.push_str("var p=root.FindChildTraverse('VK_PlantAlert');if(p)p.visible=false;");
     }
 
     if debug_enabled && !debug_text.is_empty() {
-        script.push_str("var d=$('#VK_Debug');d.visible=true;d.text=");
+        script.push_str("var d=root.FindChildTraverse('VK_Debug');d.visible=true;d.text=");
         script.push_str(&js_str(debug_text));
         script.push(';');
     } else {
-        script.push_str("$('#VK_Debug').visible=false;");
+        script.push_str("var d=root.FindChildTraverse('VK_Debug');if(d)d.visible=false;");
     }
 
-    script.push_str("var esp=$('#VK_ESP');var rows=esp.Children();var i;for(i=0;i<rows.length;++i)rows[i].visible=false;");
+    script.push_str("var esp=root.FindChildTraverse('VK_ESP');if(!esp)return;var rows=esp.Children();var i;for(i=0;i<rows.length;++i)rows[i].visible=false;");
 
     let width = screen_width.max(1) as f32;
     let height = screen_height.max(1) as f32;
@@ -197,7 +201,7 @@ mod tests {
     fn empty_frame_hides_everything() {
         let script = update_script(&Frame::default(), true, 1920, 1080, "", false);
         assert!(script.contains("root.visible=true"));
-        assert!(script.contains("$('#VK_BombTimer').visible=false"));
+        assert!(script.contains("FindChildTraverse('VK_BombTimer')"));
         assert!(script.contains("var p=[]"));
     }
 

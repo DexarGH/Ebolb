@@ -48,6 +48,7 @@ pub struct Panorama {
     pending_open_at: Option<Instant>,
     last_hud_update: Instant,
     available_logged: bool,
+    hud_warned: bool,
 }
 
 impl Panorama {
@@ -62,6 +63,7 @@ impl Panorama {
             pending_open_at: None,
             last_hud_update: Instant::now(),
             available_logged: false,
+            hud_warned: false,
         }
     }
 
@@ -72,69 +74,105 @@ impl Panorama {
     /// same frame.
     pub fn poll_commands(&mut self, config: &Config) -> Vec<(String, String)> {
         let Some(engine) = self.engine() else {
+            ingame_ui::set_panorama_available(false);
             return Vec::new();
         };
         if !self.ensure_symbols(engine) {
             return Vec::new();
         }
-        let Some(main) = self.main_menu() else {
+        let main = self.main_menu();
+        let hud = self.hud_panel();
+        if main.is_none() && hud.is_none() {
+            ingame_ui::set_panorama_available(false);
             return Vec::new();
-        };
+        }
         ingame_ui::set_panorama_available(true);
         if !self.available_logged {
             self.available_logged = true;
-            logging::info("panorama: main menu panel found");
+            if main.is_some() {
+                logging::info("panorama: main menu panel found");
+            } else {
+                logging::info("panorama: HUD panel found; menu opens the game menu");
+            }
         }
 
-        let visible = self.panel_visible(main);
+        let visible = main.map(|panel| self.panel_visible(panel)).unwrap_or(false);
         if !visible {
             self.menu_open = false;
         }
 
-        let ready = self
-            .get_attribute(main, self.ready_symbol, "")
-            .is_some_and(|value| value == "1");
-        if !ready && visible {
-            self.run_script(engine, main, &menu::create_script(config));
-            self.menu_ready = self
-                .get_attribute(main, self.ready_symbol, "")
-                .is_some_and(|value| value == "1");
-            if self.menu_ready {
-                logging::info("panorama: settings menu created");
+        let ready = main.is_some_and(|panel| {
+            self.get_attribute(panel, self.ready_symbol, "")
+                .is_some_and(|value| value == "1")
+        });
+        if let Some(main) = main {
+            if !ready && visible {
+                self.run_script(engine, main, &menu::create_script(config));
+                self.menu_ready = self
+                    .get_attribute(main, self.ready_symbol, "")
+                    .is_some_and(|value| value == "1");
+                if self.menu_ready {
+                    logging::info("panorama: settings menu created");
+                }
+            } else {
+                self.menu_ready = ready;
             }
         } else {
-            self.menu_ready = ready;
+            self.menu_ready = false;
         }
 
         if ingame_ui::take_panorama_toggle() {
-            if self.menu_open && visible {
-                self.run_script(
-                    engine,
-                    main,
-                    "GameInterfaceAPI.ConsoleCommand('gameui_hide');",
-                );
-                self.menu_open = false;
-                self.pending_open_at = None;
-            } else if visible {
-                self.open_menu(engine, main);
-            } else {
-                self.run_script(
-                    engine,
-                    main,
-                    "GameInterfaceAPI.ConsoleCommand('gameui_activate');",
-                );
-                self.pending_open_at = Some(Instant::now());
+            if let Some(main) = main {
+                if self.menu_open && visible {
+                    self.run_script(
+                        engine,
+                        main,
+                        "GameInterfaceAPI.ConsoleCommand('gameui_hide');",
+                    );
+                    self.menu_open = false;
+                    self.pending_open_at = None;
+                } else if visible {
+                    self.open_menu(engine, main);
+                } else if self.pending_open_at.is_none() {
+                    let context = hud.unwrap_or(main);
+                    self.run_script(
+                        engine,
+                        context,
+                        "GameInterfaceAPI.ConsoleCommand('gameui_activate');",
+                    );
+                    self.pending_open_at = Some(Instant::now());
+                    logging::info("panorama: requesting the game menu");
+                }
+            } else if let Some(context) = hud {
+                if self.pending_open_at.is_none() {
+                    self.run_script(
+                        engine,
+                        context,
+                        "GameInterfaceAPI.ConsoleCommand('gameui_activate');",
+                    );
+                    self.pending_open_at = Some(Instant::now());
+                    logging::info("panorama: requesting the game menu");
+                }
             }
         }
 
         if let Some(started) = self.pending_open_at {
-            if visible && self.menu_ready {
-                self.open_menu(engine, main);
+            if let Some(main) = main {
+                if visible && self.menu_ready {
+                    self.open_menu(engine, main);
+                } else if started.elapsed() > Duration::from_secs(3) {
+                    self.pending_open_at = None;
+                    logging::warn("panorama: menu did not become ready after gameui_activate");
+                }
             } else if started.elapsed() > Duration::from_secs(3) {
                 self.pending_open_at = None;
-                logging::warn("panorama: menu did not become ready after gameui_activate");
+                logging::warn("panorama: game menu did not appear after gameui_activate");
             }
         }
+
+        let Some(main) = main else {
+            return Vec::new();
+        };
 
         let mut commands = Vec::new();
         if self.menu_ready {
@@ -179,13 +217,19 @@ impl Panorama {
             .get_attribute(hud, self.hud_ready_symbol, "")
             .is_some_and(|value| value == "1");
         if !ready {
+            ingame_ui::set_panorama_hud_available(false);
             self.run_script(engine, hud, hud::CREATE_SCRIPT);
             if !self
                 .get_attribute(hud, self.hud_ready_symbol, "")
                 .is_some_and(|value| value == "1")
             {
+                if !self.hud_warned {
+                    self.hud_warned = true;
+                    logging::warn("panorama: HUD create script did not mark the panel");
+                }
                 return;
             }
+            self.hud_warned = false;
             logging::info("panorama: HUD panels created");
         }
         ingame_ui::set_panorama_hud_available(true);

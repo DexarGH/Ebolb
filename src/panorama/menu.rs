@@ -33,231 +33,290 @@ const HOTKEYS: &[(&str, &str)] = &[
 ];
 
 /// Builds the one-shot script that creates the menu and its initial values.
-pub fn create_script(config: &Config) -> String {
-    let data = menu_data(config);
-    format!(
-        r##"(function(){{
-  var data = {data};
+const CREATE_TEMPLATE: &str = r##"(function(){
+  var data = __DATA__;
   var context = $.GetContextPanel();
   var content = $('#JsMainMenuContent');
   if (!content) return;
-  var root = $('#VibeKillMenuTab');
-  if (!root) {{
-    root = $.CreatePanel('Panel', content, 'VibeKillMenuTab', {{
-      class: 'mainmenu-content__container',
-      useglobalcontext: 'true',
-      style: 'width:100%; height:100%; background-color:#0d0d14f7; flow-children:down;'
-    }});
+  var root = context.FindChildTraverse('VibeKillMenuTab');
+  if (root && !root.FindChildTraverse('VK_Window')) {
+    root.DeleteAsync(0);
+    root = null;
+  }
+  if (!root) {
+    root = $.CreatePanel('Panel', content, 'VibeKillMenuTab', {
+      hittest: true,
+      style: 'width:100%; height:100%; flow-children:none;'
+    });
     root.visible = false;
     root.AddClass('mainmenu-content--hidden');
 
-    var header = $.CreatePanel('Panel', root, 'VK_Header', {{
-      style: 'width:100%; height:64px; flow-children:right; background-color:#17131f; padding-left:24px; padding-right:24px;'
-    }});
-    $.CreatePanel('Label', header, '', {{
-      text: 'VibeKill',
-      style: 'font-size:30px; font-weight:bold; color:#efe9ff; vertical-align:center; letter-spacing:1px;'
-    }});
-    $.CreatePanel('Label', header, '', {{
-      text: 'PANORAMA',
-      style: 'font-size:13px; color:#7f7891; vertical-align:center; margin-left:12px; letter-spacing:2px;'
-    }});
-    var headerSpacer = $.CreatePanel('Panel', header, '', {{ style: 'width:fill-parent-flow(1); height:1px;' }});
-    var close = $.CreatePanel('Button', header, 'VK_Close', {{
-      style: 'width:84px; height:30px; background-color:#241c33; border:1px solid #3a304d; border-radius:15px; vertical-align:center;'
-    }});
-    $.CreatePanel('Label', close, '', {{
-      text: 'Close',
-      style: 'font-size:15px; color:#cfc8dd; horizontal-align:center; vertical-align:center;'
-    }});
-    close.SetPanelEvent('onactivate', function () {{
-      GameInterfaceAPI.ConsoleCommand('gameui_hide');
-    }});
+    $.CreatePanel('Panel', root, 'VK_Dim', {
+      hittest: true,
+      style: 'width:100%; height:100%; background-color:#03030870;'
+    });
 
-    var body = $.CreatePanel('Panel', root, 'VK_Body', {{
+    var win = $.CreatePanel('Panel', root, 'VK_Window', {
+      hittest: true,
+      style: 'width:960px; height:620px; horizontal-align:center; vertical-align:center; flow-children:down;' +
+        'background-color:#090910f2, gradient( linear, 0% 0%, 100% 100%, from( #1a1430eb ), color-stop( 0.52, #0b0a12f5 ), to( #05050bf8 ) );' +
+        'border:1px solid #4a3f6f; border-radius:12px; box-shadow:#000000d9 0px 24px 70px 0px;'
+    });
+
+    var accent = $.CreatePanel('Panel', win, 'VK_Accent', {
+      hittest: false,
+      style: 'width:100%; height:2px; background-color:#00000000, gradient( linear, 0% 0%, 100% 0%, from( #8b5cf600 ), color-stop( 0.5, #b79affff ), to( #5ad1ff00 ) ); opacity:0.85;'
+    });
+
+    var header = $.CreatePanel('Panel', win, 'VK_Header', {
+      style: 'width:100%; height:72px; flow-children:right; padding-left:26px; padding-right:18px;'
+    });
+    var brand = $.CreatePanel('Panel', header, '', {
+      style: 'width:fill-parent-flow(1); height:100%; flow-children:down; vertical-align:center;'
+    });
+    $.CreatePanel('Label', brand, '', {
+      text: 'VIBEKILL',
+      style: 'font-size:26px; font-weight:bold; color:#f4efff; letter-spacing:3px; margin-top:15px;'
+    });
+    $.CreatePanel('Label', brand, '', {
+      text: 'PANORAMA / INTERNAL',
+      style: 'font-size:11px; color:#8c83a6; letter-spacing:2px; margin-top:2px;'
+    });
+    $.CreatePanel('Label', header, '', {
+      text: 'CS2',
+      style: 'font-size:11px; color:#b3a4dd; background-color:#ffffff0a; border:1px solid #ffffff16; border-radius:9px; padding:4px 10px; margin-right:10px; vertical-align:center; letter-spacing:1px;'
+    });
+    var close = $.CreatePanel('Button', header, 'VK_Close', {
+      style: 'width:32px; height:32px; background-color:#ffffff08; border:1px solid #ffffff16; border-radius:8px; vertical-align:center;'
+    });
+    $.CreatePanel('Label', close, '', {
+      text: 'X',
+      style: 'font-size:14px; color:#cfc5e8; horizontal-align:center; vertical-align:center;'
+    });
+    close.SetPanelEvent('onactivate', function () {
+      GameInterfaceAPI.ConsoleCommand('gameui_hide');
+    });
+    close.SetPanelEvent('onmouseover', function () {
+      close.style.backgroundColor = '#ff5a5a22';
+      close.style.borderColor = '#ff8a8a55';
+    });
+    close.SetPanelEvent('onmouseout', function () {
+      close.style.backgroundColor = '#ffffff08';
+      close.style.borderColor = '#ffffff16';
+    });
+
+    var body = $.CreatePanel('Panel', win, 'VK_Body', {
       style: 'width:100%; height:fill-parent-flow(1); flow-children:right;'
-    }});
-    var tabs = $.CreatePanel('Panel', body, 'VK_Tabs', {{
-      style: 'width:220px; height:100%; background-color:#121019; flow-children:down; padding:16px 12px;'
-    }});
-    var content = $.CreatePanel('Panel', body, 'VK_Content', {{
-      style: 'width:fill-parent-flow(1); height:100%; overflow:scroll; flow-children:down; padding:24px 28px;'
-    }});
+    });
+    var tabs = $.CreatePanel('Panel', body, 'VK_Tabs', {
+      style: 'width:206px; height:100%; padding:16px 12px; flow-children:down; background-color:#ffffff05; border-right:1px solid #ffffff0d;'
+    });
+    var pagesRoot = $.CreatePanel('Panel', body, 'VK_Content', {
+      style: 'width:fill-parent-flow(1); height:100%; overflow:scroll; flow-children:down; padding:24px 26px;'
+    });
 
     var tabButtons = [];
+    var tabDots = [];
+    var tabLabels = [];
     var pages = [];
-    var showPage = function (index) {{
-      for (var i = 0; i < pages.length; ++i) {{
+    var activeTab = 0;
+    var showPage = function (index) {
+      activeTab = index;
+      for (var i = 0; i < pages.length; ++i) {
         var active = i === index;
         pages[i].visible = active;
-        tabButtons[i].style.backgroundColor = active ? '#261c3d' : '#00000000';
-        tabButtons[i].style.borderColor = active ? '#6e55aa' : '#2a2438';
-        tabButtons[i].Children()[0].style.color = active ? '#f0ebff' : '#918a9f';
-      }}
-    }};
+        tabButtons[i].style.backgroundColor = active ? '#ffffff0a' : '#00000000';
+        tabButtons[i].style.borderColor = active ? '#8b5cf63d' : '#00000000';
+        tabDots[i].style.backgroundColor = active ? '#b79aff' : '#00000000';
+        tabLabels[i].style.color = active ? '#f1ecff' : '#8c83a6';
+      }
+    };
 
-    var emit = function (key, value) {{
+    var emit = function (key, value) {
       var old = context.GetAttributeString('vk_cmd', '');
       context.SetAttributeString('vk_cmd', old + key + '=' + value + '\n');
-    }};
+    };
 
-    var toggleStyle = function (button, on) {{
-      button.style.backgroundColor = on ? '#342550' : '#221d2e';
-      button.style.borderColor = on ? '#8063c4' : '#3a3248';
-      button.Children()[0].style.color = on ? '#e7ddff' : '#8c859c';
-    }};
+    var toggleStyle = function (button, on) {
+      button.style.backgroundColor = on ? '#8b5cf6b8' : '#ffffff0a';
+      button.style.borderColor = on ? '#c0a9ff' : '#ffffff18';
+      button.Children()[0].style.color = on ? '#0b0716' : '#8c83a6';
+    };
 
-    var fmtNumber = function (value, setting) {{
+    var fmtNumber = function (value, setting) {
       if (setting.decimals === 0) return String(Math.round(value)) + setting.suffix;
       return Number(value).toFixed(setting.decimals) + setting.suffix;
-    }};
+    };
 
-    var addFlag = function (parent, setting) {{
-      var row = $.CreatePanel('Panel', parent, '', {{
-        style: 'width:100%; height:42px; flow-children:right; margin-top:6px; border-top:1px solid #241e32;'
-      }});
-      $.CreatePanel('Label', row, '', {{
+    var addFlag = function (parent, setting) {
+      var row = $.CreatePanel('Panel', parent, '', {
+        style: 'width:100%; height:44px; flow-children:right; margin-top:4px; border-top:1px solid #ffffff0a;'
+      });
+      $.CreatePanel('Label', row, '', {
         text: setting.label,
         style: 'font-size:16px; color:#c9c3d7; vertical-align:center; width:fill-parent-flow(1);'
-      }});
-      var button = $.CreatePanel('Button', row, '', {{
-        style: 'width:72px; height:28px; border:1px solid #3a3248; border-radius:14px; vertical-align:center; horizontal-align:right;'
-      }});
-      $.CreatePanel('Label', button, '', {{
+      });
+      var button = $.CreatePanel('Button', row, '', {
+        style: 'width:70px; height:26px; border:1px solid #ffffff18; border-radius:13px; vertical-align:center; horizontal-align:right;'
+      });
+      $.CreatePanel('Label', button, '', {
         text: setting.value ? 'ON' : 'OFF',
-        style: 'font-size:14px; horizontal-align:center; vertical-align:center;'
-      }});
+        style: 'font-size:13px; font-weight:bold; horizontal-align:center; vertical-align:center;'
+      });
       toggleStyle(button, setting.value);
-      button.SetPanelEvent('onactivate', function () {{
+      button.SetPanelEvent('onactivate', function () {
         setting.value = !setting.value;
         button.Children()[0].text = setting.value ? 'ON' : 'OFF';
         toggleStyle(button, setting.value);
         emit(setting.key, setting.value ? '1' : '0');
-      }});
-    }};
+      });
+    };
 
-    var addChoice = function (parent, setting) {{
-      var row = $.CreatePanel('Panel', parent, '', {{
-        style: 'width:100%; height:42px; flow-children:right; margin-top:6px; border-top:1px solid #241e32;'
-      }});
-      $.CreatePanel('Label', row, '', {{
+    var addChoice = function (parent, setting) {
+      var row = $.CreatePanel('Panel', parent, '', {
+        style: 'width:100%; height:44px; flow-children:right; margin-top:4px; border-top:1px solid #ffffff0a;'
+      });
+      $.CreatePanel('Label', row, '', {
         text: setting.label,
         style: 'font-size:16px; color:#c9c3d7; vertical-align:center; width:fill-parent-flow(1);'
-      }});
+      });
       var selected = 0;
-      for (var i = 0; i < setting.options.length; ++i) {{
-        if (setting.options[i].value === setting.value) {{ selected = i; break; }}
-      }}
-      var button = $.CreatePanel('Button', row, '', {{
-        style: 'width:210px; height:28px; background-color:#221d2e; border:1px solid #3a3248; border-radius:7px; vertical-align:center;'
-      }});
-      $.CreatePanel('Label', button, '', {{
+      for (var i = 0; i < setting.options.length; ++i) {
+        if (setting.options[i].value === setting.value) { selected = i; break; }
+      }
+      var button = $.CreatePanel('Button', row, '', {
+        style: 'width:210px; height:28px; background-color:#ffffff0a; border:1px solid #ffffff16; border-radius:7px; vertical-align:center;'
+      });
+      $.CreatePanel('Label', button, '', {
         text: setting.options[selected].label,
         style: 'font-size:14px; color:#d7d0e6; horizontal-align:center; vertical-align:center;'
-      }});
-      button.SetPanelEvent('onactivate', function () {{
+      });
+      button.SetPanelEvent('onactivate', function () {
         selected = (selected + 1) % setting.options.length;
         setting.value = setting.options[selected].value;
         button.Children()[0].text = setting.options[selected].label;
         emit(setting.key, setting.value);
-      }});
-    }};
+      });
+    };
 
-    var addNumber = function (parent, setting) {{
-      var row = $.CreatePanel('Panel', parent, '', {{
-        style: 'width:100%; height:46px; flow-children:right; margin-top:6px; border-top:1px solid #241e32;'
-      }});
-      $.CreatePanel('Label', row, '', {{
+    var addNumber = function (parent, setting) {
+      var row = $.CreatePanel('Panel', parent, '', {
+        style: 'width:100%; height:48px; flow-children:right; margin-top:4px; border-top:1px solid #ffffff0a;'
+      });
+      $.CreatePanel('Label', row, '', {
         text: setting.label,
         style: 'font-size:16px; color:#c9c3d7; vertical-align:center; width:fill-parent-flow(1);'
-      }});
-      var wrap = $.CreatePanel('Panel', row, '', {{
+      });
+      var wrap = $.CreatePanel('Panel', row, '', {
         style: 'width:330px; height:30px; flow-children:right; vertical-align:center;'
-      }});
-      var slider = $.CreatePanel('Slider', wrap, '', {{
+      });
+      var slider = $.CreatePanel('Slider', wrap, '', {
         class: 'HorizontalSlider',
         direction: 'horizontal',
         style: 'width:220px; vertical-align:center;'
-      }});
+      });
       slider.min = setting.min;
       slider.max = setting.max;
       slider.increment = setting.step;
       slider.value = setting.value;
-      var valueLabel = $.CreatePanel('Label', wrap, '', {{
+      var valueLabel = $.CreatePanel('Label', wrap, '', {
         text: fmtNumber(setting.value, setting),
         style: 'width:92px; text-align:right; font-size:15px; color:#d4cde2; vertical-align:center;'
-      }});
-      slider.SetPanelEvent('onvaluechanged', function () {{
+      });
+      slider.SetPanelEvent('onvaluechanged', function () {
         var value = Math.round(slider.value / setting.step) * setting.step;
         valueLabel.text = fmtNumber(value, setting);
         emit(setting.key, setting.decimals === 0 ? String(Math.round(value)) : value.toFixed(setting.decimals));
-      }});
-    }};
+      });
+    };
 
-    data.forEach(function (tab, tabIndex) {{
-      var button = $.CreatePanel('Button', tabs, 'VK_Tab_' + tab.id, {{
-        style: 'width:100%; height:44px; background-color:#00000000; border:1px solid #2a2438; border-radius:8px; margin-bottom:8px;'
-      }});
-      $.CreatePanel('Label', button, '', {{
+    data.forEach(function (tab, tabIndex) {
+      var button = $.CreatePanel('Button', tabs, 'VK_Tab_' + tab.id, {
+        style: 'width:100%; height:46px; background-color:#00000000; border:1px solid #00000000; border-radius:8px; margin-bottom:6px; flow-children:right;'
+      });
+      var dot = $.CreatePanel('Panel', button, '', {
+        hittest: false,
+        style: 'width:3px; height:18px; border-radius:2px; background-color:#00000000; vertical-align:center; margin-left:10px;'
+      });
+      var label = $.CreatePanel('Label', button, '', {
         text: tab.label,
-        style: 'font-size:17px; color:#918a9f; horizontal-align:center; vertical-align:center;'
-      }});
-      button.SetPanelEvent('onactivate', function () {{ showPage(tabIndex); }});
+        style: 'font-size:16px; color:#8c83a6; vertical-align:center; margin-left:10px;'
+      });
+      button.SetPanelEvent('onactivate', function () { showPage(tabIndex); });
+      button.SetPanelEvent('onmouseover', function () {
+        if (activeTab !== tabIndex) button.style.backgroundColor = '#ffffff06';
+      });
+      button.SetPanelEvent('onmouseout', function () {
+        if (activeTab !== tabIndex) button.style.backgroundColor = '#00000000';
+      });
       tabButtons.push(button);
+      tabDots.push(dot);
+      tabLabels.push(label);
 
-      var page = $.CreatePanel('Panel', content, 'VK_Page_' + tab.id, {{
+      var page = $.CreatePanel('Panel', pagesRoot, 'VK_Page_' + tab.id, {
         style: 'width:100%; height:fit-children; flow-children:down;'
-      }});
-      $.CreatePanel('Label', page, '', {{
+      });
+      $.CreatePanel('Label', page, '', {
         text: tab.label,
-        style: 'font-size:30px; font-weight:bold; color:#efe9ff; margin-bottom:18px;'
-      }});
-      tab.modules.forEach(function (module) {{
-        var card = $.CreatePanel('Panel', page, '', {{
-          style: 'width:100%; height:fit-children; background-color:#16131e; border:1px solid #2a2438; border-radius:12px; flow-children:down; padding:14px 16px; margin-bottom:12px;'
-        }});
-        var top = $.CreatePanel('Panel', card, '', {{
+        style: 'font-size:28px; font-weight:bold; color:#f4efff; letter-spacing:1px; margin-bottom:14px;'
+      });
+      tab.modules.forEach(function (module) {
+        var card = $.CreatePanel('Panel', page, '', {
+          style: 'width:100%; height:fit-children; background-color:#ffffff06; border:1px solid #ffffff10; border-radius:10px; flow-children:down; padding:15px 17px; margin-bottom:12px; box-shadow: inset #ffffff08 0px 0px 1px 0px;'
+        });
+        var top = $.CreatePanel('Panel', card, '', {
           style: 'width:100%; height:34px; flow-children:right;'
-        }});
-        $.CreatePanel('Label', top, '', {{
+        });
+        $.CreatePanel('Label', top, '', {
           text: module.name,
-          style: 'font-size:20px; font-weight:bold; color:#f1ecff; vertical-align:center;'
-        }});
-        $.CreatePanel('Label', top, '', {{
+          style: 'font-size:19px; font-weight:bold; color:#f1ecff; vertical-align:center;'
+        });
+        $.CreatePanel('Label', top, '', {
           text: module.desc,
-          style: 'font-size:13px; color:#80798e; vertical-align:center; margin-left:12px;'
-        }});
-        $.CreatePanel('Panel', top, '', {{ style: 'width:fill-parent-flow(1); height:1px;' }});
-        var toggle = $.CreatePanel('Button', top, '', {{
-          style: 'width:72px; height:28px; border:1px solid #3a3248; border-radius:14px; vertical-align:center; horizontal-align:right;'
-        }});
-        $.CreatePanel('Label', toggle, '', {{
+          style: 'font-size:12px; color:#7f7794; vertical-align:center; margin-left:12px;'
+        });
+        $.CreatePanel('Panel', top, '', { style: 'width:fill-parent-flow(1); height:1px;' });
+        var toggle = $.CreatePanel('Button', top, '', {
+          style: 'width:70px; height:26px; border:1px solid #ffffff18; border-radius:13px; vertical-align:center; horizontal-align:right;'
+        });
+        $.CreatePanel('Label', toggle, '', {
           text: module.on ? 'ON' : 'OFF',
-          style: 'font-size:14px; horizontal-align:center; vertical-align:center;'
-        }});
+          style: 'font-size:13px; font-weight:bold; horizontal-align:center; vertical-align:center;'
+        });
         toggleStyle(toggle, module.on);
-        toggle.SetPanelEvent('onactivate', function () {{
+        toggle.SetPanelEvent('onactivate', function () {
           module.on = !module.on;
           toggle.Children()[0].text = module.on ? 'ON' : 'OFF';
           toggleStyle(toggle, module.on);
           emit(module.key, module.on ? '1' : '0');
-        }});
+        });
 
-        module.settings.forEach(function (setting) {{
+        module.settings.forEach(function (setting) {
           if (setting.kind === 'flag') addFlag(card, setting);
           else if (setting.kind === 'choice') addChoice(card, setting);
           else addNumber(card, setting);
-        }});
-      }});
+        });
+      });
       pages.push(page);
-    }});
+    });
 
     showPage(0);
-  }}
+
+    var pulseT = 0;
+    var pulse = function () {
+      if (!accent.IsValid || !accent.IsValid()) return;
+      pulseT += 0.08;
+      accent.style.opacity = 0.55 + 0.4 * Math.sin(pulseT);
+      $.Schedule(0.08, pulse);
+    };
+    pulse();
+  }
   context.SetAttributeString('vk_ready', '1');
-}})();"##,
-        data = data
-    )
+})();"##;
+
+pub fn create_script(config: &Config) -> String {
+    let data = menu_data(config);
+    CREATE_TEMPLATE.replace("__DATA__", &data)
 }
 
 fn menu_data(config: &Config) -> String {
