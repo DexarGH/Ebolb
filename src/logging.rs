@@ -52,7 +52,7 @@ fn max_level() -> Level {
         std::env::var("VIBEKILL_LOG")
             .ok()
             .and_then(|value| Level::parse(&value))
-            .unwrap_or(Level::Info)
+            .unwrap_or(Level::Debug)
     })
 }
 
