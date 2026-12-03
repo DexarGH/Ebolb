@@ -134,9 +134,9 @@ impl Game<'_> {
         // treated as ordinary guns, which still only changes view angles.
         let weapon_class = match self.weapon_item_index(local_pawn, aim) {
             Some(index) if index > 0 => WeaponClass::from_index(index),
-            // A failed weapon read must not disable aiming (the item chain is
-            // optional); treat it as an ordinary rifle instead of Unknown.
-            _ => WeaponClass::Rifle,
+            // A failed weapon read means we could not identify the weapon; treat
+            // it as Unknown so it is filtered out rather than silently allowed.
+            _ => WeaponClass::Unknown,
         };
         if weapon_class.disallowed() {
             state.reset();

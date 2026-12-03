@@ -133,8 +133,7 @@ impl Game<'_> {
         let weapon_index = self.weapon_item_index(local_pawn, aim);
         let weapon_class = weapon_index
             .map(WeaponClass::from_index)
-            // A failed weapon read must not disable RCS; treat as a rifle.
-            .unwrap_or(WeaponClass::Rifle);
+            .unwrap_or(WeaponClass::Unknown);
         logging::debug(format!(
             "rcs: weapon_index={:?} class={:?}",
             weapon_index, weapon_class
