@@ -137,10 +137,14 @@ impl Game<'_> {
             .read_field::<i32>(local_pawn, aim.shots_fired)
             .unwrap_or(0)
             .max(0);
+        // Deadlocked reads the raw aim punch here (the mouse path converts
+        // it to view angles through the sensitivity). The *2 factor only
+        // applies when writing view angles directly, which the aimbot does;
+        // RCS compensates the punch delta, so it stays in punch space.
         let punch = if weapon_class == WeaponClass::Sniper {
             Vec2::ZERO
         } else {
-            self.aim_punch(local_pawn, aim) * 2.0
+            self.aim_punch(local_pawn, aim)
         };
         // A momentarily empty punch after the first shot is a stale read, not
         // the recoil disappearing; keep the previous sample so the correction
@@ -165,8 +169,12 @@ impl Game<'_> {
         }
 
         let smooth = settings.smooth.clamp(1.0, 20.0);
+        // Deadlocked's mouse path turns the punch delta into a view-angle
+        // correction with a negated pitch: `mouse_angle.y =
+        // -(aim_punch.x - previous.x)`. Reproduce that sign here so the RCS
+        // compensates recoil instead of amplifying it.
         let target = Vec2::new(
-            delta.x * settings.strength_pitch.clamp(0.0, 1.0),
+            -delta.x * settings.strength_pitch.clamp(0.0, 1.0),
             delta.y * settings.strength_yaw.clamp(0.0, 1.0),
         ) / smooth;
         // Small deltas still run through the controller: whatever the previous
