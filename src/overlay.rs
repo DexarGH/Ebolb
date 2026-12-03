@@ -16,6 +16,10 @@
 
 use std::sync::Mutex;
 
+/// Global debug text published by the runtime. The overlay renders it as a
+/// small HUD in the top-left corner.
+pub static DEBUG_TEXT: Mutex<String> = Mutex::new(String::new());
+
 use crate::features::Frame;
 use crate::ui::font;
 

@@ -219,19 +219,20 @@ impl Shared {
         // sense on the game thread. The polling tick must not reset them (it
         // would wipe the RCS smoothing history) and must not clear the fire
         // flag between game ticks.
-        if game_thread {
+        let rcs_wrote = if game_thread {
             // Recoil control writes the same angle fields as the aimbot, so it
             // only runs while the aimbot is idle.
-            if settings.rcs.enabled {
+            let rcs_wrote = if settings.rcs.enabled {
                 if aim_wrote && settings.rcs.only_when_aimbot_inactive {
                     logging::debug("rcs: skipped (aimbot wrote this tick)");
                 }
                 unsafe {
-                    game.rcs(&settings.rcs, &snapshot, aim_wrote, &mut self.rcs);
+                    game.rcs(&settings.rcs, &snapshot, aim_wrote, &mut self.rcs)
                 }
             } else {
                 self.rcs.reset();
-            }
+                false
+            };
 
             // Triggerbot only publishes the fire flag; the CreateMove hook
             // turns it into `IN_ATTACK` on the game thread.
@@ -278,7 +279,10 @@ impl Shared {
                 false
             };
             triggerbot::set_fire(fire);
-        }
+            rcs_wrote
+        } else {
+            false
+        };
 
         // Both glows are engine state, not draw commands: write them every
         // tick for the current targets. They are different effects, though:
@@ -306,6 +310,44 @@ impl Shared {
         unsafe {
             game.apply_outline_glow(&outline, &mut self.outline_glow_applied);
             game.apply_model_glow(&model, &mut self.model_glow_applied);
+        }
+
+        // Publish a small debug HUD for diagnosing aimbot/RCS.
+        let local_pos = snapshot
+            .players
+            .iter()
+            .find(|p| p.is_local)
+            .and_then(|p| p.position)
+            .map(|p| format!("{:.0},{:.0},{:.0}", p.x, p.y, p.z))
+            .unwrap_or_else(|| "n/a".to_string());
+        let enemies = snapshot
+            .players
+            .iter()
+            .filter(|p| !p.is_local && p.team != snapshot.local_team.unwrap_or(0))
+            .count();
+        let weapon_idx = snapshot
+            .local_pawn
+            .and_then(|pawn| unsafe { game.weapon_item_index(pawn, self.offsets.aim.as_ref()?) })
+            .map(|i| i.to_string())
+            .unwrap_or_else(|| "none".to_string());
+        let aim_target = self
+            .aimbot
+            .target
+            .map(|e| format!("{:#x}", e))
+            .unwrap_or_else(|| "none".to_string());
+        let debug_text = format!(
+            "pos: {}\ntick: {}\nweapon: {}\nenemies: {}\naimbot: {} (wrote: {}) target: {}\nrcs: wrote: {}",
+            local_pos,
+            self.ticks,
+            weapon_idx,
+            enemies,
+            if aim_active { "ON" } else { "OFF" },
+            aim_wrote,
+            aim_target,
+            rcs_wrote,
+        );
+        if let Ok(mut guard) = crate::overlay::DEBUG_TEXT.lock() {
+            *guard = debug_text;
         }
 
         self.renderer.render(&self.frame);

@@ -22,11 +22,13 @@ const MAX_BONES: u8 = 96;
 #[derive(Clone, Debug, Default)]
 pub struct AimbotState {
     step: Vec2,
+    pub target: Option<usize>,
 }
 
 impl AimbotState {
     pub fn reset(&mut self) {
         self.step = Vec2::ZERO;
+        self.target = None;
     }
 }
 
@@ -149,6 +151,7 @@ impl Game<'_> {
             self.aim_punch(local_pawn, aim) * 2.0
         };
 
+        state.target = None;
         let prediction_time = settings.prediction_time.clamp(0.0, 0.25);
         let mut best: Option<(Vec2, f32, f32)> = None;
         // Only consider teammates when the user explicitly enabled it. Do not
@@ -237,6 +240,7 @@ impl Game<'_> {
                 };
                 if better {
                     best = Some((target_angle, fov, distance));
+                    state.target = Some(player.entity);
                 }
             }
         }

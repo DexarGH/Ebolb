@@ -85,9 +85,23 @@ fn run() {
                 return;
             }
         }
-        let commands = current_draw_list()
+        let mut commands = current_draw_list()
             .map(|list| list.commands)
             .unwrap_or_default();
+
+        // Render the runtime's debug HUD, if any.
+        if let Ok(guard) = crate::overlay::DEBUG_TEXT.lock() {
+            if !guard.is_empty() {
+                for (i, line) in guard.lines().enumerate() {
+                    commands.push(DrawCommand::Text {
+                        x: 10.0,
+                        y: 10.0 + i as f32 * 16.0,
+                        text: line.to_string(),
+                        color: [255, 255, 255, 255],
+                    });
+                }
+            }
+        }
 
         if commands.is_empty() {
             if mapped {
