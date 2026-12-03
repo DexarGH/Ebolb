@@ -133,7 +133,7 @@ impl Game<'_> {
         let weapon_index = self.weapon_item_index(local_pawn, aim);
         let weapon_class = weapon_index
             .map(WeaponClass::from_index)
-            .unwrap_or(WeaponClass::Other);
+            .unwrap_or(WeaponClass::Unknown);
         logging::debug(format!(
             "rcs: weapon_index={:?} class={:?}",
             weapon_index, weapon_class
@@ -142,7 +142,14 @@ impl Game<'_> {
         // must not disable RCS. Only pistols are skipped by request; knives and
         // grenades read as 0/unknown in practice, so they are not filtered by
         // (possibly wrong) indices.
-        if matches!(weapon_class, WeaponClass::Pistol) {
+        if matches!(
+            weapon_class,
+            WeaponClass::Unknown
+                | WeaponClass::Knife
+                | WeaponClass::Grenade
+                | WeaponClass::Pistol
+                | WeaponClass::Shotgun
+        ) {
             logging::debug(format!("rcs: disallowed weapon class {:?}", weapon_class));
             state.reset();
             return false;

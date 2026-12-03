@@ -33,22 +33,30 @@ impl AimbotState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WeaponClass {
     Unknown,
-    Pistol,
     Knife,
-    Grenade,
+    Pistol,
+    Smg,
+    Heavy,
+    Shotgun,
+    Rifle,
     Sniper,
-    Other,
+    Grenade,
+    Utility,
 }
 
 impl WeaponClass {
     pub(crate) fn from_index(index: i32) -> Self {
         match index {
             1 | 2 | 3 | 4 | 30 | 32 | 36 | 61 | 63 | 64 => Self::Pistol,
+            17 | 19 | 23 | 24 | 26 | 33 | 34 => Self::Smg,
+            25 | 27 | 29 | 35 => Self::Shotgun,
+            14 | 28 => Self::Heavy,
+            7 | 8 | 10 | 13 | 16 | 39 | 60 => Self::Rifle,
             9 | 11 | 38 | 40 => Self::Sniper,
-            42 | 59 | 500..=526 => Self::Knife,
+            41 | 42 | 59 | 500..=526 => Self::Knife,
             43..=48 => Self::Grenade,
-            index if index <= 0 => Self::Unknown,
-            _ => Self::Other,
+            31 | 49 | 57 => Self::Utility,
+            _ => Self::Unknown,
         }
     }
 
@@ -126,7 +134,7 @@ impl Game<'_> {
         // treated as ordinary guns, which still only changes view angles.
         let weapon_class = match self.weapon_item_index(local_pawn, aim) {
             Some(index) if index > 0 => WeaponClass::from_index(index),
-            _ => WeaponClass::Other,
+            _ => WeaponClass::Unknown,
         };
         if weapon_class.disallowed() {
             state.reset();
@@ -460,7 +468,7 @@ mod tests {
     fn classifies_weapon_indices() {
         assert_eq!(WeaponClass::from_index(-1), WeaponClass::Unknown);
         assert_eq!(WeaponClass::from_index(0), WeaponClass::Unknown);
-        assert_eq!(WeaponClass::from_index(7), WeaponClass::Other);
+        assert_eq!(WeaponClass::from_index(7), WeaponClass::Rifle);
         assert_eq!(WeaponClass::from_index(9), WeaponClass::Sniper);
         assert_eq!(WeaponClass::from_index(42), WeaponClass::Knife);
         assert_eq!(WeaponClass::from_index(500), WeaponClass::Knife);
@@ -474,6 +482,6 @@ mod tests {
         assert!(WeaponClass::Knife.disallowed());
         assert!(WeaponClass::Grenade.disallowed());
         assert!(!WeaponClass::Sniper.disallowed());
-        assert!(!WeaponClass::Other.disallowed());
+        assert!(!WeaponClass::Rifle.disallowed());
     }
 }
