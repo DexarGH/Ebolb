@@ -428,7 +428,6 @@ pub struct TriggerbotSettings {
     pub mode: AimKeyMode,
     pub hotkey: AimHotkey,
     pub target_friendlies: bool,
-    pub visibility_check: bool,
     pub flash_check: bool,
     pub scope_check: bool,
     pub velocity_check: bool,
@@ -448,7 +447,6 @@ impl Default for TriggerbotSettings {
             mode: AimKeyMode::Hold,
             hotkey: AimHotkey::None,
             target_friendlies: false,
-            visibility_check: true,
             flash_check: true,
             scope_check: true,
             velocity_check: true,
@@ -472,11 +470,6 @@ impl TriggerbotSettings {
             output,
             "triggerbot.target_friendlies = {}",
             self.target_friendlies
-        );
-        let _ = writeln!(
-            output,
-            "triggerbot.visibility_check = {}",
-            self.visibility_check
         );
         let _ = writeln!(output, "triggerbot.flash_check = {}", self.flash_check);
         let _ = writeln!(output, "triggerbot.scope_check = {}", self.scope_check);
@@ -510,7 +503,6 @@ impl TriggerbotSettings {
                 }
             }
             "target_friendlies" => self.target_friendlies = parse_bool(value),
-            "visibility_check" => self.visibility_check = parse_bool(value),
             "flash_check" => self.flash_check = parse_bool(value),
             "scope_check" => self.scope_check = parse_bool(value),
             "velocity_check" => self.velocity_check = parse_bool(value),

@@ -487,30 +487,6 @@ impl Game<'_> {
         fov <= head_radius_fov
     }
 
-    unsafe fn trigger_visible(
-        &self,
-        local_pawn: usize,
-        target: usize,
-        world: &Snapshot,
-        aim: &AimOffsets,
-    ) -> bool {
-        let Some(bvh) = self.collision_bvh.as_deref() else {
-            return self.is_spotted(target, aim);
-        };
-        let Some(eye) = self.eye_position(local_pawn, world, aim) else {
-            return false;
-        };
-        let point = self
-            .bone_position(target, HEAD_BONE, aim)
-            .or_else(|| world.players.iter().find(|p| p.entity == target).and_then(|p| p.position));
-        let Some(point) = point else {
-            return false;
-        };
-        let from = glam::Vec3::new(eye.x, eye.y, eye.z);
-        let to = glam::Vec3::new(point.x, point.y, point.z);
-        bvh.has_line_of_sight(from, to)
-    }
-
 }
 
 fn sample_delay(min_ms: u64, max_ms: u64) -> Duration {

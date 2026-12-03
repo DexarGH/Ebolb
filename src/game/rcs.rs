@@ -134,10 +134,9 @@ impl Game<'_> {
             .weapon_item_index(local_pawn, aim)
             .map(WeaponClass::from_index)
             .unwrap_or(WeaponClass::Other);
-        if matches!(
-            weapon_class,
-            WeaponClass::Unknown | WeaponClass::Knife | WeaponClass::Grenade
-        ) {
+        // A failed weapon-item read is common (the item chain is optional) and
+        // must not disable RCS; only actual knives/grenades are skipped.
+        if matches!(weapon_class, WeaponClass::Knife | WeaponClass::Grenade) {
             logging::debug(format!("rcs: disallowed weapon class {:?}", weapon_class));
             state.reset();
             return false;

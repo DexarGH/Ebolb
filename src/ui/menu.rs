@@ -70,7 +70,6 @@ enum Target {
     TriggerbotFlashCheck,
     TriggerbotScopeCheck,
     TriggerbotVelocityCheck,
-    TriggerbotVisibility,
     TriggerbotDelayMin,
     TriggerbotDelayMax,
     TriggerbotShotDuration,
@@ -140,7 +139,6 @@ impl Target {
             Target::TriggerbotFlashCheck => Some(config.triggerbot.flash_check),
             Target::TriggerbotScopeCheck => Some(config.triggerbot.scope_check),
             Target::TriggerbotVelocityCheck => Some(config.triggerbot.velocity_check),
-            Target::TriggerbotVisibility => Some(config.triggerbot.visibility_check),
             Target::RcsEnabled => Some(config.rcs.enabled),
             Target::AimbotFov
             | Target::AimbotSmooth
@@ -191,7 +189,6 @@ impl Target {
             Target::TriggerbotFlashCheck => config.triggerbot.flash_check = value,
             Target::TriggerbotScopeCheck => config.triggerbot.scope_check = value,
             Target::TriggerbotVelocityCheck => config.triggerbot.velocity_check = value,
-            Target::TriggerbotVisibility => config.triggerbot.visibility_check = value,
             Target::RcsEnabled => config.rcs.enabled = value,
             Target::AimbotFov
             | Target::AimbotSmooth
@@ -2047,11 +2044,6 @@ fn build_modules() -> (Vec<String>, Vec<Vec<Module>>) {
                 label: "Velocity Check",
                 kind: SettingKind::Flag,
                 target: Target::TriggerbotVelocityCheck,
-            },
-            Setting {
-                label: "Wall Check",
-                kind: SettingKind::Flag,
-                target: Target::TriggerbotVisibility,
             },
             Setting {
                 label: "Delay Min",
