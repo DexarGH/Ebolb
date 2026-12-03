@@ -208,13 +208,12 @@ impl Shared {
             self.aimbot_hotkey_active = false;
         }
 
-        if aim_active {
-            unsafe {
-                game.aimbot(aim, &snapshot, &mut self.aimbot);
-            }
+        let aim_wrote = if aim_active {
+            unsafe { game.aimbot(aim, &snapshot, &mut self.aimbot) }
         } else {
             self.aimbot.reset();
-        }
+            false
+        };
 
         // Recoil control and the triggerbot both touch state that only makes
         // sense on the game thread. The polling tick must not reset them (it
@@ -225,7 +224,7 @@ impl Shared {
             // only runs while the aimbot is idle.
             if settings.rcs.enabled {
                 unsafe {
-                    game.rcs(&settings.rcs, &snapshot, aim_active, &mut self.rcs);
+                    game.rcs(&settings.rcs, &snapshot, aim_wrote, &mut self.rcs);
                 }
             } else {
                 self.rcs.reset();

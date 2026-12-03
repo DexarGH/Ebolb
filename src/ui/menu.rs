@@ -499,6 +499,8 @@ pub struct Menu {
     open_choice: Option<String>,
     /// True while waiting for the user to press a key/mouse button for the aimbot bind.
     binding_hotkey: bool,
+    /// Which target's hotkey is currently being bound.
+    binding_target: Option<Target>,
 }
 
 impl Menu {
@@ -534,6 +536,7 @@ impl Menu {
             closed_panel: None,
             open_choice: None,
             binding_hotkey: false,
+            binding_target: None,
         }
     }
 
@@ -557,6 +560,7 @@ impl Menu {
 
     pub fn cancel_binding_hotkey(&mut self) {
         self.binding_hotkey = false;
+        self.binding_target = None;
     }
 
     pub fn handle_event(&mut self, event: super::x11::InputEvent) -> Option<(i32, i32)> {
@@ -661,9 +665,14 @@ impl Menu {
         self.widgets.clear();
         self.next_id = 1;
         if let Some(hotkey) = super::take_bound_hotkey() {
-            self.config.aimbot.hotkey = hotkey;
+            if let Some(target) = self.binding_target {
+                target.set_aim_hotkey(&mut self.config, hotkey);
+            } else {
+                self.config.aimbot.hotkey = hotkey;
+            }
             self.changed = true;
             self.binding_hotkey = false;
+            self.binding_target = None;
         }
 
         let now = Instant::now();
@@ -980,6 +989,7 @@ impl Menu {
             self.open_choice = None;
         }
         self.binding_hotkey = false;
+        self.binding_target = None;
     }
 
     /// Draws one detached settings panel into its own window.
@@ -1406,6 +1416,7 @@ impl Menu {
                         .clicked
                     {
                         self.binding_hotkey = true;
+                        self.binding_target = Some(setting.target);
                         crate::logging::info("menu: bind box clicked");
                     }
                     if !hotkey.is_none() {
@@ -1436,6 +1447,7 @@ impl Menu {
                             setting.target.set_aim_hotkey(&mut self.config, AimHotkey::None);
                             self.changed = true;
                             self.binding_hotkey = false;
+                            self.binding_target = None;
                         }
                     }
                     by += setting_height(setting.kind);

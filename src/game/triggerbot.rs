@@ -289,10 +289,6 @@ impl Game<'_> {
             state.reset();
             return false;
         }
-        if settings.visibility_check && !self.trigger_visible(local_pawn, target, world, aim) {
-            state.reset();
-            return false;
-        }
 
         if state.target.is_some_and(|previous| previous != target) {
             state.reset();
@@ -377,7 +373,44 @@ impl Game<'_> {
         if index <= 0 {
             return None;
         }
-        self.entity_from_handle(index as u32)
+        // `m_iIDEntIndex` is an entity index, not a handle: resolve it through
+        // the entity chunks directly instead of the handle validation path.
+        self.entity_from_index(index)
+    }
+
+    unsafe fn entity_from_index(&self, index: i32) -> Option<usize> {
+        if index <= 0 {
+            return None;
+        }
+        let index = index as usize;
+        let chunk_index = index / crate::cs2::IDENTITIES_PER_CHUNK;
+        if chunk_index >= crate::cs2::ENTITY_CHUNKS {
+            return None;
+        }
+        let list = self.entity_list()?;
+        let readable = platform::readable_ranges();
+        if !platform::contains_readable(
+            &readable,
+            list,
+            crate::cs2::ENTITY_CHUNKS * std::mem::size_of::<usize>(),
+        ) {
+            return None;
+        }
+        let chunk = platform::read::<usize>(list + chunk_index * std::mem::size_of::<usize>())?;
+        if !platform::contains_readable(
+            &readable,
+            chunk,
+            crate::cs2::IDENTITIES_PER_CHUNK * crate::cs2::ENTITY_IDENTITY_SIZE,
+        ) {
+            return None;
+        }
+        let identity =
+            chunk + (index % crate::cs2::IDENTITIES_PER_CHUNK) * crate::cs2::ENTITY_IDENTITY_SIZE;
+        let entity = platform::read_ptr(identity + crate::cs2::IDENTITY_ENTITY)?;
+        if !platform::contains_readable(&readable, entity, 1) {
+            return None;
+        }
+        Some(entity)
     }
 
     unsafe fn trigger_target_valid(
