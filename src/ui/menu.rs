@@ -29,18 +29,18 @@ const GAP: i32 = 12;
 const CARD_H: i32 = 104;
 const COLS: usize = 3;
 pub const DETACHED_W: i32 = 288;
-pub const PANEL_RADIUS: i32 = 12;
-pub const RADIUS: i32 = 14;
+pub const PANEL_RADIUS: i32 = 4;
+pub const RADIUS: i32 = 4;
 const SWITCH_W: i32 = 38;
 const SWITCH_H: i32 = 20;
 
 /// Card background while a module is on: a quiet tint, not a solid accent fill.
-const CARD_ON: [u8; 3] = [31, 26, 47];
-const CARD_ON_BORDER: [u8; 3] = [88, 62, 130];
-const TAB_ON: [u8; 3] = [42, 32, 62];
-const PANEL_BG: [u8; 3] = [17, 17, 25];
-const PANEL_HEADER: [u8; 3] = [36, 28, 54];
-const HINT: [u8; 3] = [92, 97, 112];
+const CARD_ON: [u8; 3] = [16, 34, 47];
+const CARD_ON_BORDER: [u8; 3] = [50, 129, 172];
+const TAB_ON: [u8; 3] = [13, 53, 74];
+const PANEL_BG: [u8; 3] = [16, 25, 34];
+const PANEL_HEADER: [u8; 3] = [20, 32, 43];
+const HINT: [u8; 3] = [110, 120, 130];
 
 /// Which real config value a control edits.
 #[derive(Clone, Copy)]
@@ -725,19 +725,19 @@ impl Menu {
 
         // Brand.
         let brand_y = text_y(0, HEADER_H);
-        canvas.rect_filled(PAD, brand_y + 5, 8, 8, 4, ACCENT);
-        canvas.text(PAD + 16, brand_y, "VOID.RS", TEXT);
-        let badge_x = PAD + 16 + font::text_width("VOID.RS") as i32 + 10;
-        canvas.rect(badge_x, (HEADER_H - 18) / 2, 64, 18, 5, SURFACE, BORDER);
+        canvas.rect_filled(PAD, brand_y + 4, 3, 12, 1, ACCENT);
+        canvas.text(PAD + 12, brand_y, "VIBEKILL", TEXT);
+        let badge_x = PAD + 12 + font::text_width("VIBEKILL") as i32 + 10;
+        canvas.rect(badge_x, (HEADER_H - 18) / 2, 44, 18, 3, SURFACE, BORDER);
         canvas.text(
-            badge_x + 7,
+            badge_x + 9,
             text_y((HEADER_H - 18) / 2, 18),
-            "imgui-rs",
-            MUTED,
+            "CS2",
+            ACCENT,
         );
 
         // Tabs.
-        let mut tab_x = badge_x + 64 + 14;
+        let mut tab_x = badge_x + 44 + 14;
         for index in 0..self.tabs.len() {
             let name = self.tabs[index].clone();
             let width = font::text_width(&name) as i32 + 26;
@@ -746,19 +746,16 @@ impl Menu {
             let active = self.active_tab == index;
             let hovered = self.hovered(tab_x, tab_y, width, tab_h);
             if active {
-                canvas.rect_filled(tab_x, tab_y, width, tab_h, 7, TAB_ON);
+                canvas.rect(tab_x, tab_y, width, tab_h, 3, TAB_ON, CARD_ON_BORDER);
             } else if hovered {
-                canvas.rect_filled(tab_x, tab_y, width, tab_h, 7, SURFACE_HOVER);
+                canvas.rect_filled(tab_x, tab_y, width, tab_h, 3, SURFACE_HOVER);
             }
             canvas.text(
                 tab_x + 13,
                 text_y(tab_y, tab_h),
                 &name,
-                if active { TEXT } else { MUTED },
+                if active { ACCENT } else { MUTED },
             );
-            if active {
-                canvas.rect_filled(tab_x + 13, tab_y + tab_h - 3, width - 26, 2, 1, ACCENT);
-            }
             if self.button_at(tab_x, tab_y, width, tab_h) && !active {
                 self.active_tab = index;
                 self.content_t = 0.0;
@@ -771,7 +768,7 @@ impl Menu {
         let ins_h = 26;
         let ins_x = WIDTH as i32 - PAD - ins_w;
         let ins_y = (HEADER_H - ins_h) / 2;
-        canvas.rect(ins_x, ins_y, ins_w, ins_h, 6, SURFACE, BORDER);
+        canvas.rect(ins_x, ins_y, ins_w, ins_h, 3, SURFACE, BORDER);
         canvas.text(
             ins_x + (ins_w - font::text_width("INS") as i32) / 2,
             text_y(ins_y, ins_h),
@@ -845,7 +842,7 @@ impl Menu {
                 fill = lerp(fill, SURFACE_HOVER, 0.35);
             }
             let border = lerp(BORDER, CARD_ON_BORDER, anim);
-            canvas.rect(cx, cy, card_w, CARD_H, 12, fade(fill), fade(border));
+            canvas.rect(cx, cy, card_w, CARD_H, 3, fade(fill), fade(border));
 
             let text_w = card_w - 32 - SWITCH_W - 10;
             canvas.text_fit(cx + 16, cy + 18, text_w, module.name, fade(TEXT));
@@ -880,7 +877,7 @@ impl Menu {
                 switch_y,
                 SWITCH_W,
                 SWITCH_H,
-                SWITCH_H / 2,
+                2,
                 fade(lerp(SURFACE_HOVER, ACCENT, anim)),
             );
             let travel = SWITCH_W - 6 - 14;
@@ -890,7 +887,7 @@ impl Menu {
                 switch_y + 3,
                 14,
                 SWITCH_H - 6,
-                7,
+                1,
                 fade(lerp(MUTED, [255, 255, 255], anim)),
             );
 
@@ -1031,7 +1028,7 @@ impl Menu {
             0,
             PANEL_HEADER,
         );
-        canvas.rect_filled(15, 15, 7, 7, 4, ACCENT);
+        canvas.rect_filled(15, 15, 3, 7, 1, ACCENT);
         canvas.text_fit(28, 9, DETACHED_W - 64, module.name, TEXT);
 
         let close_x = DETACHED_W - 30;
@@ -1075,7 +1072,7 @@ impl Menu {
                     let row_h = 26;
                     let hovered = self.hovered(ox + 14, oy + by, row_w, row_h);
                     if hovered {
-                        canvas.rect_filled(14, by, row_w, row_h, 6, SURFACE);
+                        canvas.rect_filled(14, by, row_w, row_h, 3, SURFACE);
                     }
                     canvas.text_fit(
                         20,
@@ -1091,7 +1088,7 @@ impl Menu {
                         sy,
                         SWITCH_W,
                         SWITCH_H,
-                        SWITCH_H / 2,
+                        2,
                         lerp(SURFACE_HOVER, ACCENT, anim),
                     );
                     let travel = SWITCH_W - 6 - 14;
@@ -1100,7 +1097,7 @@ impl Menu {
                         sy + 3,
                         14,
                         SWITCH_H - 6,
-                        7,
+                        1,
                         lerp(MUTED, [255, 255, 255], anim),
                     );
                     let widget = self.reserve_id();
@@ -1246,7 +1243,7 @@ impl Menu {
                             let option_hovered =
                                 self.hovered(ox + 14, oy + row_y, select_w, 22);
                             if option_hovered {
-                                canvas.rect_filled(14, row_y, select_w, 22, 6, SURFACE_HOVER);
+                                canvas.rect_filled(14, row_y, select_w, 22, 3, SURFACE_HOVER);
                             }
                             canvas.text_fit(
                                 20,
@@ -1329,7 +1326,7 @@ impl Menu {
                             let option_hovered =
                                 self.hovered(ox + 14, oy + row_y, select_w, 22);
                             if option_hovered {
-                                canvas.rect_filled(14, row_y, select_w, 22, 6, SURFACE_HOVER);
+                                canvas.rect_filled(14, row_y, select_w, 22, 3, SURFACE_HOVER);
                             }
                             canvas.text_fit(
                                 20,
@@ -1424,7 +1421,7 @@ impl Menu {
                         let clear_hovered =
                             self.hovered(ox + clear_x, oy + select_y, 22, 22);
                         if clear_hovered {
-                            canvas.rect_filled(clear_x, select_y, 22, 22, 6, SURFACE_HOVER);
+                            canvas.rect_filled(clear_x, select_y, 22, 22, 3, SURFACE_HOVER);
                         }
                         canvas.text(
                             clear_x + 7,
@@ -1502,7 +1499,7 @@ impl Menu {
                             let option_hovered =
                                 self.hovered(ox + 14, oy + row_y, select_w, 22);
                             if option_hovered {
-                                canvas.rect_filled(14, row_y, select_w, 22, 6, SURFACE_HOVER);
+                                canvas.rect_filled(14, row_y, select_w, 22, 3, SURFACE_HOVER);
                             }
                             canvas.text_fit(
                                 20,

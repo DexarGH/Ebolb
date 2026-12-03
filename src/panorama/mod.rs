@@ -49,6 +49,7 @@ pub struct Panorama {
     last_hud_update: Instant,
     available_logged: bool,
     hud_warned: bool,
+    hud_was_ready: bool,
 }
 
 impl Panorama {
@@ -64,6 +65,7 @@ impl Panorama {
             last_hud_update: Instant::now(),
             available_logged: false,
             hud_warned: false,
+            hud_was_ready: false,
         }
     }
 
@@ -217,6 +219,10 @@ impl Panorama {
             .get_attribute(hud, self.hud_ready_symbol, "")
             .is_some_and(|value| value == "1");
         if !ready {
+            if self.hud_was_ready {
+                self.hud_was_ready = false;
+                logging::warn("panorama: HUD root disappeared; using the X11 overlay");
+            }
             ingame_ui::set_panorama_hud_available(false);
             self.run_script(engine, hud, hud::CREATE_SCRIPT);
             if !self
@@ -230,7 +236,10 @@ impl Panorama {
                 return;
             }
             self.hud_warned = false;
+            self.hud_was_ready = true;
             logging::info("panorama: HUD panels created");
+        } else {
+            self.hud_was_ready = true;
         }
         ingame_ui::set_panorama_hud_available(true);
 

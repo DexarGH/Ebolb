@@ -27,17 +27,17 @@ const SDL_SCANCODE_INSERT: usize = 73;
 /// Height of the menu title bar; dragging there moves the window.
 const TITLE_H: i32 = 36;
 
-/// Alpha of the backdrop behind the menu: 0 = fully transparent, 255 = opaque.
-/// The menu itself stays opaque, so the game only shows through the backdrop.
-const DIM_ALPHA: u8 = 150;
+/// Alpha of the backdrop behind the menu. The menu is a floating window, so
+/// the rest of the screen stays fully transparent.
+const DIM_ALPHA: u8 = 0;
 
 // The menu window covers the whole screen while it is open and takes input over
-// the whole screen. The backdrop is translucent, the menu rectangle itself is
-// opaque. A margin around the menu was not enough: as soon as the pointer left
-// it, the window under the crosshair was CS2's, a focus-follows-mouse window
-// manager activated the game, and in a match the game never handed the pointer
-// back. A screen-sized input window keeps every pointer position on the menu
-// while it is open.
+// the whole screen. Only the menu rectangle is painted; the rest stays
+// transparent. A margin around the menu was not enough: as soon as the pointer
+// left it, the window under the crosshair was CS2's, a focus-follows-mouse
+// window manager activated the game, and in a match the game never handed the
+// pointer back. A screen-sized input window keeps every pointer position on the
+// menu while it is open.
 
 #[link(name = "c")]
 extern "C" {
@@ -520,11 +520,9 @@ fn run(config_path: Option<PathBuf>) {
             toggle = true;
         }
 
-        if toggle && panorama_available() {
-            request_panorama_toggle();
-            toggle = false;
-        }
-
+        // The X11 window is the in-game menu. Panorama's HUD does not receive
+        // input while a match has the cursor, so routing INSERT there would
+        // leave the menu unreachable outside the pause menu.
         if toggle {
             if open && !closing {
                 // User-initiated close: keep the window mapped for the fade-out.

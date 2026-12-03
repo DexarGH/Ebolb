@@ -8,16 +8,16 @@ use super::font::{self, GLYPH_BYTES, GLYPH_H, GLYPH_W};
 
 pub type Color = [u8; 3];
 
-pub const WINDOW_BG: Color = [9, 9, 13];
-pub const SURFACE: Color = [24, 24, 34];
-pub const SURFACE_HOVER: Color = [32, 32, 46];
-pub const SURFACE_ACTIVE: Color = [139, 92, 246];
-pub const BORDER: Color = [40, 40, 55];
-pub const TEXT: Color = [226, 232, 240];
-pub const MUTED: Color = [107, 114, 128];
-pub const ACCENT: Color = [168, 85, 247];
-pub const TITLE_BG: Color = [12, 12, 17];
-pub const SUCCESS: Color = [74, 222, 128];
+pub const WINDOW_BG: Color = [13, 21, 29];
+pub const SURFACE: Color = [20, 32, 43];
+pub const SURFACE_HOVER: Color = [30, 45, 61];
+pub const SURFACE_ACTIVE: Color = [13, 53, 74];
+pub const BORDER: Color = [68, 68, 68];
+pub const TEXT: Color = [204, 204, 204];
+pub const MUTED: Color = [139, 148, 158];
+pub const ACCENT: Color = [130, 216, 255];
+pub const TITLE_BG: Color = [16, 25, 34];
+pub const SUCCESS: Color = [128, 164, 56];
 
 /// Mixes two colours; `t == 0.0` returns `a`, `t == 1.0` returns `b`.
 pub fn lerp(a: Color, b: Color, t: f32) -> Color {

@@ -10,8 +10,14 @@ use crate::features::Frame;
 /// One-shot script that creates the HUD root, the text labels and the ESP pool.
 pub const CREATE_SCRIPT: &str = r##"(function(){
   var hud = $.GetContextPanel();
-  var root = hud.FindChildTraverse('VK_HUD_ROOT');
-  if (root && root.FindChildTraverse('VK_ESP')) {
+  var find = function(parent, name) {
+    if (!parent) return null;
+    var panel = parent.FindChildTraverse(name);
+    if (!panel && parent.FindChildInLayoutFile) panel = parent.FindChildInLayoutFile(name);
+    return panel;
+  };
+  var root = find(hud, 'VK_HUD_ROOT');
+  if (root && find(root, 'VK_ESP')) {
     hud.SetAttributeString('vk_hud_ready', '1');
     return;
   }
@@ -20,6 +26,10 @@ pub const CREATE_SCRIPT: &str = r##"(function(){
     hittest: false,
     style: 'width:100%; height:100%; position:0px 0px; flow-children:none;'
   });
+  if (!root) {
+    hud.SetAttributeString('vk_hud_ready', '0');
+    return;
+  }
   root.visible = false;
 
   var bomb = $.CreatePanel('Label', root, 'VK_BombTimer', {
@@ -47,6 +57,11 @@ pub const CREATE_SCRIPT: &str = r##"(function(){
     hittest: false,
     style: 'width:100%; height:100%; position:0px 0px; flow-children:none;'
   });
+  if (!esp) {
+    root.DeleteAsync(0);
+    hud.SetAttributeString('vk_hud_ready', '0');
+    return;
+  }
 
   for (var i = 0; i < 32; ++i) {
     var row = $.CreatePanel('Panel', esp, 'vk_player_' + i, {
@@ -84,7 +99,7 @@ pub fn update_script(
 ) -> String {
     let mut script = String::with_capacity(1024 + frame.player_boxes.len() * 96);
     script.push_str(
-        "(function(){var hud=$.GetContextPanel();var root=hud.FindChildTraverse('VK_HUD_ROOT');if(!root)return;",
+        "(function(){var hud=$.GetContextPanel();var find=function(p,n){if(!p)return null;var v=p.FindChildTraverse(n);if(!v&&p.FindChildInLayoutFile)v=p.FindChildInLayoutFile(n);return v;};var root=find(hud,'VK_HUD_ROOT');if(!root){hud.SetAttributeString('vk_hud_ready','0');return;}",
     );
     script.push_str(if in_game {
         "root.visible=true;"
@@ -123,7 +138,7 @@ pub fn update_script(
         script.push_str("var d=root.FindChildTraverse('VK_Debug');if(d)d.visible=false;");
     }
 
-    script.push_str("var esp=root.FindChildTraverse('VK_ESP');if(!esp)return;var rows=esp.Children();var i;for(i=0;i<rows.length;++i)rows[i].visible=false;");
+    script.push_str("var esp=find(root,'VK_ESP');if(!esp){hud.SetAttributeString('vk_hud_ready','0');return;}var rows=esp.Children();var i;for(i=0;i<rows.length;++i)rows[i].visible=false;");
 
     let width = screen_width.max(1) as f32;
     let height = screen_height.max(1) as f32;
@@ -203,6 +218,19 @@ mod tests {
         assert!(script.contains("root.visible=true"));
         assert!(script.contains("FindChildTraverse('VK_BombTimer')"));
         assert!(script.contains("var p=[]"));
+    }
+
+    #[test]
+    fn update_clears_the_ready_flag_when_the_root_is_gone() {
+        let script = update_script(&Frame::default(), true, 1920, 1080, "", false);
+        assert!(script.contains("hud.SetAttributeString('vk_hud_ready','0')"));
+    }
+
+    #[test]
+    fn create_script_only_marks_ready_for_a_complete_root() {
+        assert!(CREATE_SCRIPT.contains("FindChildInLayoutFile"));
+        assert!(CREATE_SCRIPT.contains("hud.SetAttributeString('vk_hud_ready', '0')"));
+        assert!(CREATE_SCRIPT.contains("hud.SetAttributeString('vk_hud_ready', '1')"));
     }
 
     #[test]
