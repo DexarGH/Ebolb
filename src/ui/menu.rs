@@ -266,8 +266,8 @@ impl Target {
             Target::TriggerbotShotDuration => {
                 config.triggerbot.shot_duration_ms = value.clamp(0.0, 5_000.0) as u64
             }
-            Target::RcsPitch => config.rcs.strength_pitch = value.clamp(0.0, 2.0),
-            Target::RcsYaw => config.rcs.strength_yaw = value.clamp(0.0, 2.0),
+            Target::RcsPitch => config.rcs.strength_pitch = value.clamp(0.0, 1.0),
+            Target::RcsYaw => config.rcs.strength_yaw = value.clamp(0.0, 1.0),
             Target::RcsSmooth => config.rcs.smooth = value.clamp(1.0, 20.0),
             Target::RcsAcceleration => config.rcs.acceleration = value.clamp(0.0, 2.0),
             Target::RcsAccelPitch => config.rcs.accel_pitch = value.clamp(0.05, 4.0),
@@ -2090,7 +2090,7 @@ fn build_modules() -> (Vec<String>, Vec<Vec<Module>>) {
                 label: "Pitch Strength",
                 kind: SettingKind::Number {
                     min: 0,
-                    max: 200,
+                    max: 100,
                     scale: 0.01,
                     decimals: 2,
                     suffix: "",
@@ -2101,7 +2101,7 @@ fn build_modules() -> (Vec<String>, Vec<Vec<Module>>) {
                 label: "Yaw Strength",
                 kind: SettingKind::Number {
                     min: 0,
-                    max: 200,
+                    max: 100,
                     scale: 0.01,
                     decimals: 2,
                     suffix: "",

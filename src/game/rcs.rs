@@ -183,9 +183,12 @@ impl Game<'_> {
         // correction with a negated pitch: `mouse_angle.y =
         // -(aim_punch.x - previous.x)`. Reproduce that sign here so the RCS
         // compensates recoil instead of amplifying it.
+        // The UI exposes 0..1, but the values that felt right in-game were
+        // 1.0..2.0 of the old scale. Treat 1x as the full (old 2x) correction.
+        const STRENGTH_GAIN: f32 = 2.0;
         let target = Vec2::new(
-            -delta.x * settings.strength_pitch.clamp(0.0, 2.0),
-            -delta.y * settings.strength_yaw.clamp(0.0, 2.0),
+            -delta.x * settings.strength_pitch.clamp(0.0, 1.0) * STRENGTH_GAIN,
+            -delta.y * settings.strength_yaw.clamp(0.0, 1.0) * STRENGTH_GAIN,
         ) / smooth;
         // Small deltas still run through the controller: whatever the previous
         // ticks did not deliver is settled instead of freezing mid-correction.
