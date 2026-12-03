@@ -349,7 +349,7 @@ impl Game<'_> {
         let weapon_class = self
             .weapon_item_index(local_pawn, aim)
             .map(crate::game::aimbot::WeaponClass::from_index)
-            .unwrap_or(crate::game::aimbot::WeaponClass::Unknown);
+            .unwrap_or(crate::game::aimbot::WeaponClass::Rifle);
 
         if settings.scope_check
             && weapon_class == crate::game::aimbot::WeaponClass::Sniper
