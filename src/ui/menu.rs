@@ -49,6 +49,7 @@ enum Target {
     BombTimerShowDefuse,
     PlantAlertEnabled,
     EspEnabled,
+    DebugEnabled,
     AimbotEnabled,
     AimbotFriendlies,
     AimbotFlashCheck,
@@ -128,6 +129,7 @@ impl Target {
             Target::BombTimerShowDefuse => Some(config.bomb_timer_show_defuse_countdown),
             Target::PlantAlertEnabled => Some(config.bomb_plant_alert_enabled),
             Target::EspEnabled => Some(config.esp_enabled),
+            Target::DebugEnabled => Some(config.debug_enabled),
             Target::AimbotEnabled => Some(config.aimbot_enabled),
             Target::AimbotFriendlies => Some(config.aimbot.target_friendlies),
             Target::AimbotFlashCheck => Some(config.aimbot.flash_check),
@@ -178,6 +180,7 @@ impl Target {
             Target::BombTimerShowDefuse => config.bomb_timer_show_defuse_countdown = value,
             Target::PlantAlertEnabled => config.bomb_plant_alert_enabled = value,
             Target::EspEnabled => config.esp_enabled = value,
+            Target::DebugEnabled => config.debug_enabled = value,
             Target::AimbotEnabled => config.aimbot_enabled = value,
             Target::AimbotFriendlies => config.aimbot.target_friendlies = value,
             Target::AimbotFlashCheck => config.aimbot.flash_check = value,
@@ -1884,14 +1887,24 @@ fn build_modules() -> (Vec<String>, Vec<Vec<Module>>) {
         ),
     ];
 
-    let hud = vec![Module {
-        id: "fov_circle",
-        name: "FOV Circle",
-        desc: "Круг FOV аимбота на экране",
-        keys: "aimbot.fov_circle",
-        toggle: Target::AimbotFovCircle,
-        settings: Vec::new(),
-    }];
+    let hud = vec![
+        Module {
+            id: "fov_circle",
+            name: "FOV Circle",
+            desc: "Круг FOV аимбота на экране",
+            keys: "aimbot.fov_circle",
+            toggle: Target::AimbotFovCircle,
+            settings: Vec::new(),
+        },
+        Module {
+            id: "debug",
+            name: "Debug",
+            desc: "Отладочная информация на экране",
+            keys: "debug.enabled",
+            toggle: Target::DebugEnabled,
+            settings: Vec::new(),
+        },
+    ];
 
     let combat = vec![Module {
         id: "aimbot",
@@ -2239,7 +2252,7 @@ mod tests {
                 assert!(bound, "setting {} is not bound", setting.label);
             }
         }
-        assert_eq!(toggles, 9);
+        assert_eq!(toggles, 10);
     }
 
     #[test]

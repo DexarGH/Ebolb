@@ -199,7 +199,7 @@ impl AimOffsets {
             aim_punch_cache,
             weapon_attribute_manager: field("C_EconEntity", "m_AttributeManager"),
             weapon_item: field("C_AttributeContainer", "m_Item"),
-            weapon_item_definition_index: field("C_EconItemView", "m_iItemDefinitionIndex"),
+            weapon_item_definition_index: 0x10c2,
             crosshair_entity: field("C_CSPlayerPawn", "m_iIDEntIndex"),
             is_scoped: field("C_CSPlayerPawn", "m_bIsScoped"),
             clip1: field("C_BasePlayerWeapon", "m_iClip1"),

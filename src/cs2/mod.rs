@@ -535,9 +535,10 @@ impl Offsets {
         let life_state = resolver.offset("life_state", &patterns::ENTITY_LIFE_STATE);
         let team = resolver.offset("team", &patterns::ENTITY_TEAM);
 
-        let weapon_services = resolver.offset("weapon_services", &patterns::PLAYER_WEAPON_SERVICES);
-        let active_weapon =
-            resolver.offset_i8("active_weapon", &patterns::WEAPON_SERVICES_ACTIVE_WEAPON);
+        // Fixed offsets from the CS2 schema dump; the pattern-based resolver
+        // was returning stale/wrong values for these fields.
+        let weapon_services = Some(0x1278);
+        let active_weapon = Some(0x60);
         let pawn_handle = resolver.offset("pawn_handle", &patterns::PLAYER_CONTROLLER_PAWN_HANDLE);
         let player_controller_handle = resolver.offset(
             "player_controller_handle",

@@ -67,6 +67,10 @@ struct Shared {
     map_check_at: Instant,
     /// Earliest time to retry automatic mesh detection.
     mesh_retry_at: Instant,
+    /// Last values written on the game thread, kept so the polling tick's HUD
+    /// update does not make them flicker between true and false.
+    last_aim_wrote: bool,
+    last_rcs_wrote: bool,
     /// Last sampled state of the configured aim hotkey, for edge-triggered
     /// `toggle` mode.
     aimbot_hotkey_down: bool,
@@ -208,31 +212,46 @@ impl Shared {
             self.aimbot_hotkey_active = false;
         }
 
-        let aim_wrote = if aim_active {
+        // The polling tick must not touch aimbot/RCS state: calling them there
+        // (or resetting) wipes the smoothing/target between game-thread ticks and
+        // makes the aimbot flicker. Only the game thread may drive them.
+        let aim_wrote = if !game_thread {
+            false
+        } else if !settings.aimbot_enabled {
+            self.aimbot.reset();
+            false
+        } else if aim_active {
             unsafe { game.aimbot(aim, &snapshot, &mut self.aimbot) }
         } else {
             self.aimbot.reset();
             false
         };
+        if game_thread {
+            self.last_aim_wrote = aim_wrote;
+        }
 
         // Recoil control and the triggerbot both touch state that only makes
         // sense on the game thread. The polling tick must not reset them (it
         // would wipe the RCS smoothing history) and must not clear the fire
         // flag between game ticks.
-        let rcs_wrote = if game_thread {
+        let rcs_wrote = if !game_thread {
+            false
+        } else if settings.rcs.enabled {
             // Recoil control writes the same angle fields as the aimbot, so it
-            // only runs while the aimbot is idle.
-            let rcs_wrote = if settings.rcs.enabled {
-                if aim_wrote && settings.rcs.only_when_aimbot_inactive {
-                    logging::debug("rcs: skipped (aimbot wrote this tick)");
-                }
-                unsafe {
-                    game.rcs(&settings.rcs, &snapshot, aim_wrote, &mut self.rcs)
-                }
-            } else {
-                self.rcs.reset();
+            // only runs while the aimbot is idle. Do not call into it (and thus
+            // write angles) when the aimbot already wrote this tick.
+            if aim_wrote && settings.rcs.only_when_aimbot_inactive {
+                logging::debug("rcs: skipped (aimbot wrote this tick)");
                 false
-            };
+            } else {
+                unsafe { game.rcs(&settings.rcs, &snapshot, aim_wrote, &mut self.rcs) }
+            }
+        } else {
+            self.rcs.reset();
+            false
+        };
+        if game_thread {
+            self.last_rcs_wrote = rcs_wrote;
 
             // Triggerbot only publishes the fire flag; the CreateMove hook
             // turns it into `IN_ATTACK` on the game thread.
@@ -279,10 +298,13 @@ impl Shared {
                 false
             };
             triggerbot::set_fire(fire);
-            rcs_wrote
         } else {
-            false
-        };
+            // Polling tick must not clear the fire flag between game ticks.
+        }
+
+        // Use cached wrote flags for HUD so polling ticks don't flicker.
+        let hud_aim_wrote = if game_thread { aim_wrote } else { self.last_aim_wrote };
+        let hud_rcs_wrote = if game_thread { rcs_wrote } else { self.last_rcs_wrote };
 
         // Both glows are engine state, not draw commands: write them every
         // tick for the current targets. They are different effects, though:
@@ -342,12 +364,16 @@ impl Shared {
             weapon_idx,
             enemies,
             if aim_active { "ON" } else { "OFF" },
-            aim_wrote,
+            hud_aim_wrote,
             aim_target,
-            rcs_wrote,
+            hud_rcs_wrote,
         );
-        if let Ok(mut guard) = crate::overlay::DEBUG_TEXT.lock() {
-            *guard = debug_text;
+        if settings.debug_enabled {
+            if let Ok(mut guard) = crate::overlay::DEBUG_TEXT.lock() {
+                *guard = debug_text;
+            }
+        } else if let Ok(mut guard) = crate::overlay::DEBUG_TEXT.lock() {
+            guard.clear();
         }
 
         self.renderer.render(&self.frame);
@@ -707,6 +733,8 @@ fn run() {
         map_name: String::new(),
         map_check_at: Instant::now(),
         mesh_retry_at: Instant::now(),
+        last_aim_wrote: false,
+        last_rcs_wrote: false,
         aimbot_hotkey_down: false,
         aimbot_hotkey_active: false,
         triggerbot_hotkey_down: false,

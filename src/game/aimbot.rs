@@ -330,23 +330,22 @@ impl Game<'_> {
             platform::read::<u32>(super::add(weapon_services, self.offsets.active_weapon)?)?;
         let weapon = self.entity_from_handle(handle)?;
 
-        let attribute_address = super::add(weapon, aim.weapon_attribute_manager)?;
-        if !self.readable(attribute_address, size_of::<usize>()) {
+        // `m_AttributeManager` and `m_Item` are embedded structs in CS2, not
+        // pointers (deadlocked reads them without dereferencing). Summing the
+        // offsets lands directly on `m_iItemDefinitionIndex`. The field is a
+        // 2-byte int, so reading 4 bytes would fold in `m_iEntityQuality`
+        // and produce a bogus value.
+        if aim.weapon_attribute_manager <= 0 || aim.weapon_item <= 0 || aim.weapon_item_definition_index <= 0 {
             return None;
         }
-        let attribute_manager = platform::read_ptr(attribute_address)?;
-
-        let item_address = super::add(attribute_manager, aim.weapon_item)?;
-        if !self.readable(item_address, size_of::<usize>()) {
+        let index_address = super::add(
+            weapon,
+            aim.weapon_attribute_manager + aim.weapon_item + aim.weapon_item_definition_index,
+        )?;
+        if !self.readable(index_address, size_of::<u16>()) {
             return None;
         }
-        let item = platform::read_ptr(item_address)?;
-
-        let index_address = super::add(item, aim.weapon_item_definition_index)?;
-        if !self.readable(index_address, size_of::<i32>()) {
-            return None;
-        }
-        platform::read::<i32>(index_address)
+        Some(platform::read::<u16>(index_address)? as i32)
     }
 
     /// Uses the game's own spotted flag as a visibility approximation. A

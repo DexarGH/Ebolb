@@ -618,6 +618,8 @@ pub struct Config {
     pub bomb_timer_show_defuse_countdown: bool,
     pub bomb_plant_alert_enabled: bool,
     pub esp_enabled: bool,
+    /// Show the in-game debug HUD (positions, ticks, weapon, enemies, aim/RCS).
+    pub debug_enabled: bool,
     /// Viewport used by the ESP until the future overlay supplies the real
     /// ImGui display size.
     pub screen_width: u32,
@@ -638,6 +640,7 @@ impl Default for Config {
             bomb_timer_show_defuse_countdown: true,
             bomb_plant_alert_enabled: false,
             esp_enabled: false,
+            debug_enabled: false,
             screen_width: 1920,
             screen_height: 1080,
             model_glow: GlowSettings::default(),
@@ -672,6 +675,7 @@ impl Config {
             self.bomb_plant_alert_enabled
         );
         let _ = writeln!(output, "esp.enabled = {}", self.esp_enabled);
+        let _ = writeln!(output, "debug.enabled = {}", self.debug_enabled);
         let _ = writeln!(output, "esp.screen_width = {}", self.screen_width);
         let _ = writeln!(output, "esp.screen_height = {}", self.screen_height);
         let _ = writeln!(output, "aimbot.enabled = {}", self.aimbot_enabled);
@@ -769,6 +773,7 @@ impl Config {
                 }
                 "bomb_plant_alert.enabled" => config.bomb_plant_alert_enabled = parse_bool(value),
                 "esp.enabled" => config.esp_enabled = parse_bool(value),
+                "debug.enabled" => config.debug_enabled = parse_bool(value),
                 "esp.screen_width" => {
                     if let Ok(width) = value.parse::<u32>() {
                         config.screen_width = width.max(1);
@@ -1004,6 +1009,7 @@ mod tests {
             bomb_timer_show_defuse_countdown: false,
             bomb_plant_alert_enabled: true,
             esp_enabled: true,
+            debug_enabled: true,
             screen_width: 2560,
             screen_height: 1440,
             aimbot_enabled: true,
