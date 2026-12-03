@@ -181,16 +181,19 @@ fn vtable_index(vtable: usize, function: usize) -> Option<usize> {
 }
 
 unsafe extern "C" fn create_move_hook(this: *mut c_void, slot: i32, active: bool) -> bool {
-    if FIRE.load(Ordering::SeqCst) {
-        set_attack_button();
-    }
-
     let original = ORIGINAL.load(Ordering::SeqCst);
     if original == 0 {
         return false;
     }
     let original: CreateMove = std::mem::transmute(original);
-    original(this, slot, active)
+    let result = original(this, slot, active);
+
+    // Set IN_ATTACK *after* the original CreateMove: the original rebuilds the
+    // command from the input state and would otherwise overwrite our bits.
+    if FIRE.load(Ordering::SeqCst) {
+        set_attack_button();
+    }
+    result
 }
 
 /// Sets `IN_ATTACK` on the command that the original `CreateMove` is about to
