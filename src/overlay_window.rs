@@ -89,16 +89,18 @@ fn run() {
             .map(|list| list.commands)
             .unwrap_or_default();
 
-        // Render the runtime's debug HUD, if any.
-        if let Ok(guard) = crate::overlay::DEBUG_TEXT.lock() {
-            if !guard.is_empty() {
-                for (i, line) in guard.lines().enumerate() {
-                    commands.push(DrawCommand::Text {
-                        x: 10.0,
-                        y: 10.0 + i as f32 * 16.0,
-                        text: line.to_string(),
-                        color: [255, 255, 255, 255],
-                    });
+        // Render the runtime's debug HUD only when Panorama is not handling it.
+        if !crate::ingame_ui::panorama_hud_available() {
+            if let Ok(guard) = crate::overlay::DEBUG_TEXT.lock() {
+                if !guard.is_empty() {
+                    for (i, line) in guard.lines().enumerate() {
+                        commands.push(DrawCommand::Text {
+                            x: 10.0,
+                            y: 10.0 + i as f32 * 16.0,
+                            text: line.to_string(),
+                            color: [255, 255, 255, 255],
+                        });
+                    }
                 }
             }
         }

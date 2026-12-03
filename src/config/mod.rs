@@ -808,6 +808,56 @@ impl Config {
         (config, unknown)
     }
 
+    /// Applies one `key = value` pair from the Panorama menu.
+    ///
+    /// Unknown keys return `false`; a known key returns `true` even when the
+    /// value is invalid (it is ignored/clamped like the file parser does).
+    pub fn set_key(&mut self, key: &str, value: &str) -> bool {
+        let key = key.trim();
+        let value = value.trim();
+
+        if let Some(name) = key.strip_prefix("glow.model.") {
+            return parse_glow_setting(name, value, &mut self.model_glow);
+        }
+        if let Some(name) = key.strip_prefix("glow.outline.") {
+            return parse_glow_setting(name, value, &mut self.outline_glow);
+        }
+
+        match key {
+            "bomb_timer.enabled" => self.bomb_timer_enabled = parse_bool(value),
+            "bomb_timer.show_defuse_countdown" => {
+                self.bomb_timer_show_defuse_countdown = parse_bool(value)
+            }
+            "bomb_plant_alert.enabled" => self.bomb_plant_alert_enabled = parse_bool(value),
+            "esp.enabled" => self.esp_enabled = parse_bool(value),
+            "debug.enabled" => self.debug_enabled = parse_bool(value),
+            "esp.screen_width" => {
+                if let Ok(width) = value.parse::<u32>() {
+                    self.screen_width = width.max(1);
+                }
+            }
+            "esp.screen_height" => {
+                if let Ok(height) = value.parse::<u32>() {
+                    self.screen_height = height.max(1);
+                }
+            }
+            "aimbot.enabled" => self.aimbot_enabled = parse_bool(value),
+            _ => {
+                if let Some(name) = key.strip_prefix("aimbot.") {
+                    return self.aimbot.parse(name, value);
+                }
+                if let Some(name) = key.strip_prefix("triggerbot.") {
+                    return self.triggerbot.parse(name, value);
+                }
+                if let Some(name) = key.strip_prefix("rcs.") {
+                    return self.rcs.parse(name, value);
+                }
+                return false;
+            }
+        }
+        true
+    }
+
     pub fn load(path: &Path) -> Result<(Self, Vec<String>), ConfigError> {
         let text = std::fs::read_to_string(path).map_err(ConfigError::Io)?;
         Ok(Self::parse(&text))
@@ -1073,6 +1123,20 @@ mod tests {
         assert!(config.bomb_timer_enabled);
         assert_eq!(unknown, vec!["nope".to_owned()]);
         assert!(!config.esp_enabled);
+    }
+
+    #[test]
+    fn set_key_applies_menu_values_and_rejects_unknown_keys() {
+        let mut config = Config::default();
+        assert!(config.set_key("aimbot.fov", "42.5"));
+        assert_eq!(config.aimbot.fov, 42.5);
+        assert!(config.set_key("glow.model.enabled", "1"));
+        assert!(config.model_glow.enabled);
+        assert!(config.set_key("glow.outline.player_color_mode", "health"));
+        assert_eq!(config.outline_glow.color_mode, GlowColorMode::HealthBased);
+        assert!(config.set_key("bomb_timer.show_defuse_countdown", "false"));
+        assert!(!config.bomb_timer_show_defuse_countdown);
+        assert!(!config.set_key("does.not.exist", "1"));
     }
 
     #[test]

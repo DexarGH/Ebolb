@@ -230,6 +230,38 @@ pub fn start(config_path: Option<PathBuf>) {
 static STARTED: AtomicBool = AtomicBool::new(false);
 static PANEL_WARNED: AtomicBool = AtomicBool::new(false);
 
+/// Set once the Panorama engine and main menu panel are reachable.
+static PANORAMA_AVAILABLE: AtomicBool = AtomicBool::new(false);
+/// Set once the Panorama HUD panels are actually created.
+static PANORAMA_HUD_AVAILABLE: AtomicBool = AtomicBool::new(false);
+/// INSERT press relayed from the X11/SDL hotkey path to the Panorama poller.
+static PANORAMA_TOGGLE: AtomicBool = AtomicBool::new(false);
+
+pub fn set_panorama_available(available: bool) {
+    PANORAMA_AVAILABLE.store(available, Ordering::SeqCst);
+}
+
+pub fn panorama_available() -> bool {
+    PANORAMA_AVAILABLE.load(Ordering::SeqCst)
+}
+
+pub fn set_panorama_hud_available(available: bool) {
+    PANORAMA_HUD_AVAILABLE.store(available, Ordering::SeqCst);
+}
+
+pub fn panorama_hud_available() -> bool {
+    PANORAMA_HUD_AVAILABLE.load(Ordering::SeqCst)
+}
+
+/// Requests one Panorama menu toggle. The game thread consumes it.
+pub fn request_panorama_toggle() {
+    PANORAMA_TOGGLE.store(true, Ordering::SeqCst);
+}
+
+pub fn take_panorama_toggle() -> bool {
+    PANORAMA_TOGGLE.swap(false, Ordering::SeqCst)
+}
+
 /// A settings panel drawn into its own X11 window.
 ///
 /// Panels used to be painted inside the menu window and were clipped by it.
@@ -486,6 +518,11 @@ fn run(config_path: Option<PathBuf>) {
         // SDL sees Insert even when the game window holds the keyboard.
         if hotkey.toggled() == Some(true) {
             toggle = true;
+        }
+
+        if toggle && panorama_available() {
+            request_panorama_toggle();
+            toggle = false;
         }
 
         if toggle {

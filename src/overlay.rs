@@ -136,66 +136,70 @@ impl Renderer for OverlayRenderer {
         self.draw_list.commands.clear();
         let mut commands = Vec::new();
 
-        // Player info in world, the way the upstream cheat draws it: a small arrow under
-        // the model that marks the player, with the health number below it.
-        // There is no box and no health bar — upstream anchors a panel at the
-        // player's feet (position arrow, health, weapon) instead.
-        for player_box in &frame.player_boxes {
-            let center_x = (player_box.x + player_box.width * 0.5).round();
-            let feet_y = (player_box.y + player_box.height).round();
+        // Panorama owns the in-game HUD/ESP when it is available. Keep the X11
+        // overlay as a fallback for the windowed/no-Panorama case.
+        if !crate::ingame_ui::panorama_hud_available() {
+            // Player info in world, the way the upstream cheat draws it: a small arrow under
+            // the model that marks the player, with the health number below it.
+            // There is no box and no health bar — upstream anchors a panel at the
+            // player's feet (position arrow, health, weapon) instead.
+            for player_box in &frame.player_boxes {
+                let center_x = (player_box.x + player_box.width * 0.5).round();
+                let feet_y = (player_box.y + player_box.height).round();
 
-            commands.push(DrawCommand::Triangle {
-                x: center_x - ARROW_WIDTH * 0.5 + 1.0,
-                y: feet_y + 1.0,
-                width: ARROW_WIDTH,
-                height: ARROW_HEIGHT,
-                color: SHADOW,
-            });
-            commands.push(DrawCommand::Triangle {
-                x: center_x - ARROW_WIDTH * 0.5,
-                y: feet_y,
-                width: ARROW_WIDTH,
-                height: ARROW_HEIGHT,
-                color: team_color(player_box.team),
-            });
+                commands.push(DrawCommand::Triangle {
+                    x: center_x - ARROW_WIDTH * 0.5 + 1.0,
+                    y: feet_y + 1.0,
+                    width: ARROW_WIDTH,
+                    height: ARROW_HEIGHT,
+                    color: SHADOW,
+                });
+                commands.push(DrawCommand::Triangle {
+                    x: center_x - ARROW_WIDTH * 0.5,
+                    y: feet_y,
+                    width: ARROW_WIDTH,
+                    height: ARROW_HEIGHT,
+                    color: team_color(player_box.team),
+                });
 
-            let health = player_box.health.clamp(0, 100).to_string();
-            let text_x = center_x - (health.chars().count() * font::ADVANCE) as f32 / 2.0;
-            let text_y = feet_y + ARROW_HEIGHT + TEXT_GAP;
-            commands.push(DrawCommand::Text {
-                x: text_x + 1.0,
-                y: text_y + 1.0,
-                text: health.clone(),
-                color: SHADOW,
-            });
-            commands.push(DrawCommand::Text {
-                x: text_x,
-                y: text_y,
-                text: health,
-                color: health_color(player_box.health),
-            });
-        }
-
-        if let Some(timer) = &frame.bomb_timer {
-            let mut text = format!("Bomb {:.1}s", timer.seconds_left);
-            if let Some(defuse) = timer.defuse_seconds_left {
-                text.push_str(&format!("  defuse {defuse:.1}s"));
+                let health = player_box.health.clamp(0, 100).to_string();
+                let text_x = center_x - (health.chars().count() * font::ADVANCE) as f32 / 2.0;
+                let text_y = feet_y + ARROW_HEIGHT + TEXT_GAP;
+                commands.push(DrawCommand::Text {
+                    x: text_x + 1.0,
+                    y: text_y + 1.0,
+                    text: health.clone(),
+                    color: SHADOW,
+                });
+                commands.push(DrawCommand::Text {
+                    x: text_x,
+                    y: text_y,
+                    text: health,
+                    color: health_color(player_box.health),
+                });
             }
-            commands.push(DrawCommand::Text {
-                x: 20.0,
-                y: 20.0,
-                text,
-                color: TIMER_COLOR,
-            });
-        }
 
-        if let Some(alert) = &frame.plant_alert {
-            commands.push(DrawCommand::Text {
-                x: 20.0,
-                y: 40.0,
-                text: format!("Planting {:.1}s", alert.seconds_to_arming_end),
-                color: ALERT_COLOR,
-            });
+            if let Some(timer) = &frame.bomb_timer {
+                let mut text = format!("Bomb {:.1}s", timer.seconds_left);
+                if let Some(defuse) = timer.defuse_seconds_left {
+                    text.push_str(&format!("  defuse {defuse:.1}s"));
+                }
+                commands.push(DrawCommand::Text {
+                    x: 20.0,
+                    y: 20.0,
+                    text,
+                    color: TIMER_COLOR,
+                });
+            }
+
+            if let Some(alert) = &frame.plant_alert {
+                commands.push(DrawCommand::Text {
+                    x: 20.0,
+                    y: 40.0,
+                    text: format!("Planting {:.1}s", alert.seconds_to_arming_end),
+                    color: ALERT_COLOR,
+                });
+            }
         }
 
         if let Some(circle) = &frame.fov_circle {

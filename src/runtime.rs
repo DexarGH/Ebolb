@@ -29,6 +29,7 @@ use crate::game::Game;
 use crate::ingame_ui;
 use crate::logging;
 use crate::overlay::{OverlayRenderer, Renderer};
+use crate::panorama::{Panorama, PanoramaOffsets};
 use crate::paths;
 use crate::pattern::MemSegment;
 use crate::platform::{self, Module};
@@ -91,6 +92,11 @@ struct Shared {
     ticks: u64,
     /// One-shot: logs the first tick that ran on the game thread.
     logged_game_tick: bool,
+    /// Panorama signatures, resolved off the game thread once both modules load.
+    panorama_offsets: Option<PanoramaOffsets>,
+    panorama: Option<Panorama>,
+    /// Avoids spamming the log while `libpanorama.so` is still loading.
+    panorama_warned: bool,
 }
 
 impl Shared {
@@ -104,7 +110,31 @@ impl Shared {
             self.config.replace(config);
         }
         self.config.reload_if_changed();
-        let settings = self.config.get();
+        let mut settings = self.config.get();
+
+        // Panorama menu commands arrive through a panel attribute and are
+        // consumed before the features run, so a settings change is visible in
+        // the same frame.
+        if game_thread {
+            if let Some(panorama) = self.panorama.as_mut() {
+                let commands = panorama.poll_commands(&settings);
+                if !commands.is_empty() {
+                    let mut config = settings.clone();
+                    let mut changed = false;
+                    for (key, value) in commands {
+                        if config.set_key(&key, &value) {
+                            changed = true;
+                        } else {
+                            logging::warn(format!("panorama: unknown config key {key}"));
+                        }
+                    }
+                    if changed {
+                        self.config.replace(config);
+                        settings = self.config.get();
+                    }
+                }
+            }
+        }
 
         // Collision geometry: prefer the live physics world (real collision,
         // like deadlocked) and fall back to a mesh file. Retry until the live
@@ -368,6 +398,12 @@ impl Shared {
             aim_target,
             hud_rcs_wrote,
         );
+        if game_thread {
+            if let Some(panorama) = self.panorama.as_mut() {
+                panorama.update(&settings, &self.frame, snapshot.in_game, &debug_text);
+            }
+        }
+
         if settings.debug_enabled {
             if let Ok(mut guard) = crate::overlay::DEBUG_TEXT.lock() {
                 *guard = debug_text;
@@ -747,6 +783,9 @@ fn run() {
         hook_installed_at: Instant::now(),
         ticks: 0,
         logged_game_tick: false,
+        panorama_offsets: None,
+        panorama: None,
+        panorama_warned: false,
     };
 
     *SHARED.lock().unwrap_or_else(|error| error.into_inner()) = Some(shared);
@@ -760,6 +799,9 @@ fn run() {
         .checked_sub(Duration::from_secs(5))
         .unwrap_or_else(Instant::now);
     let mut last_ui_attempt = Instant::now();
+    let mut last_panorama_check = Instant::now()
+        .checked_sub(Duration::from_secs(5))
+        .unwrap_or_else(Instant::now);
     let mut hook_instance = 0usize;
 
     logging::info(format!(
@@ -835,6 +877,39 @@ fn run() {
         if last_ui_attempt.elapsed() >= Duration::from_secs(2) {
             ingame_ui::start(paths::config_file());
             last_ui_attempt = Instant::now();
+        }
+
+        // `libpanorama.so` may load after `libclient.so`; retry until both are
+        // mapped. Resolution walks module segments, so keep it off the game
+        // thread.
+        if last_panorama_check.elapsed() >= Duration::from_secs(2) {
+            last_panorama_check = Instant::now();
+            let mut resolved = None;
+            with_shared(|shared| {
+                if shared.panorama.is_none() {
+                    match PanoramaOffsets::resolve() {
+                        Ok(offsets) => {
+                            shared.panorama_offsets = Some(offsets);
+                            shared.panorama = Some(Panorama::new(offsets));
+                            resolved = Some(offsets);
+                        }
+                        Err(error) => {
+                            if !shared.panorama_warned {
+                                shared.panorama_warned = true;
+                                logging::debug(format!(
+                                    "panorama: waiting for signatures: {error}"
+                                ));
+                            }
+                        }
+                    }
+                }
+            });
+            if let Some(offsets) = resolved {
+                logging::info(format!(
+                    "panorama: ready (engine={:#x} main_menu={:#x} hud={:#x})",
+                    offsets.ui_engine_global, offsets.main_menu_global, offsets.hud_global
+                ));
+            }
         }
 
         let mut hooked = false;

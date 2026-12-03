@@ -33,6 +33,7 @@ pub mod ingame_ui;
 pub mod logging;
 pub mod overlay;
 pub mod overlay_window;
+pub mod panorama;
 pub mod paths;
 pub mod pattern;
 pub mod platform;
