@@ -141,6 +141,12 @@ pub struct Player {
     /// Competitive teammate color (`0..5`) of the owning controller.
     /// `None` when the optional signatures are missing or the value is invalid.
     pub player_color_index: Option<u8>,
+    /// Active weapon item definition index (`m_iItemDefinitionIndex`).
+    pub weapon_id: Option<u16>,
+    /// Rounds left in the active weapon's clip.
+    pub ammo: Option<i32>,
+    /// Remaining flash duration in seconds (`m_flFlashDuration`).
+    pub flash_seconds: Option<f32>,
 }
 
 #[derive(Clone, Debug)]
@@ -588,6 +594,7 @@ impl<'offsets> Game<'offsets> {
                     continue;
                 }
 
+                let (weapon_id, ammo) = self.player_weapon(entity);
                 players.push(Player {
                     entity_index: handle & 0x7FFF,
                     entity,
@@ -597,6 +604,9 @@ impl<'offsets> Game<'offsets> {
                     is_local: local_pawn == Some(entity),
                     is_enemy: local_team.map(|local_team| local_team != team),
                     player_color_index: self.player_color_index(entity),
+                    weapon_id,
+                    ammo,
+                    flash_seconds: self.flash_seconds(entity),
                 });
             }
         }
@@ -824,6 +834,45 @@ impl<'offsets> Game<'offsets> {
         allocate(system as *mut c_void, scene as *mut c_void);
         platform::read_ptr(attributes_address)
             .filter(|attributes| *attributes != 0 && self.readable(*attributes, 16))
+    }
+
+    unsafe fn player_active_weapon(&self, pawn: usize) -> Option<usize> {
+        if self.offsets.active_weapon == 0 {
+            return None;
+        }
+        let weapon_services = platform::read_ptr(add(pawn, self.offsets.weapon_services)?)?;
+        let handle = platform::read::<u32>(add(weapon_services, self.offsets.active_weapon)?)?;
+        self.entity_from_handle(handle)
+    }
+
+    unsafe fn player_weapon(&self, pawn: usize) -> (Option<u16>, Option<i32>) {
+        let Some(aim) = self.offsets.aim.as_ref() else {
+            return (None, None);
+        };
+        let weapon_id = self
+            .weapon_item_index(pawn, aim)
+            .and_then(|index| u16::try_from(index).ok());
+        let ammo = if aim.clip1 > 0 {
+            self.player_active_weapon(pawn)
+                .and_then(|weapon| add(weapon, aim.clip1))
+                .filter(|address| self.readable(*address, std::mem::size_of::<i32>()))
+                .and_then(|address| platform::read::<i32>(address))
+        } else {
+            None
+        };
+        (weapon_id, ammo)
+    }
+
+    unsafe fn flash_seconds(&self, entity: usize) -> Option<f32> {
+        let aim = self.offsets.aim.as_ref()?;
+        if aim.flash_duration <= 0 {
+            return None;
+        }
+        let address = add(entity, aim.flash_duration)?;
+        if !self.readable(address, std::mem::size_of::<f32>()) {
+            return None;
+        }
+        platform::read::<f32>(address).filter(|value| value.is_finite())
     }
 
     pub unsafe fn snapshot(&self) -> Snapshot {

@@ -2,9 +2,8 @@
 //!
 //! The crate builds as a Linux shared library that is injected into the game
 //! process (LD_PRELOAD). Features publish plain data through
-//! [`features::Frame`]; [`ingame_ui`] hosts the menu window, drawn with the
-//! in-process software rasterizer (the game's own ImGui is never rendered in
-//! the live CS2 build).
+//! [`features::Frame`]; [`panorama`] renders the HUD, ESP and menu with the
+//! game's own Panorama UI.
 //!
 //! See `README.md` for usage and `.ai.readme` for the architecture map.
 
@@ -31,8 +30,6 @@ pub mod game;
 pub mod hooks;
 pub mod ingame_ui;
 pub mod logging;
-pub mod overlay;
-pub mod overlay_window;
 pub mod panorama;
 pub mod paths;
 pub mod pattern;

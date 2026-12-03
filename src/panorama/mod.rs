@@ -11,13 +11,11 @@ mod patterns;
 
 pub use patterns::PanoramaOffsets;
 
-use std::ffi::{c_char, c_int, c_void, CStr, CString};
+use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::mem::{size_of, transmute};
-use std::time::{Duration, Instant};
 
 use crate::config::Config;
 use crate::features::Frame;
-use crate::ingame_ui;
 use crate::logging;
 use crate::platform;
 
@@ -35,17 +33,45 @@ type SetAttributeFn = unsafe extern "C" fn(panel: *mut c_void, symbol: i16, valu
 
 const CMD_ATTRIBUTE: &CStr = c"vk_cmd";
 const READY_ATTRIBUTE: &CStr = c"vk_ready";
+const OPEN_ATTRIBUTE: &CStr = c"vk_menu_open";
+const FAIL_ATTRIBUTE: &CStr = c"vk_menu_failed";
 const HUD_READY_ATTRIBUTE: &CStr = c"vk_hud_ready";
+const HUD_DIAG_ATTRIBUTE: &CStr = c"vk_hud_diag";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MenuSlot {
+    Hud,
+    Main,
+}
+
+impl MenuSlot {
+    fn role(self) -> &'static str {
+        match self {
+            Self::Hud => "Hud",
+            Self::Main => "Main",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Hud => "HUD",
+            Self::Main => "main",
+        }
+    }
+}
 
 /// Runtime state for the Panorama bridge.
 pub struct Panorama {
     offsets: PanoramaOffsets,
     cmd_symbol: Option<i16>,
     ready_symbol: Option<i16>,
+    open_symbol: Option<i16>,
+    fail_symbol: Option<i16>,
     hud_ready_symbol: Option<i16>,
-    menu_ready: bool,
+    hud_diag_symbol: Option<i16>,
+    hud_menu_ready: bool,
+    main_menu_ready: bool,
     insert_down: bool,
-    last_hud_update: Instant,
     available_logged: bool,
     hud_warned: bool,
     hud_was_ready: bool,
@@ -57,10 +83,13 @@ impl Panorama {
             offsets,
             cmd_symbol: None,
             ready_symbol: None,
+            open_symbol: None,
+            fail_symbol: None,
             hud_ready_symbol: None,
-            menu_ready: false,
+            hud_diag_symbol: None,
+            hud_menu_ready: false,
+            main_menu_ready: false,
             insert_down: false,
-            last_hud_update: Instant::now(),
             available_logged: false,
             hud_warned: false,
             hud_was_ready: false,
@@ -74,55 +103,41 @@ impl Panorama {
     /// same frame.
     pub fn poll_commands(&mut self, config: &Config) -> Vec<(String, String)> {
         let Some(engine) = self.engine() else {
-            ingame_ui::set_panorama_available(false);
             return Vec::new();
         };
         if !self.ensure_symbols(engine) {
             return Vec::new();
         }
-        // The overlay menu lives on the HUD so it can open during a match.
-        // The main menu is only a fallback for the rare case where the HUD
-        // panel is not available yet.
         let hud = self.hud_panel();
         let main = self.main_menu();
-        let Some(context) = hud.or(main) else {
-            ingame_ui::set_panorama_available(false);
+        if hud.is_none() && main.is_none() {
             return Vec::new();
-        };
-        ingame_ui::set_panorama_available(true);
+        }
         if !self.available_logged {
             self.available_logged = true;
-            if hud.is_some() {
-                logging::info("panorama: HUD panel found; menu is a HUD overlay");
-            } else {
-                logging::info("panorama: main menu panel found; HUD not available");
-            }
+            logging::info(format!(
+                "panorama: menu hosts hud={} main={}",
+                hud.is_some(),
+                main.is_some()
+            ));
         }
 
-        let ready = self
-            .get_attribute(context, self.ready_symbol, "")
-            .is_some_and(|value| value == "1");
-        if !ready {
-            self.run_script(engine, context, &menu::create_script(config));
-            self.menu_ready = self
-                .get_attribute(context, self.ready_symbol, "")
-                .is_some_and(|value| value == "1");
-            if self.menu_ready {
-                logging::info("panorama: overlay menu created");
-            }
-        } else {
-            self.menu_ready = true;
+        if let Some(context) = hud {
+            self.ensure_menu(engine, context, MenuSlot::Hud, config);
+        }
+        if let Some(context) = main {
+            self.ensure_menu(engine, context, MenuSlot::Main, config);
         }
 
         let insert_down = crate::ingame_ui::insert_key_down().unwrap_or(false);
         let toggle_requested = insert_down && !self.insert_down;
         self.insert_down = insert_down;
-        if toggle_requested && self.menu_ready {
-            self.run_script(engine, context, menu::TOGGLE_SCRIPT);
+        if toggle_requested {
+            self.toggle_menu(engine, hud, main);
         }
 
         let mut commands = Vec::new();
-        if self.menu_ready {
+        for context in [hud, main].into_iter().flatten() {
             if let Some(raw) = self.get_attribute(context, self.cmd_symbol, "") {
                 if !raw.is_empty() {
                     self.set_attribute(context, self.cmd_symbol, "");
@@ -142,14 +157,68 @@ impl Panorama {
         commands
     }
 
-    /// Updates the Panorama HUD and ESP from the latest frame.
-    pub fn update(&mut self, config: &Config, frame: &Frame, in_game: bool, debug_text: &str) {
-        let now = Instant::now();
-        if now.duration_since(self.last_hud_update) < Duration::from_millis(50) {
+    fn ensure_menu(&mut self, engine: usize, context: usize, slot: MenuSlot, config: &Config) {
+        let ready = match slot {
+            MenuSlot::Hud => self.hud_menu_ready,
+            MenuSlot::Main => self.main_menu_ready,
+        };
+        if ready && self.menu_ready(context) {
             return;
         }
-        self.last_hud_update = now;
+        self.run_script(engine, context, &menu::create_script(config, slot.role()));
+        let ready = self.menu_ready(context);
+        match slot {
+            MenuSlot::Hud => self.hud_menu_ready = ready,
+            MenuSlot::Main => self.main_menu_ready = ready,
+        }
+        if ready {
+            logging::info(format!(
+                "panorama: overlay menu created on {}",
+                slot.label()
+            ));
+        }
+    }
 
+    fn toggle_menu(&mut self, engine: usize, hud: Option<usize>, main: Option<usize>) {
+        let any_open = hud.is_some_and(|context| self.menu_open(context))
+            || main.is_some_and(|context| self.menu_open(context));
+        let (action, state) = if any_open {
+            ("Hide", "closed")
+        } else {
+            ("Show", "opened")
+        };
+        for (context, slot) in [(hud, MenuSlot::Hud), (main, MenuSlot::Main)] {
+            let Some(context) = context else {
+                continue;
+            };
+            self.set_attribute(context, self.fail_symbol, "");
+            self.run_script(engine, context, &menu::action_script(slot.role(), action));
+            let failed = self.menu_failed(context);
+            let open = self.menu_open(context);
+            logging::info(format!(
+                "panorama: {} menu {state} open={open} failed={failed}",
+                slot.label()
+            ));
+        }
+    }
+
+    fn menu_ready(&self, context: usize) -> bool {
+        self.get_attribute(context, self.ready_symbol, "")
+            .is_some_and(|value| value == "1")
+    }
+
+    fn menu_open(&self, context: usize) -> bool {
+        self.get_attribute(context, self.open_symbol, "")
+            .is_some_and(|value| value == "1")
+    }
+
+    fn menu_failed(&self, context: usize) -> bool {
+        self.get_attribute(context, self.fail_symbol, "")
+            .is_some_and(|value| value == "1")
+    }
+
+    /// Updates the Panorama HUD and ESP from the latest frame.
+    pub fn update(&mut self, config: &Config, frame: &Frame, in_game: bool, debug_text: &str) {
         let Some(engine) = self.engine() else {
             return;
         };
@@ -157,7 +226,6 @@ impl Panorama {
             return;
         }
         let Some(hud) = self.hud_panel() else {
-            ingame_ui::set_panorama_hud_available(false);
             return;
         };
         let ready = self
@@ -166,9 +234,8 @@ impl Panorama {
         if !ready {
             if self.hud_was_ready {
                 self.hud_was_ready = false;
-                logging::warn("panorama: HUD root disappeared; using the X11 overlay");
+                logging::warn("panorama: HUD root disappeared; recreating HUD panels");
             }
-            ingame_ui::set_panorama_hud_available(false);
             self.run_script(engine, hud, hud::CREATE_SCRIPT);
             if !self
                 .get_attribute(hud, self.hud_ready_symbol, "")
@@ -186,8 +253,6 @@ impl Panorama {
         } else {
             self.hud_was_ready = true;
         }
-        ingame_ui::set_panorama_hud_available(true);
-
         let script = hud::update_script(
             frame,
             in_game,
@@ -202,7 +267,10 @@ impl Panorama {
     fn ensure_symbols(&mut self, engine: usize) -> bool {
         if self.cmd_symbol.is_some()
             && self.ready_symbol.is_some()
+            && self.open_symbol.is_some()
+            && self.fail_symbol.is_some()
             && self.hud_ready_symbol.is_some()
+            && self.hud_diag_symbol.is_some()
         {
             return true;
         }
@@ -210,10 +278,23 @@ impl Panorama {
         unsafe {
             self.cmd_symbol = Some(make(0, CMD_ATTRIBUTE.as_ptr()));
             self.ready_symbol = Some(make(0, READY_ATTRIBUTE.as_ptr()));
+            self.open_symbol = Some(make(0, OPEN_ATTRIBUTE.as_ptr()));
+            self.fail_symbol = Some(make(0, FAIL_ATTRIBUTE.as_ptr()));
             self.hud_ready_symbol = Some(make(0, HUD_READY_ATTRIBUTE.as_ptr()));
+            self.hud_diag_symbol = Some(make(0, HUD_DIAG_ATTRIBUTE.as_ptr()));
         }
         let _ = engine;
         true
+    }
+
+    /// Returns the latest HUD layout diagnostic emitted by the update script.
+    pub fn hud_diag(&mut self) -> Option<String> {
+        let engine = self.engine()?;
+        if !self.ensure_symbols(engine) {
+            return None;
+        }
+        let hud = self.hud_panel()?;
+        self.get_attribute(hud, self.hud_diag_symbol, "")
     }
 
     fn engine(&self) -> Option<usize> {
@@ -324,7 +405,7 @@ mod tests {
     #[test]
     fn generated_scripts_use_the_same_attribute_names() {
         let config = Config::default();
-        let menu = menu::create_script(&config);
+        let menu = menu::create_script(&config, "Hud");
         assert!(menu.contains(CMD_ATTRIBUTE.to_str().unwrap()));
         assert!(menu.contains(READY_ATTRIBUTE.to_str().unwrap()));
         assert!(hud::CREATE_SCRIPT.contains(HUD_READY_ATTRIBUTE.to_str().unwrap()));

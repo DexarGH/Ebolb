@@ -2,19 +2,19 @@
 
 Read this before changing anything. It is the compressed state of the rewrite.
 
-## Verified state (2026-11-30)
+## Verified state (2026-12-03)
 
-- `cargo test` → **46/46 pass**.
+- `cargo test --all-targets` → **99/99 pass**.
 - `cargo build --release` → `.so` + `vibekill-diag` built on Linux.
 - CLI smoke test: `VIBEKILL_DIAG=1 vibekill-diag --self --module libc.so.6`
    prints 23 signatures, JSON parses, exit code 2 (patterns absent in libc).
 - The game's ImGui is dead code in this build: `ImGui::Render` was never called
-  (checked in-game). The menu is its own X11 window, see "Overlay status".
+  (checked in-game). The menu, HUD and ESP are Panorama panels.
 - CI: `.github/workflows/rust.yml` (Linux test+build only).
 
 Linux-only crate: non-Linux targets fail with a `compile_error!` in `lib.rs`.
 Rerun `cargo test` after touching `pattern`, `cs2`, `config`, `game`,
-`features`, `hooks`, `render_hook`, `overlay` or `platform`.
+`features`, `hooks`, `render_hook`, `panorama` or `platform`.
 
 ## Module map
 
@@ -44,20 +44,15 @@ src/config/mod.rs   Config, GlowSettings, GlowColorMode, ConfigStore
 src/features/mod.rs Frame + Feature trait + default_features()
 src/features/glow.rs ModelGlow/OutlineGlow decision + color layer
 src/hooks.rs        VmtHook (copy table; hook/install/uninstall)
-src/overlay.rs      Renderer, NullRenderer, DrawList, OverlayRenderer
-src/ingame_ui.rs    menu host: menu + floating panel X11 windows, INSERT
-src/overlay_window.rs full-screen ARGB X11 ESP overlay thread
-src/ui/mod.rs       status/pending config/status helpers
-src/ui/x11.rs       dlopen libX11, override-redirect window, input grabs
-src/ui/draw.rs      software rasterizer + Surface trait
-src/ui/font.rs      embedded bitmap font (ASCII + Cyrillic)
-src/ui/menu.rs      immediate-mode layout, all config bindings
+src/panorama/       Panorama HUD/ESP/menu; RunScript bridge + panel attributes
+src/ingame_ui.rs    SDL input helpers: INSERT, mouse, keyboard, window size
+src/ui/mod.rs       status/pending config helpers
 src/logging.rs      file logger, VIBEKILL_LOG level override
 src/paths.rs        ~/VibeKill
 src/bin/vibekill-diag.rs read-only signature report for a PID
 ```
 
-`Feature` and `Renderer` are `Send` because their objects live in
+`Feature` is `Send` because feature objects live in
 `static Mutex<Option<Shared>>` and are used from the render thread.
 
 ## Runtime data flow
@@ -69,84 +64,24 @@ src/bin/vibekill-diag.rs read-only signature report for a PID
    from the missing list; their consumers fall back to polling / team hues.
 4. `log_diagnostics` rescans the module once, counts matches, warns about
    duplicates, logs the full table at debug level.
-5. `Shared { offsets, config, features, renderer, frame }` is stored in
+5. `Shared { offsets, config, features, frame }` is stored in
    `static SHARED: Mutex<Option<Shared>>`.
 6. Every 2 s the runtime checks `view_render` → instance. When the instance is
    new, `render_hook::install` hooks vtable entry 4 and sets `shared.hooked`.
-7. Hook mode: `on_render_start` → `runtime::on_game_frame()` (throttled to
-   60 Hz) → `Shared::tick()` → original `OnRenderStart`.
+7. Hook mode: `on_render_start` → `runtime::on_game_frame()` (every rendered
+   frame) → `Shared::tick()` → original `OnRenderStart`.
    Fallback mode: the startup thread calls `Shared::tick()` at 60 Hz itself.
 8. `Shared::tick`: config reload → `Game::snapshot()` → all features →
-   `Renderer::render(&Frame)`; `OverlayRenderer` publishes its `DrawList`.
-9. Every 2 s the runtime calls `ingame_ui::start()`: a dedicated thread opens
-   an override-redirect X11 window (780x700, `ui/x11.rs`) and rasterizes
-   `ui::menu::Menu` with `ui::draw::Canvas`. The menu edits the same config
-   file, saves it, and hands a copy back through `ui::take_pending_config()`;
-   the runtime applies it on the next tick. `VIBEKILL_NO_UI=1` disables it.
-   INSERT is edge-detected from two sources: SDL's physical keyboard state
-   (`SDL_GetKeyboardState`, SDL3 then SDL2, resolved lazily) and the passive X11
-   grab on the root window. SDL is primary — CS2 keeps the keyboard, and under a
-   Wayland session XWayland never sees keys the game owns. Both feed one toggle
-   per loop pass, so a press is never applied twice (`Hotkey::sync`).
-   Never poll the key with `XQueryKeymap`/a second `XOpenDisplay` from the render
-   thread: that stalled CS2 at injection. The menu has its own thread.
-   `GRAB_MODE_ASYNC` in `ui/x11.rs` must stay `1` — `0` is `GrabModeSync`
-   and freezes all further pointer/keyboard events.
-
-   Input ownership while the menu is open is **not** based on `XGrabPointer`:
-   CS2 keeps its own pointer grab for mouse-look, so ours is refused. The menu
-   instead runs `Window::maintain_input()` every 10 ms tick, which re-asserts
-   `XSetInputFocus` and re-acquires whichever grab was lost. The pointer is not
-   warped and not confined any more (the old `keep_pointer_inside()` is gone):
-   the window itself is what blocks the game.
-
-   **The menu window is screen-sized while it is open** (`ingame_ui::open_window`
-   asks `x11::screen_size()`, then `move_to(0, 0)`) and is an ARGB window
-   (`x11::Window::open_menu`). It is **not** clipped to the menu rectangle any
-   more: the whole window is visible, the backdrop is translucent (premultiplied
-   black at alpha 150) and the menu rectangle is opaque. The backdrop is painted
-   once when the menu is shown and the per-frame paint covers only the area the
-   menu just left (see `ingame_ui::fill_dim` / `mark_opaque`); the presented
-   region is the union of the old and new menu rectangles, so there is no trail
-   of previous frames when the menu is dragged.
-
-   The window's input region stays the whole window (`accept_input_everywhere`,
-   the `ShapeInput` rectangle set to the full window). Nothing outside the menu
-   is clickable-through to the game.
-
-   The window is also re-raised (`Window::raise`) every tick while it is open:
-   a managed window (the game) can be raised over an override-redirect one when
-   CS2 is activated, which would hand the pointer back to the game and make the
-   backdrop disappear — that was the observed "settings panel removes the fill"
-   regression. Raising every tick keeps the backdrop on top.
-
-   Never move or resize that window: only the menu rectangle moves
-   (`ingame_ui::move_menu` updates `origin` and the menu state). Root
-   coordinates equal window coordinates because the window sits at `(0, 0)`;
-   event positions are shifted by `-origin` before the menu sees them and only
-   `origin..origin+WIDTH/HEIGHT` is presented.    The old 140 px `BARRIER` margin was not enough for exactly this reason.
-
-   The backdrop fades in over ~160 ms and fades out over ~160 ms on a
-   user-initiated close (`DIM_ALPHA` ramped in `ingame_ui::run`); while fading
-   the whole screen is repainted each frame, afterwards only the area the menu
-   just left. The overlay unmapps its window whenever there is nothing to draw,
-   so it no longer covers the desktop/GNOME top bar while empty.
-
-   The menu and overlay threads check `/proc/self/maps` once a second and exit
-   (unmapping their windows) only when the client module is genuinely gone;
-   a transient read failure is treated as "still loaded" so the menu does not
-   go deaf to INSERT after a workspace switch. The passive Insert grab is also
-   re-established every second.
-
-   Settings panels are separate override-redirect windows with a **full input
-   region** (`x11::Window::open_panel` = `Window::open`). Each panel's event
-   queue is drained by `ingame_ui::drain_panel_events` and its panel-local
-   coordinates are shifted by the panel's menu offset, because panel widgets
-   are laid out in menu coordinates (`Menu::draw_panel`). Never give a panel an
-   empty input shape again: the pointer then falls through to CS2's window, its
-   `EnterNotify` lets a focus-follows-mouse WM activate the game and hover a
-   slider hands the mouse back to CS2. Panel header drags start from the
-   `ButtonPress` branch of `Menu::handle_event` (kind 4), not from `KeyPress`.
+   `Panorama::update()` (game thread only). Panorama runs a compact JavaScript
+   program that writes the frame into the HUD/ESP panels. ESP projection uses
+   the live SDL window size (`ingame_ui::screen_size()`), falling back to
+   `esp.screen_width/height`.
+9. `Panorama::poll_commands()` runs before the features on the game thread.
+   It creates the menu in both available hosts (CSGOHud and the main-menu
+   input layer), reads `vk_cmd` config changes, and edge-detects INSERT from
+   SDL's physical keyboard state (`SDL_GetKeyboardState`, SDL3 then SDL2).
+   The menu is shown/hidden in both hosts at once; each host reports
+   `vk_menu_open`/`vk_menu_failed` through panel attributes.
 
 `runtime::start()` is latched by `STARTED`; `stop()` cannot be followed by a
 restart in the same process and does not join the thread. Shutdown sets
@@ -187,9 +122,8 @@ Comments carry the signature table and pattern bytes.
 
 The same run also scans `cs2::imgui::SPECS` against `libscenesystem.so`
 (`Diagnostics::collect_with`, not `collect`) and writes six `imgui_address`
-lines. `build.rs` puts them into `IMGUI_DUMPED`, and
-`ingame_ui.rs` resolves `base + imgui::rva(name, fallback)` once in `start()`.
-The constants there are the fallback for dumps without that section. The
+lines. `build.rs` puts them into `IMGUI_DUMPED`; no runtime code consumes them
+any more (they are kept as reference for a future Vulkan/ImGui backend). The
 `AddRect` RVA is `0x6b1dd0`; `0x6b2dd0` (used earlier) is the middle of an
 unrelated vector helper and hung the game. `AddRect`'s ABI is
 `(this, p_min, p_max, col, rounding, flags, thickness)`.
@@ -354,46 +288,26 @@ friendly fire instead.
   the current frame.
 - If `view_render` is missing or the install fails, polling mode remains.
 
-## Overlay status
+## Rendering status
 
-`overlay.rs` defines `Renderer: Send` and produces backend-neutral
-`DrawCommand::{Rectangle, Text}` in `OverlayRenderer::draw_list`. The runtime
-uses `OverlayRenderer`; it publishes the latest list through
-`overlay::publish_draw_list()`.
+The HUD, ESP and menu are Panorama panels created by `src/panorama/hud.rs` and
+`src/panorama/menu.rs`. The Rust side only calls `RunScript` and exchanges
+strings through panel attributes. No X11 window, software rasterizer or draw
+list remains.
 
-Nothing consumes the list yet; it is kept for a future in-game backend.
+The menu is created in two hosts: CSGOHud (in-game) and `#MainMenuInput`
+(main menu / pause). Both hosts are shown/hidden on INSERT, so one variant does
+not block the other. The main-menu host deliberately avoids `#MainMenuCore`,
+which the game blurs with `mipmapgaussian`.
 
 The menu does **not** use the game's ImGui. Verified live: `ImGui::Render`
 (`libscenesystem.so` vaddr `0x661b00`) is only reachable from the
-`CImGuiWrapper` tool path and the game called it **zero times** in 20 s
-(`in-game ImGui: Render hook installed but never called yet`). CS2 draws with
-Vulkan only (`librendersystemvulkan.so`, no GL module) and Panorama owns the
-UI, so there is no draw list an injected library can append to. The menu is its
-own X11 window (`ingame_ui.rs`), drawn by the software rasterizer.
+`CImGuiWrapper` tool path and the game called it **zero times** in 20 s. CS2
+draws with Vulkan only and Panorama owns the UI.
 
 The dump section (`imgui_address`, `src/cs2/imgui.rs`, `IMGUI_DUMPED`) stays as
 reference data — the offsets are correct — but nothing patches
-`libscenesystem.so` anymore. Restoring in-game drawing needs a Vulkan
-`vkQueuePresentKHR` hook or the engine's `CSceneViewDebugOverlays` API.
-
-Reference addresses, verified against this build (unused at runtime):
-
-- `GImGui` global: `0xaf2110`;
-- `GetForegroundDrawList`: `0x62bbc0`;
-- `ImDrawList::AddRect`: `0x6b1dd0` (custom internal ABI: draw list,
-  `p_min` pointer, color, flags, `p_max` by value, thickness). There is no
-  separate filled-rect entry point wired up; `IngameCanvas::fill_rect_f32`
-  fills by stroking with a thickness close to the short side and insetting
-  the path by half of it. Rounded corners are therefore not supported here.
-- `ImDrawList::AddText`: `0x6c4390`;
-- `ImGui::IsKeyPressed`: `0x632600`;
-- font/font size: `GImGui+0x12d0` / `GImGui+0x12e0`;
-- `ImGuiIO`: `GImGui+0x28`; mouse position `+0xd8`, buttons `+0xe0`,
-  `WantCaptureMouse` `+0xa8`, `WantCaptureKeyboard` `+0xa9`,
-  `MouseDrawCursor` `+0x50`.
-
-Do not add an `imgui` crate dependency for a window backend: the menu is
-rasterized in-process. Keep features free of window/backend types.
+`libscenesystem.so` anymore.
 
 ## Config schema
 
@@ -478,7 +392,8 @@ reported once. Reload is mtime-based (no watcher). Save is temp file + rename.
 - `features`: bomb timer, plant alert, ESP gating, glow filters/colors,
   HSB primaries, health interpolation, player hue with team fallback,
   fallback for unknown enemy.
-- `overlay`: empty frame, player info in world (arrow + health), timer/alert text.
+- `panorama`: menu tabs/keys/role toggles, HUD empty frame, player info in
+  world, weapon/bombsite mapping, timer/alert text, shared attribute names.
 - `platform::linux`: attaches to self, reads its own ELF magic.
 
 Nothing tests real game memory or the glow property writes.

@@ -21,13 +21,12 @@ use std::time::{Duration, Instant};
 use crate::build;
 use crate::config::{AimKeyMode, ConfigStore};
 use crate::cs2::{Diagnostics, Offsets};
-use crate::features::{default_features, Feature, Frame};
+use crate::features::{Feature, Frame, default_features};
+use crate::game::Game;
 use crate::game::aimbot::AimbotState;
 use crate::game::rcs::RcsState;
 use crate::game::triggerbot::{self, TriggerbotState};
-use crate::game::Game;
 use crate::logging;
-use crate::overlay::{OverlayRenderer, Renderer};
 use crate::panorama::{Panorama, PanoramaOffsets};
 use crate::paths;
 use crate::pattern::MemSegment;
@@ -47,7 +46,6 @@ struct Shared {
     offsets: Offsets,
     config: ConfigStore,
     features: Vec<Box<dyn Feature>>,
-    renderer: Box<dyn Renderer>,
     frame: Frame,
     /// Entities whose glow outline was last written, so it can be cleared when
     /// a player stops being a glow target.
@@ -145,9 +143,7 @@ impl Shared {
             if let Some(map) = self.offsets.current_map() {
                 if !map.is_empty() && map != self.map_name {
                     if !self.map_name.is_empty() {
-                        logging::info(format!(
-                            "map changed to {map}; rebuilding collision BVH"
-                        ));
+                        logging::info(format!("map changed to {map}; rebuilding collision BVH"));
                         self.collision_bvh = None;
                         self.loaded_mesh_path.clear();
                         self.mesh_retry_at = now;
@@ -332,8 +328,16 @@ impl Shared {
         }
 
         // Use cached wrote flags for HUD so polling ticks don't flicker.
-        let hud_aim_wrote = if game_thread { aim_wrote } else { self.last_aim_wrote };
-        let hud_rcs_wrote = if game_thread { rcs_wrote } else { self.last_rcs_wrote };
+        let hud_aim_wrote = if game_thread {
+            aim_wrote
+        } else {
+            self.last_aim_wrote
+        };
+        let hud_rcs_wrote = if game_thread {
+            rcs_wrote
+        } else {
+            self.last_rcs_wrote
+        };
 
         // Both glows are engine state, not draw commands: write them every
         // tick for the current targets. They are different effects, though:
@@ -403,15 +407,6 @@ impl Shared {
             }
         }
 
-        if settings.debug_enabled {
-            if let Ok(mut guard) = crate::overlay::DEBUG_TEXT.lock() {
-                *guard = debug_text;
-            }
-        } else if let Ok(mut guard) = crate::overlay::DEBUG_TEXT.lock() {
-            guard.clear();
-        }
-
-        self.renderer.render(&self.frame);
         self.ticks = self.ticks.wrapping_add(1);
 
         if game_thread && !self.logged_game_tick {
@@ -455,13 +450,28 @@ impl Shared {
         }
 
         if self.last_status_log.elapsed() >= Duration::from_secs(10) {
+            let first_box = self
+                .frame
+                .player_boxes
+                .first()
+                .map(|b| format!("{:.0},{:.0} {:.0}x{:.0}", b.x, b.y, b.width, b.height))
+                .unwrap_or_default();
+            let hud_diag = self
+                .panorama
+                .as_mut()
+                .and_then(Panorama::hud_diag)
+                .unwrap_or_default();
             logging::debug(format!(
-                "in_game={} players={} bomb={} model_glow={} outline_glow={}",
+                "in_game={} players={} boxes={} matrix={} first='{}' bomb={} model_glow={} outline_glow={} hud='{}'",
                 snapshot.in_game,
                 snapshot.players.len(),
+                self.frame.player_boxes.len(),
+                snapshot.view_matrix.is_some(),
+                first_box,
                 self.frame.bomb_timer.is_some(),
                 self.frame.model_glow.len(),
-                self.frame.outline_glow.len()
+                self.frame.outline_glow.len(),
+                hud_diag
             ));
             self.last_status_log = Instant::now();
         }
@@ -493,8 +503,9 @@ pub fn stop() {
     STOP.store(true, Ordering::SeqCst);
 }
 
-/// Called from the `OnRenderStart` hook on the game thread. Throttled to
-/// [`build::TICK_HZ`] because CS2 renders faster than the features need.
+/// Called from the `OnRenderStart` hook on the game thread. Runs on every
+/// rendered frame so the Panorama HUD/ESP follow the game instead of a fixed
+/// timer; the polling fallback still uses [`build::TICK_HZ`].
 pub fn on_game_frame() {
     let Ok(mut guard) = SHARED.try_lock() else {
         return;
@@ -506,10 +517,6 @@ pub fn on_game_frame() {
         return;
     }
 
-    let tick = Duration::from_millis(1000 / build::TICK_HZ);
-    if shared.last_tick.elapsed() < tick {
-        return;
-    }
     shared.last_tick = Instant::now();
     shared.tick(true);
 }
@@ -744,12 +751,10 @@ fn run() {
     }
     let features = default_features();
     let feature_count = features.len();
-    let renderer: Box<dyn Renderer> = Box::new(OverlayRenderer::default());
     let shared = Shared {
         offsets: offsets.clone(),
         config,
         features,
-        renderer,
         frame: Frame::default(),
         outline_glow_applied: Vec::new(),
         model_glow_applied: Vec::new(),
@@ -841,9 +846,7 @@ fn run() {
                 let mut install_failed = false;
                 with_shared(|shared| {
                     if !shared.trigger_hook_installed {
-                        if unsafe {
-                            triggerbot::install(input, offsets.local_player_controller)
-                        } {
+                        if unsafe { triggerbot::install(input, offsets.local_player_controller) } {
                             shared.trigger_hook_installed = true;
                             installed_now = true;
                         } else {
@@ -852,15 +855,15 @@ fn run() {
                     }
                 });
                 if installed_now {
-                    logging::info(
-                        "CCSGOInput::CreateMove hook installed; triggerbot can fire",
-                    );
+                    logging::info("CCSGOInput::CreateMove hook installed; triggerbot can fire");
                 }
                 if install_failed {
                     logging::warn("triggerbot: CreateMove hook install FAILED");
                 }
             } else {
-                logging::warn("triggerbot: offsets.input is None (RTTI lookup failed); hook not installed");
+                logging::warn(
+                    "triggerbot: offsets.input is None (RTTI lookup failed); hook not installed",
+                );
             }
             last_hook_attempt = Instant::now();
         }

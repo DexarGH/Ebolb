@@ -1,9 +1,8 @@
 //! Panorama menu generated from the live [`Config`].
 //!
-//! The Rust side owns the control list so the Panorama menu stays one-to-one
-//! with the X11 fallback: every widget writes a real config key. The injected
-//! script only draws; commands travel back through the `vk_cmd` attribute on
-//! the main-menu panel, which the game thread polls.
+//! The Rust side owns the control list: every widget writes a real config key.
+//! The injected script only draws; commands travel back through the `vk_cmd`
+//! attribute on the host panel, which the game thread polls.
 
 use crate::config::{Config, GlowSettings};
 
@@ -32,29 +31,63 @@ const HOTKEYS: &[(&str, &str)] = &[
     ("key:22", "S"),
 ];
 
-/// Runs the menu toggle that was published by the creation script.
+/// Builds a show/hide script for one of the two menu hosts.
 ///
-/// The game thread reads INSERT through SDL and calls this script, so the
-/// toggle does not depend on the HUD panel owning keyboard focus.
-pub const TOGGLE_SCRIPT: &str = r##"(function(){
+/// Each context publishes its own function names (`vkShowHud`/`vkHideHud` or
+/// `vkShowMain`/`vkHideMain`) so both menus can be driven without overwriting
+/// the other one.
+pub fn action_script(role: &str, action: &str) -> String {
+    let call = format!("vk{action}{role}");
+    format!(
+        r##"(function(){{
   var api = (typeof UiToolkitAPI !== 'undefined' && UiToolkitAPI.GetGlobalObject) ? UiToolkitAPI.GetGlobalObject() : null;
-  if (api && typeof api.vkToggleMenu === 'function') { api.vkToggleMenu(); return; }
+  if (api && typeof api.{call} === 'function') {{ api.{call}(); return; }}
   $.GetContextPanel().SetAttributeString('vk_ready', '0');
-})()"##;
+  $.GetContextPanel().SetAttributeString('vk_menu_failed', '1');
+}})()"##
+    )
+}
 
 /// Builds the one-shot script that creates the menu and its initial values.
 const CREATE_TEMPLATE: &str = r##"(function(){
   var data = __DATA__;
-  var hud = $.GetContextPanel();
-  var context = hud;
+  var context = $.GetContextPanel();
+  var role = '__ROLE__';
+  context.SetAttributeString('vk_menu_failed', '0');
   var find = function (parent, name) {
     if (!parent) return null;
     var panel = parent.FindChildTraverse(name);
     if (!panel && parent.FindChildInLayoutFile) panel = parent.FindChildInLayoutFile(name);
-    if (!panel) panel = $('#' + name);
     return panel;
   };
-  var menuRoot = function () { return find(hud, 'VK_MENU_ROOT'); };
+  // The injected HUD context is the inner #Hud panel, whose children do not
+  // reliably receive mouse input. Put the HUD menu next to it under the layout
+  // root (CSGOHud) instead, while keeping command attributes on the context.
+  // The HUD variant goes under CSGOHud. The main-menu variant goes under the
+  // unblurred input layer (#MainMenuInput), not #JsMainMenuContent: the game
+  // applies a gaussian blur to #MainMenuCore, which would blur the menu too.
+  var host = context;
+  if (role === 'Hud') {
+    if (context.GetParent && context.GetParent()) host = context.GetParent();
+  } else {
+    var content = $('#MainMenuInput');
+    if (!content) content = $('#JsMainMenuContent');
+    if (content) host = content;
+  }
+  var rootId = 'VK_MENU_ROOT';
+  var menuRoot = function () { return find(host, rootId); };
+  var setMenuBlur = function (enabled) {
+    if (role !== 'Main') return;
+    try {
+      var blur = enabled ? '' : 'none';
+      var core = $('#MainMenuCore');
+      if (core) core.style.blur = blur;
+      var bg = $('#MainMenuBackground');
+      if (bg) bg.style.blur = blur;
+      var input = $('#MainMenuInput');
+      if (input) input.style.blur = blur;
+    } catch (e) {}
+  };
   var releaseInput = function (root) {
     if (!root) return;
     var handle = root.GetAttributeString('vk_deny', '');
@@ -65,39 +98,76 @@ const CREATE_TEMPLATE: &str = r##"(function(){
   };
   var hideMenu = function () {
     var root = menuRoot();
-    if (!root) return;
-    releaseInput(root);
-    if (root.SetMouseCapture) root.SetMouseCapture(false);
-    root.visible = false;
-    hud.SetAttributeString('vk_menu_open', '0');
+    if (root) {
+      try { $.DispatchEvent('DropInputFocus', root); }
+      catch (e) { $.Msg('VK: drop input focus failed: ' + e); }
+      releaseInput(root);
+      if (root.SetMouseCapture) root.SetMouseCapture(false);
+      root.visible = false;
+      setMenuBlur(true);
+    }
+    context.SetAttributeString('vk_menu_open', '0');
+  };
+  var isShown = function (root) {
+    if (!root) return false;
+    var panel = root;
+    for (var depth = 0; panel && depth < 16; ++depth) {
+      var visible = panel.visible;
+      try { if (panel.IsVisible) visible = panel.IsVisible(); } catch (e) {}
+      if (!visible) return false;
+      panel = panel.GetParent ? panel.GetParent() : null;
+    }
+    return true;
   };
   var showMenu = function () {
     var root = menuRoot();
-    if (!root) return;
+    if (!root) {
+      context.SetAttributeString('vk_ready', '0');
+      context.SetAttributeString('vk_menu_failed', '1');
+      context.SetAttributeString('vk_menu_open', '0');
+      return;
+    }
     root.visible = true;
+    setMenuBlur(false);
     if (root.SetFocus) root.SetFocus();
+    try { $.DispatchEvent('SetInputFocus', root); }
+    catch (e) { $.Msg('VK: set input focus failed: ' + e); }
     if (root.SetMouseCapture) root.SetMouseCapture(true);
     if (!root.GetAttributeString('vk_deny', '') && typeof UiToolkitAPI !== 'undefined' && UiToolkitAPI.AddDenyInputFlagsToGame) {
       try {
-        var handle = UiToolkitAPI.AddDenyInputFlagsToGame(root, 'VibeKillMenu', 'CaptureMouse');
+        var handle = UiToolkitAPI.AddDenyInputFlagsToGame(root, 'VibeKillMenu', 'ShareMouse');
         if (handle) root.SetAttributeString('vk_deny', String(handle));
       } catch (e) { $.Msg('VK: input capture failed: ' + e); }
     }
-    hud.SetAttributeString('vk_menu_open', '1');
-  };
-  var toggleMenu = function () {
-    var root = menuRoot();
-    if (!root) {
-      hud.SetAttributeString('vk_ready', '0');
+    if (!isShown(root)) {
+      hideMenu();
+      context.SetAttributeString('vk_menu_failed', '1');
       return;
     }
-    if (root.visible) hideMenu(); else showMenu();
+    context.SetAttributeString('vk_menu_open', '1');
+  };
+  var toggleMenu = function () {
+    context.SetAttributeString('vk_menu_failed', '0');
+    var root = menuRoot();
+    if (!root) {
+      context.SetAttributeString('vk_ready', '0');
+      context.SetAttributeString('vk_menu_failed', '1');
+      return;
+    }
+    if (root.visible) {
+      var visible = isShown(root);
+      hideMenu();
+      if (!visible) context.SetAttributeString('vk_menu_failed', '1');
+    } else {
+      showMenu();
+    }
   };
   try {
     var api = (typeof UiToolkitAPI !== 'undefined' && UiToolkitAPI.GetGlobalObject) ? UiToolkitAPI.GetGlobalObject() : null;
     if (api) {
-      api.vkToggleMenu = toggleMenu;
-      api.vkHideMenu = hideMenu;
+      api['vkToggle' + role] = toggleMenu;
+      api['vkShow' + role] = showMenu;
+      api['vkHide' + role] = hideMenu;
     }
   } catch (e) { $.Msg('VK: menu global publish failed: ' + e); }
   var root = menuRoot();
@@ -106,19 +176,20 @@ const CREATE_TEMPLATE: &str = r##"(function(){
     root = null;
   }
   if (!root) {
-    root = $.CreatePanel('Panel', hud, 'VK_MENU_ROOT', {
+    root = $.CreatePanel('Panel', host, rootId, {
       hittest: true,
-      style: 'width:100%; height:100%; position:0px 0px; flow-children:none; z-index:100; background-color:#00000000;'
+      hittestchildren: true,
+      style: 'width:100%; height:100%; position:0px 0px 0px; flow-children:none; z-index:100; overflow:noclip; background-color:#00000000;'
     });
     root.visible = false;
+    setMenuBlur(true);
     root.SetAttributeString('vk_deny', '');
-    hud.SetAttributeString('vk_menu_open', '0');
-    try { $.RegisterKeyBind(root, 'key_escape', hideMenu); }
-    catch (e) { $.Msg('VK: ESC bind failed: ' + e); }
+    context.SetAttributeString('vk_menu_open', '0');
 
     var win = $.CreatePanel('Panel', root, 'VK_Window', {
       hittest: true,
-      style: 'width:960px; height:620px; horizontal-align:center; vertical-align:center; flow-children:down;' +
+      hittestchildren: true,
+      style: 'width:960px; height:620px; horizontal-align:center; vertical-align:center; flow-children:down; overflow:noclip;' +
         'font-family:Stratum2, notosans, "Arial Unicode MS";' +
         'background-color:#14202bf2; background-image:url("s2r://panorama/images/backgrounds/bluedots_large_png.vtex"); background-size:360px 360px; background-img-opacity:0.04;' +
         'border:1px solid #444444ff; border-radius:3px; box-shadow:#00000080 0px 4px 16px 0px;'
@@ -365,9 +436,11 @@ const CREATE_TEMPLATE: &str = r##"(function(){
   context.SetAttributeString('vk_ready', '1');
 })();"##;
 
-pub fn create_script(config: &Config) -> String {
+pub fn create_script(config: &Config, role: &str) -> String {
     let data = menu_data(config);
-    CREATE_TEMPLATE.replace("__DATA__", &data)
+    CREATE_TEMPLATE
+        .replace("__ROLE__", role)
+        .replace("__DATA__", &data)
 }
 
 fn menu_data(config: &Config) -> String {
@@ -889,15 +962,29 @@ mod tests {
 
     #[test]
     fn script_contains_every_tab_and_escapes_quotes() {
-        let script = create_script(&Config::default());
+        let script = create_script(&Config::default(), "Hud");
         for tab in ["Бомба", "ESP", "HUD", "Combat"] {
             assert!(script.contains(tab), "missing tab {tab}");
         }
         assert!(script.contains("VK_MENU_ROOT"));
+        assert!(!script.contains("key_escape"));
+        assert!(script.contains("SetInputFocus"));
+        assert!(script.contains("DropInputFocus"));
         assert!(script.contains("GetGlobalObject"));
         assert!(script.contains("AddDenyInputFlagsToGame"));
         assert!(script.contains("vk_ready"));
         assert!(!script.contains("\\'\\'"));
+    }
+
+    #[test]
+    fn each_host_gets_its_own_role_and_toggle() {
+        let hud = create_script(&Config::default(), "Hud");
+        let main = create_script(&Config::default(), "Main");
+        assert!(hud.contains("var role = 'Hud'"));
+        assert!(main.contains("var role = 'Main'"));
+        assert!(!hud.contains("$('#' + name)"));
+        assert!(action_script("Hud", "Show").contains("vkShowHud"));
+        assert!(action_script("Main", "Hide").contains("vkHideMain"));
     }
 
     #[test]

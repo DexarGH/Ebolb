@@ -1,8 +1,7 @@
 //! Features and the per-frame data they publish.
 //!
 //! There is deliberately no drawing code here. Every feature writes into
-//! [`Frame`], which `overlay::OverlayRenderer` turns into draw commands; the
-//! full-screen X11 overlay (`overlay_window`) rasterizes them over the game.
+//! [`Frame`], which [`crate::panorama`] renders with the game's own UI panels.
 
 pub mod aimbot;
 mod bomb_timer;
@@ -52,6 +51,10 @@ pub struct PlayerBox {
     pub height: f32,
     pub health: i32,
     pub team: u8,
+    pub player_color: Option<u8>,
+    pub weapon_id: Option<u16>,
+    pub ammo: Option<i32>,
+    pub flash_seconds: Option<f32>,
     pub is_local: bool,
 }
 
@@ -118,6 +121,9 @@ mod tests {
                 is_local: true,
                 is_enemy: Some(false),
                 player_color_index: None,
+                weapon_id: None,
+                ammo: None,
+                flash_seconds: None,
             }],
             bomb: Some(Bomb {
                 ticking: true,

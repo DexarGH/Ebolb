@@ -158,9 +158,9 @@ cargo build --release
 * Рисуется как `PlayerInfoInWorld` (Osiris): стрелка команды + число HP с тенью. Рамок/полос нет.
 * Фильтр эвристический: жив, команда T/CT, здоровье `1..100`; локальный игрок не рисуется
 * **Box data**: 8-угольная проекция пока не портирована — сейчас простая модель по origin с приблизительной высотой игрока
-* Размер экрана берётся из реального X11-дисплея (fallback — конфиг)
-* `Frame.player_boxes` содержит позицию, размер, здоровье, команду и флаг local
-* Команды отрисовки публикуются в `overlay::DrawList` и растеризуются полноэкранным X11-окном с прозрачным фоном (`overlay_window.rs`)
+* Размер экрана берётся из живого SDL-окна игры (fallback — конфиг)
+* `Frame.player_boxes` содержит позицию, размер, здоровье, команду, оружие, патроны и флаг local
+* Рисуется Panorama-панелями (`src/panorama/hud.rs`) через UI самой игры
 
 ### Model Glow / Outline Glow
 
@@ -193,9 +193,8 @@ cargo build --release
 * VMT hook с копией таблицы; установка из отдельного потока, атомарная на x86
 * Тик в игровом потоке через `OnRenderStart` + polling fallback
 * `Snapshot` отделён от фич: `Game` читает память, фичи только обновляют `Frame`
-* Меню — собственное X11-окно из процесса игры, программный растеризатор
-* `INSERT` — SDL `GetKeyboardState` + пассивный X11-grab (работает с фокусом игры)
-* `Renderer` / `DrawList` не знают о GPU и пока не имеют in-game бэкенда
+* HUD, ESP и меню — Panorama-панели, встроенные в UI игры
+* `INSERT` — edge detection по SDL `GetKeyboardState` (работает с фокусом игры)
 * `vibekill-diag` переиспользует тот же сканер, что и рантайм
 * CI: `.github/workflows/rust.yml` (Linux test + build)
 * Файлы игры не трогаются — всё происходит в памяти процесса
@@ -221,8 +220,8 @@ libvibekill.so / vibekill.dll
           ├─ game         entity list, players, C4, view matrix → Snapshot
           ├─ features     BombTimer / PlantAlert / Esp / Glow → Frame
           ├─ config       mtime reload, atomic save
-          ├─ overlay      Frame → DrawList
-          └─ ingame_ui    X11 menu window thread + INSERT detection
+          ├─ panorama     Frame → HUD/ESP panels + menu
+          └─ ingame_ui    SDL input (INSERT, mouse, keyboard, window size)
 ```
 
 <br> 
@@ -242,7 +241,7 @@ VibeKill
 │   ├── game/               # чтение мира, world-to-screen
 │   ├── features/           # BombTimer, PlantAlert, Esp, ModelGlow, OutlineGlow
 │   ├── config/             # Config, GlowSettings, ConfigStore
-│   ├── overlay.rs          # Renderer, OverlayRenderer, DrawList
+│   ├── panorama/           # Panorama HUD/ESP/menu bridge
 │   ├── logging.rs          # файловый лог с VIBEKILL_LOG
 │   ├── paths.rs            # ~/VibeKill
 │   └── bin/vibekill-diag.rs  # CLI-отчёт по сигнатурам
@@ -289,7 +288,7 @@ VibeKill
 <details>
 <summary>Why is ESP not drawn / glow not visible?</summary>
 
-ESP растеризуется полноэкранным X11-оверлеем; если нет — проверьте `vibekill.log`. Outline glow пишет в `CGlowProperty` каждый тик; если не виден — смещение `m_Glow` устарело (перезапустите `vibekill-dumper`). Model glow повторяет попытки, пока цепочка scene-объекта не разрешится.
+ESP рисуется Panorama-панелями; если нет — проверьте строки `panorama:` в `vibekill.log`. Outline glow пишет в `CGlowProperty` каждый тик; если не виден — смещение `m_Glow` устарело (перезапустите `vibekill-dumper`). Model glow повторяет попытки, пока цепочка scene-объекта не разрешится.
 
 </details>
 

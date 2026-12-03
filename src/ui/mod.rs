@@ -1,23 +1,15 @@
-//! Menu layout, status and config hand-off.
+//! Runtime status and config hand-off.
 //!
-//! The window backend lives in [`crate::ingame_ui`]; this module keeps the
-//! immediate-mode layout, the shared status, and the pending-config channel
-//! used by the runtime.
-//!
-//! Set `VIBEKILL_NO_UI=1` to start the runtime without the menu (automated
-//! builds, headless tests).
-
-pub(crate) mod draw;
-pub(crate) mod font;
-pub(crate) mod menu;
-pub(crate) mod x11;
+//! The settings UI now lives in Panorama ([`crate::panorama`]); this module
+//! only keeps the status snapshot and the pending-config channel used by the
+//! runtime.
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use crate::config::{AimHotkey, Config};
+use crate::config::Config;
 
-/// Live values shown on the Status tab.
+/// Live values shown by debug/status consumers.
 #[derive(Clone, Debug, Default)]
 pub struct UiStatus {
     pub hooked: bool,
@@ -43,23 +35,8 @@ static STATUS: Mutex<UiStatus> = Mutex::new(UiStatus {
     ticks: 0,
 });
 static PENDING_CONFIG: Mutex<Option<Config>> = Mutex::new(None);
-static PENDING_HOTKEY: Mutex<Option<AimHotkey>> = Mutex::new(None);
-/// Real screen resolution, published by the overlay window once it is open.
-/// ESP used to project with `esp.screen_width/height` from the config, which
-/// put the boxes in the wrong place on any other resolution.
-static SCREEN_SIZE: Mutex<Option<(u32, u32)>> = Mutex::new(None);
 
-pub fn publish_screen_size(width: u32, height: u32) {
-    if let Ok(mut guard) = SCREEN_SIZE.lock() {
-        *guard = Some((width, height));
-    }
-}
-
-pub fn screen_size() -> Option<(u32, u32)> {
-    SCREEN_SIZE.lock().ok().and_then(|guard| *guard)
-}
-
-/// Publishes one frame of runtime data for the Status tab.
+/// Publishes one frame of runtime data for status consumers.
 pub fn publish_status(status: UiStatus) {
     if let Ok(mut guard) = STATUS.lock() {
         *guard = status;
@@ -72,16 +49,6 @@ pub fn take_pending_config() -> Option<Config> {
         .lock()
         .ok()
         .and_then(|mut guard| guard.take())
-}
-
-pub fn submit_bound_hotkey(hotkey: AimHotkey) {
-    if let Ok(mut guard) = PENDING_HOTKEY.lock() {
-        *guard = Some(hotkey);
-    }
-}
-
-pub fn take_bound_hotkey() -> Option<AimHotkey> {
-    PENDING_HOTKEY.lock().ok().and_then(|mut guard| guard.take())
 }
 
 pub(crate) fn submit_config(config: &Config) {
@@ -118,7 +85,7 @@ pub(crate) fn read_config(path: Option<&Path>) -> Config {
         .unwrap_or_default()
 }
 
-/// Kept for the status tab and for callers that want the config path.
+/// Kept for callers that want the config path.
 pub fn config_path() -> Option<PathBuf> {
     crate::paths::config_file()
 }

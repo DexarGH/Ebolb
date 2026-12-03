@@ -1,14 +1,14 @@
 //! Screen-space player bounds for the in-world player info.
 //!
-//! The upstream `PlayerInfoInWorld` anchors its panel at the player's feet, so the
-//! overlay only needs the projected feet point and the bounds the renderer
-//! uses to place the arrow and the health number under the model. Dimensions
-//! are an approximation: only the entity origin is known, so the head is
-//! assumed to be [`PLAYER_HEIGHT`] units above the feet.
+//! The upstream `PlayerInfoInWorld` anchors its panel at the player's feet, so
+//! Panorama only needs the projected feet point and the bounds used to place
+//! the arrow, health, weapon and state rows under the model. Dimensions are an
+//! approximation: only the entity origin is known, so the head is assumed to be
+//! [`PLAYER_HEIGHT`] units above the feet.
 
-use super::{Feature, Frame, FovCircleView, PlayerBox};
+use super::{Feature, FovCircleView, Frame, PlayerBox};
 use crate::config::Config;
-use crate::game::{w2s, Matrix, Snapshot, Vec3};
+use crate::game::{Matrix, Snapshot, Vec3, w2s};
 
 /// Approximate standing player height in world units.
 const PLAYER_HEIGHT: f32 = 72.0;
@@ -18,10 +18,10 @@ const BOX_ASPECT: f32 = 0.45;
 #[derive(Default)]
 pub struct Esp;
 
-/// Resolution used for projection: the real screen size published by the
-/// overlay window, falling back to the config values before it is open.
+/// Resolution used for projection: the live game window size, falling back to
+/// the config values before SDL reports a window.
 pub(crate) fn projection_size(config: &Config) -> (f32, f32) {
-    match crate::ui::screen_size() {
+    match crate::ingame_ui::screen_size() {
         Some((width, height)) => (width as f32, height as f32),
         None => (config.screen_width as f32, config.screen_height as f32),
     }
@@ -62,7 +62,7 @@ pub(crate) fn screen_box(
     ))
 }
 
-/// Draws the aimbot FOV circle on the overlay.
+/// Publishes the aimbot FOV circle for the Panorama HUD.
 #[derive(Default)]
 pub struct FovCircle;
 
@@ -78,10 +78,8 @@ impl Feature for FovCircle {
         let (width, height) = projection_size(config);
         let fov = config.aimbot.fov.clamp(0.1, 180.0);
         let screen_fov = 90.0_f32;
-        let radius = (height * 0.5)
-            * (fov.to_radians().tan()
-                / (screen_fov * 0.5).to_radians().tan())
-                .abs();
+        let radius =
+            (height * 0.5) * (fov.to_radians().tan() / (screen_fov * 0.5).to_radians().tan()).abs();
         let radius = radius.min(width.min(height) * 0.5);
         if radius <= 0.0 {
             return;
@@ -117,8 +115,7 @@ impl Feature for Esp {
             let Some(origin) = player.position else {
                 continue;
             };
-            let Some((x, y, box_width, box_height)) =
-                screen_box(matrix, origin, width, height)
+            let Some((x, y, box_width, box_height)) = screen_box(matrix, origin, width, height)
             else {
                 continue;
             };
@@ -130,6 +127,10 @@ impl Feature for Esp {
                 height: box_height,
                 health: player.health,
                 team: player.team,
+                player_color: player.player_color_index,
+                weapon_id: player.weapon_id,
+                ammo: player.ammo,
+                flash_seconds: player.flash_seconds,
                 is_local: player.is_local,
             });
         }

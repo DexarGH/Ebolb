@@ -261,6 +261,9 @@ mod tests {
             is_local,
             is_enemy,
             player_color_index: None,
+            weapon_id: None,
+            ammo: None,
+            flash_seconds: None,
         }
     }
 
