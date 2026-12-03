@@ -139,13 +139,11 @@ impl Game<'_> {
 
         let prediction_time = settings.prediction_time.clamp(0.0, 0.25);
         let mut best: Option<(Vec2, f32, f32)> = None;
-        // If the configured filter (enemies only by default) leaves no
-        // target, retry once while also considering teammates. This keeps the
-        // aimbot usable on same-team/FFA servers without changing the default
-        // preference for enemies.
-        let mut include_friendlies = settings.target_friendlies;
-        for _pass in 0..2 {
-            best = None;
+        // Only consider teammates when the user explicitly enabled it. Do not
+        // silently fall back to friendlies when no enemy is in FOV, otherwise
+        // the aimbot would lock onto allies (and through walls, because the
+        // game's spotted flag is often set for teammates).
+        let include_friendlies = settings.target_friendlies;
 
         for player in &world.players {
             if player.is_local {
@@ -230,11 +228,6 @@ impl Game<'_> {
                 }
             }
         }
-        if best.is_some() || include_friendlies {
-            break;
-        }
-        include_friendlies = true;
-    }
 
         let Some((target_angle, _fov, _distance)) = best else {
             state.reset();
