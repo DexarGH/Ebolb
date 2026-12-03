@@ -26,7 +26,6 @@ use crate::game::aimbot::AimbotState;
 use crate::game::rcs::RcsState;
 use crate::game::triggerbot::{self, TriggerbotState};
 use crate::game::Game;
-use crate::ingame_ui;
 use crate::logging;
 use crate::overlay::{OverlayRenderer, Renderer};
 use crate::panorama::{Panorama, PanoramaOffsets};
@@ -626,12 +625,6 @@ fn run() {
         client.segments().len()
     ));
 
-    // The in-game menu only needs `libscenesystem.so`, not the client
-    // signatures. Start it now so INSERT works while offsets are still being
-    // resolved (and even if a non-essential signature never resolves).
-    ingame_ui::start(paths::config_file());
-    crate::overlay_window::start();
-
     let (mut offsets, from_dump) = match Offsets::from_dump(client.base()) {
         Some(offsets) => {
             logging::info(format!(
@@ -645,7 +638,6 @@ fn run() {
                 if stopping() {
                     return;
                 }
-                ingame_ui::start(paths::config_file());
                 match Offsets::resolve(&client) {
                     Ok(offsets) => break offsets,
                     Err(missing) => {
@@ -798,7 +790,6 @@ fn run() {
     let mut last_hook_attempt = Instant::now()
         .checked_sub(Duration::from_secs(5))
         .unwrap_or_else(Instant::now);
-    let mut last_ui_attempt = Instant::now();
     let mut last_panorama_check = Instant::now()
         .checked_sub(Duration::from_secs(5))
         .unwrap_or_else(Instant::now);
@@ -872,11 +863,6 @@ fn run() {
                 logging::warn("triggerbot: offsets.input is None (RTTI lookup failed); hook not installed");
             }
             last_hook_attempt = Instant::now();
-        }
-
-        if last_ui_attempt.elapsed() >= Duration::from_secs(2) {
-            ingame_ui::start(paths::config_file());
-            last_ui_attempt = Instant::now();
         }
 
         // `libpanorama.so` may load after `libclient.so`; retry until both are

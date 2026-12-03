@@ -44,8 +44,7 @@ pub struct Panorama {
     ready_symbol: Option<i16>,
     hud_ready_symbol: Option<i16>,
     menu_ready: bool,
-    menu_open: bool,
-    pending_open_at: Option<Instant>,
+    insert_down: bool,
     last_hud_update: Instant,
     available_logged: bool,
     hud_warned: bool,
@@ -60,8 +59,7 @@ impl Panorama {
             ready_symbol: None,
             hud_ready_symbol: None,
             menu_ready: false,
-            menu_open: false,
-            pending_open_at: None,
+            insert_down: false,
             last_hud_update: Instant::now(),
             available_logged: false,
             hud_warned: false,
@@ -82,105 +80,52 @@ impl Panorama {
         if !self.ensure_symbols(engine) {
             return Vec::new();
         }
-        let main = self.main_menu();
+        // The overlay menu lives on the HUD so it can open during a match.
+        // The main menu is only a fallback for the rare case where the HUD
+        // panel is not available yet.
         let hud = self.hud_panel();
-        if main.is_none() && hud.is_none() {
+        let main = self.main_menu();
+        let Some(context) = hud.or(main) else {
             ingame_ui::set_panorama_available(false);
             return Vec::new();
-        }
+        };
         ingame_ui::set_panorama_available(true);
         if !self.available_logged {
             self.available_logged = true;
-            if main.is_some() {
-                logging::info("panorama: main menu panel found");
+            if hud.is_some() {
+                logging::info("panorama: HUD panel found; menu is a HUD overlay");
             } else {
-                logging::info("panorama: HUD panel found; menu opens the game menu");
+                logging::info("panorama: main menu panel found; HUD not available");
             }
         }
 
-        let visible = main.map(|panel| self.panel_visible(panel)).unwrap_or(false);
-        if !visible {
-            self.menu_open = false;
-        }
-
-        let ready = main.is_some_and(|panel| {
-            self.get_attribute(panel, self.ready_symbol, "")
-                .is_some_and(|value| value == "1")
-        });
-        if let Some(main) = main {
-            if !ready && visible {
-                self.run_script(engine, main, &menu::create_script(config));
-                self.menu_ready = self
-                    .get_attribute(main, self.ready_symbol, "")
-                    .is_some_and(|value| value == "1");
-                if self.menu_ready {
-                    logging::info("panorama: settings menu created");
-                }
-            } else {
-                self.menu_ready = ready;
+        let ready = self
+            .get_attribute(context, self.ready_symbol, "")
+            .is_some_and(|value| value == "1");
+        if !ready {
+            self.run_script(engine, context, &menu::create_script(config));
+            self.menu_ready = self
+                .get_attribute(context, self.ready_symbol, "")
+                .is_some_and(|value| value == "1");
+            if self.menu_ready {
+                logging::info("panorama: overlay menu created");
             }
         } else {
-            self.menu_ready = false;
+            self.menu_ready = true;
         }
 
-        if ingame_ui::take_panorama_toggle() {
-            if let Some(main) = main {
-                if self.menu_open && visible {
-                    self.run_script(
-                        engine,
-                        main,
-                        "GameInterfaceAPI.ConsoleCommand('gameui_hide');",
-                    );
-                    self.menu_open = false;
-                    self.pending_open_at = None;
-                } else if visible {
-                    self.open_menu(engine, main);
-                } else if self.pending_open_at.is_none() {
-                    let context = hud.unwrap_or(main);
-                    self.run_script(
-                        engine,
-                        context,
-                        "GameInterfaceAPI.ConsoleCommand('gameui_activate');",
-                    );
-                    self.pending_open_at = Some(Instant::now());
-                    logging::info("panorama: requesting the game menu");
-                }
-            } else if let Some(context) = hud {
-                if self.pending_open_at.is_none() {
-                    self.run_script(
-                        engine,
-                        context,
-                        "GameInterfaceAPI.ConsoleCommand('gameui_activate');",
-                    );
-                    self.pending_open_at = Some(Instant::now());
-                    logging::info("panorama: requesting the game menu");
-                }
-            }
+        let insert_down = crate::ingame_ui::insert_key_down().unwrap_or(false);
+        let toggle_requested = insert_down && !self.insert_down;
+        self.insert_down = insert_down;
+        if toggle_requested && self.menu_ready {
+            self.run_script(engine, context, menu::TOGGLE_SCRIPT);
         }
-
-        if let Some(started) = self.pending_open_at {
-            if let Some(main) = main {
-                if visible && self.menu_ready {
-                    self.open_menu(engine, main);
-                } else if started.elapsed() > Duration::from_secs(3) {
-                    self.pending_open_at = None;
-                    logging::warn("panorama: menu did not become ready after gameui_activate");
-                }
-            } else if started.elapsed() > Duration::from_secs(3) {
-                self.pending_open_at = None;
-                logging::warn("panorama: game menu did not appear after gameui_activate");
-            }
-        }
-
-        let Some(main) = main else {
-            return Vec::new();
-        };
 
         let mut commands = Vec::new();
         if self.menu_ready {
-            if let Some(raw) = self.get_attribute(main, self.cmd_symbol, "") {
+            if let Some(raw) = self.get_attribute(context, self.cmd_symbol, "") {
                 if !raw.is_empty() {
-                    self.set_attribute(main, self.cmd_symbol, "");
+                    self.set_attribute(context, self.cmd_symbol, "");
                     for line in raw.lines() {
                         let Some((key, value)) = line.split_once('=') else {
                             continue;
@@ -254,20 +199,6 @@ impl Panorama {
         self.run_script(engine, hud, &script);
     }
 
-    fn open_menu(&mut self, engine: usize, main: usize) {
-        if !self.menu_ready {
-            self.pending_open_at = Some(Instant::now());
-            return;
-        }
-        self.run_script(
-            engine,
-            main,
-            "MainMenu.NavigateToTab('VibeKillMenuTab','');",
-        );
-        self.menu_open = true;
-        self.pending_open_at = None;
-    }
-
     fn ensure_symbols(&mut self, engine: usize) -> bool {
         if self.cmd_symbol.is_some()
             && self.ready_symbol.is_some()
@@ -295,12 +226,6 @@ impl Panorama {
 
     fn hud_panel(&self) -> Option<usize> {
         panel_from_global(self.offsets.hud_global)
-    }
-
-    fn panel_visible(&self, panel: usize) -> bool {
-        read_checked::<u8>(panel + self.offsets.panel_flags)
-            .map(|flags| flags & 1 != 0)
-            .unwrap_or(false)
     }
 
     fn get_attribute(&self, panel: usize, symbol: Option<i16>, default: &str) -> Option<String> {

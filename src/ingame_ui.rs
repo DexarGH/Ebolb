@@ -135,7 +135,7 @@ fn sdl() -> Option<&'static SdlKeyboard> {
     let loaded = SDL.get_or_init(|| {
         let loaded = SdlKeyboard::load();
         if loaded.is_none() {
-            logging::warn("menu: SDL keyboard state unavailable; INSERT only through X11");
+            logging::warn("menu: SDL keyboard state unavailable; INSERT hotkey disabled");
         }
         loaded
     });
@@ -160,6 +160,13 @@ pub fn sdl_pump_events() {
 
 pub fn keyboard_key_down(scancode: u16) -> Option<bool> {
     sdl()?.key_down(scancode)
+}
+
+/// Reads the physical INSERT key from SDL. The menu toggle is driven from the
+/// game thread, so it works even when the HUD panel does not own keyboard
+/// focus.
+pub fn insert_key_down() -> Option<bool> {
+    sdl()?.insert_down()
 }
 
 /// Reads a mouse button (1 = left, 2 = middle, 3 = right, 4/5 = side buttons).

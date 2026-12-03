@@ -14,6 +14,7 @@ pub const CREATE_SCRIPT: &str = r##"(function(){
     if (!parent) return null;
     var panel = parent.FindChildTraverse(name);
     if (!panel && parent.FindChildInLayoutFile) panel = parent.FindChildInLayoutFile(name);
+    if (!panel) panel = $('#' + name);
     return panel;
   };
   var root = find(hud, 'VK_HUD_ROOT');
@@ -24,7 +25,7 @@ pub const CREATE_SCRIPT: &str = r##"(function(){
   if (root) root.DeleteAsync(0);
   root = $.CreatePanel('Panel', hud, 'VK_HUD_ROOT', {
     hittest: false,
-    style: 'width:100%; height:100%; position:0px 0px; flow-children:none;'
+    style: 'width:100%; height:100%; position:0px 0px; flow-children:none; z-index:0;'
   });
   if (!root) {
     hud.SetAttributeString('vk_hud_ready', '0');
@@ -55,7 +56,7 @@ pub const CREATE_SCRIPT: &str = r##"(function(){
 
   var esp = $.CreatePanel('Panel', root, 'VK_ESP', {
     hittest: false,
-    style: 'width:100%; height:100%; position:0px 0px; flow-children:none;'
+    style: 'width:100%; height:100%; position:0px 0px; flow-children:none; z-index:0;'
   });
   if (!esp) {
     root.DeleteAsync(0);
@@ -99,7 +100,7 @@ pub fn update_script(
 ) -> String {
     let mut script = String::with_capacity(1024 + frame.player_boxes.len() * 96);
     script.push_str(
-        "(function(){var hud=$.GetContextPanel();var find=function(p,n){if(!p)return null;var v=p.FindChildTraverse(n);if(!v&&p.FindChildInLayoutFile)v=p.FindChildInLayoutFile(n);return v;};var root=find(hud,'VK_HUD_ROOT');if(!root){hud.SetAttributeString('vk_hud_ready','0');return;}",
+        "(function(){var hud=$.GetContextPanel();var find=function(p,n){if(!p)return null;var v=p.FindChildTraverse(n);if(!v&&p.FindChildInLayoutFile)v=p.FindChildInLayoutFile(n);if(!v)v=$('#'+n);return v;};var root=find(hud,'VK_HUD_ROOT');if(!root){hud.SetAttributeString('vk_hud_ready','0');return;}",
     );
     script.push_str(if in_game {
         "root.visible=true;"

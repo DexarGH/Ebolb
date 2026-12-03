@@ -32,24 +32,89 @@ const HOTKEYS: &[(&str, &str)] = &[
     ("key:22", "S"),
 ];
 
+/// Runs the menu toggle that was published by the creation script.
+///
+/// The game thread reads INSERT through SDL and calls this script, so the
+/// toggle does not depend on the HUD panel owning keyboard focus.
+pub const TOGGLE_SCRIPT: &str = r##"(function(){
+  var api = (typeof UiToolkitAPI !== 'undefined' && UiToolkitAPI.GetGlobalObject) ? UiToolkitAPI.GetGlobalObject() : null;
+  if (api && typeof api.vkToggleMenu === 'function') { api.vkToggleMenu(); return; }
+  $.GetContextPanel().SetAttributeString('vk_ready', '0');
+})()"##;
+
 /// Builds the one-shot script that creates the menu and its initial values.
 const CREATE_TEMPLATE: &str = r##"(function(){
   var data = __DATA__;
-  var context = $.GetContextPanel();
-  var content = $('#JsMainMenuContent');
-  if (!content) return;
-  var root = context.FindChildTraverse('VibeKillMenuTab');
-  if (root && !root.FindChildTraverse('VK_Window')) {
+  var hud = $.GetContextPanel();
+  var context = hud;
+  var find = function (parent, name) {
+    if (!parent) return null;
+    var panel = parent.FindChildTraverse(name);
+    if (!panel && parent.FindChildInLayoutFile) panel = parent.FindChildInLayoutFile(name);
+    if (!panel) panel = $('#' + name);
+    return panel;
+  };
+  var menuRoot = function () { return find(hud, 'VK_MENU_ROOT'); };
+  var releaseInput = function (root) {
+    if (!root) return;
+    var handle = root.GetAttributeString('vk_deny', '');
+    if (!handle) return;
+    root.SetAttributeString('vk_deny', '');
+    try { UiToolkitAPI.ReleaseDenyInputFlagsToGame(handle); }
+    catch (e) { $.Msg('VK: release input failed: ' + e); }
+  };
+  var hideMenu = function () {
+    var root = menuRoot();
+    if (!root) return;
+    releaseInput(root);
+    if (root.SetMouseCapture) root.SetMouseCapture(false);
+    root.visible = false;
+    hud.SetAttributeString('vk_menu_open', '0');
+  };
+  var showMenu = function () {
+    var root = menuRoot();
+    if (!root) return;
+    root.visible = true;
+    if (root.SetFocus) root.SetFocus();
+    if (root.SetMouseCapture) root.SetMouseCapture(true);
+    if (!root.GetAttributeString('vk_deny', '') && typeof UiToolkitAPI !== 'undefined' && UiToolkitAPI.AddDenyInputFlagsToGame) {
+      try {
+        var handle = UiToolkitAPI.AddDenyInputFlagsToGame(root, 'VibeKillMenu', 'CaptureMouse');
+        if (handle) root.SetAttributeString('vk_deny', String(handle));
+      } catch (e) { $.Msg('VK: input capture failed: ' + e); }
+    }
+    hud.SetAttributeString('vk_menu_open', '1');
+  };
+  var toggleMenu = function () {
+    var root = menuRoot();
+    if (!root) {
+      hud.SetAttributeString('vk_ready', '0');
+      return;
+    }
+    if (root.visible) hideMenu(); else showMenu();
+  };
+  try {
+    var api = (typeof UiToolkitAPI !== 'undefined' && UiToolkitAPI.GetGlobalObject) ? UiToolkitAPI.GetGlobalObject() : null;
+    if (api) {
+      api.vkToggleMenu = toggleMenu;
+      api.vkHideMenu = hideMenu;
+    }
+  } catch (e) { $.Msg('VK: menu global publish failed: ' + e); }
+  var root = menuRoot();
+  if (root && !find(root, 'VK_Window')) {
     root.DeleteAsync(0);
     root = null;
   }
   if (!root) {
-    root = $.CreatePanel('Panel', content, 'VibeKillMenuTab', {
+    root = $.CreatePanel('Panel', hud, 'VK_MENU_ROOT', {
       hittest: true,
-      style: 'width:100%; height:100%; flow-children:none;'
+      style: 'width:100%; height:100%; position:0px 0px; flow-children:none; z-index:100; background-color:#00000000;'
     });
     root.visible = false;
-    root.AddClass('mainmenu-content--hidden');
+    root.SetAttributeString('vk_deny', '');
+    hud.SetAttributeString('vk_menu_open', '0');
+    try { $.RegisterKeyBind(root, 'key_escape', hideMenu); }
+    catch (e) { $.Msg('VK: ESC bind failed: ' + e); }
 
     var win = $.CreatePanel('Panel', root, 'VK_Window', {
       hittest: true,
@@ -89,9 +154,7 @@ const CREATE_TEMPLATE: &str = r##"(function(){
       text: 'X',
       style: 'font-size:14px; color:#cccccc; horizontal-align:center; vertical-align:center;'
     });
-    close.SetPanelEvent('onactivate', function () {
-      GameInterfaceAPI.ConsoleCommand('gameui_hide');
-    });
+    close.SetPanelEvent('onactivate', hideMenu);
     close.SetPanelEvent('onmouseover', function () {
       close.style.backgroundColor = '#ff5a5a22';
       close.style.borderColor = '#ff8a8a55';
@@ -830,7 +893,9 @@ mod tests {
         for tab in ["Бомба", "ESP", "HUD", "Combat"] {
             assert!(script.contains(tab), "missing tab {tab}");
         }
-        assert!(script.contains("VibeKillMenuTab"));
+        assert!(script.contains("VK_MENU_ROOT"));
+        assert!(script.contains("GetGlobalObject"));
+        assert!(script.contains("AddDenyInputFlagsToGame"));
         assert!(script.contains("vk_ready"));
         assert!(!script.contains("\\'\\'"));
     }
