@@ -590,10 +590,10 @@ impl RcsSettings {
         match name {
             "enabled" => self.enabled = parse_bool(value),
             "strength_pitch" => {
-                self.strength_pitch = parse_f32(value, self.strength_pitch).clamp(0.0, 1.0)
+                self.strength_pitch = parse_f32(value, self.strength_pitch).clamp(0.0, 2.0)
             }
             "strength_yaw" => {
-                self.strength_yaw = parse_f32(value, self.strength_yaw).clamp(0.0, 1.0)
+                self.strength_yaw = parse_f32(value, self.strength_yaw).clamp(0.0, 2.0)
             }
             "smooth" => self.smooth = parse_f32(value, self.smooth).clamp(1.0, 20.0),
             "acceleration" => {

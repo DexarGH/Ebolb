@@ -184,8 +184,8 @@ impl Game<'_> {
         // -(aim_punch.x - previous.x)`. Reproduce that sign here so the RCS
         // compensates recoil instead of amplifying it.
         let target = Vec2::new(
-            -delta.x * settings.strength_pitch.clamp(0.0, 1.0),
-            delta.y * settings.strength_yaw.clamp(0.0, 1.0),
+            -delta.x * settings.strength_pitch.clamp(0.0, 2.0),
+            -delta.y * settings.strength_yaw.clamp(0.0, 2.0),
         ) / smooth;
         // Small deltas still run through the controller: whatever the previous
         // ticks did not deliver is settled instead of freezing mid-correction.
