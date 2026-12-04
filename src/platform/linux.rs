@@ -117,6 +117,7 @@ fn module_from_maps(name: &str, maps: &str) -> Option<Module> {
             segments.push(Segment {
                 start: mapping.start,
                 end: mapping.end,
+                writable: mapping.writable,
             });
             last_end = last_end.max(mapping.end);
         }
@@ -139,6 +140,7 @@ fn module_from_maps(name: &str, maps: &str) -> Option<Module> {
             segments.push(Segment {
                 start: mapping.start,
                 end: mapping.end,
+                writable: mapping.writable,
             });
             last_end = mapping.end;
         }

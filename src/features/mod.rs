@@ -7,12 +7,14 @@ pub mod aimbot;
 mod bomb_timer;
 mod esp;
 mod glow;
+mod night_mode;
 mod plant_alert;
 
 pub use aimbot::{angle_delta, angles_from_vector, angles_to_fov, distance_scale, vec2_clamp};
 pub use bomb_timer::BombTimer;
 pub use esp::{Esp, FovCircle};
 pub use glow::{hsb_to_rgb, GlowColor, GlowStyle, GlowTarget, ModelGlow, OutlineGlow};
+pub use night_mode::NightMode;
 pub use plant_alert::BombPlantAlert;
 
 use crate::config::Config;
@@ -32,6 +34,20 @@ pub struct BombTimerView {
 #[derive(Clone, Debug, PartialEq)]
 pub struct PlantAlertView {
     pub seconds_to_arming_end: f32,
+}
+
+/// Desired world exposure for one frame. The runtime writes it to the live
+/// post-processing volume and tonemap controller.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NightModeView {
+    pub brightness: f32,
+    pub compensation: f32,
+    pub post_processing: bool,
+    pub tonemap_controller: bool,
+    pub sky: bool,
+    pub lights: bool,
+    /// Scale the engine's baked world lighting.
+    pub world_light: bool,
 }
 
 /// Screen-space circle showing the aimbot FOV.
@@ -66,6 +82,7 @@ pub struct Frame {
     pub player_boxes: Vec<PlayerBox>,
     pub model_glow: Vec<GlowTarget>,
     pub outline_glow: Vec<GlowTarget>,
+    pub night_mode: Option<NightModeView>,
     pub fov_circle: Option<FovCircleView>,
 }
 
@@ -76,6 +93,7 @@ impl Frame {
         self.player_boxes.clear();
         self.model_glow.clear();
         self.outline_glow.clear();
+        self.night_mode = None;
         self.fov_circle = None;
     }
 }
@@ -93,6 +111,7 @@ pub fn default_features() -> Vec<Box<dyn Feature>> {
         Box::new(Esp::default()),
         Box::new(ModelGlow::default()),
         Box::new(OutlineGlow::default()),
+        Box::new(NightMode::default()),
         Box::new(FovCircle::default()),
     ]
 }
@@ -178,6 +197,25 @@ mod tests {
                 seconds_to_arming_end: 2.5
             })
         );
+    }
+
+    #[test]
+    fn night_mode_is_off_by_default_and_publishes_when_enabled() {
+        let mut frame = Frame::default();
+        NightMode::default().update(&Config::default(), &world(), &mut frame);
+        assert!(frame.night_mode.is_none());
+
+        let mut config = Config::default();
+        config.night_mode.enabled = true;
+        config.night_mode.brightness = 0.2;
+        NightMode::default().update(&config, &world(), &mut frame);
+        let view = frame.night_mode.as_ref().unwrap();
+        assert_eq!(view.brightness, 0.2);
+        assert!(view.post_processing);
+        assert!(view.tonemap_controller);
+        assert!(view.sky);
+        assert!(view.lights);
+        assert!(view.world_light);
     }
 
     #[test]

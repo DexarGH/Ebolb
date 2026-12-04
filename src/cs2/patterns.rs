@@ -130,4 +130,19 @@ mod linux {
     pub const BOMB_DEFUSE_END: PatternSpec = PatternSpec::new("74 ? F3 0F 10 80 ? ? ? ? 4C")
         .add(6)
         .read();
+
+    // Night mode
+    /// `C_EnvSky::ForceUpdateSkybox` — the client method that rebuilds the
+    /// cached skybox render state from the entity's material, tint and
+    /// brightness.
+    ///
+    /// A raw write to `m_vTintColor`/`m_flBrightnessScale` only changes the
+    /// entity's datatable; the renderer keeps drawing the cached state until
+    /// this runs (advancedfx's `mirv_sky` calls it, cs2-internal calls the
+    /// equivalent by signature). Bytes are the head of the Linux client
+    /// function: `push rbp; mov rbp, rsp; push r15..rbx; mov rbx, rdi;
+    /// sub rsp, 0xd8; cmpq $0, 0x1020(rdi)` (the material handle check).
+    pub const NIGHT_SKYBOX_UPDATE: PatternSpec = PatternSpec::new(
+        "55 48 89 E5 41 57 41 56 41 55 41 54 53 48 89 FB 48 81 EC D8 00 00 00 48 83 BF 20 10 00 00 00",
+    );
 }

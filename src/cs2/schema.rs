@@ -261,6 +261,669 @@ impl PhysicsOffsets {
     }
 }
 
+/// Field offsets for world lighting control (night mode).
+///
+/// `CPlayer_CameraServices` exposes the active post-processing volume and the
+/// tonemap controller as entity handles. Writing both sources gives the same
+/// result as the two common night-mode approaches: the map's post-processing
+/// volume clamp and the final auto-exposure range. The live schema is always
+/// preferred; the fallback values are a known client build.
+///
+/// The day/night entity set (`LightingOffsets`) is separate: those values are
+/// read from the map's `env_sky`, `env_global_light`, `env_gradient_fog` and
+/// light entities.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WorldOffsets {
+    /// `C_BasePlayerPawn::m_pCameraServices`.
+    pub camera_services: i32,
+    /// `CPlayer_CameraServices::m_hActivePostProcessingVolume`.
+    pub active_pp_volume: i32,
+    /// `CPlayer_CameraServices::m_hTonemapController`.
+    pub tonemap_controller: i32,
+    /// `C_PostProcessingVolume::m_flMinExposure`.
+    pub pp_min_exposure: i32,
+    /// `C_PostProcessingVolume::m_flMaxExposure`.
+    pub pp_max_exposure: i32,
+    /// `C_PostProcessingVolume::m_flExposureCompensation`.
+    pub pp_compensation: i32,
+    /// `C_PostProcessingVolume::m_flExposureFadeSpeedUp`.
+    pub pp_fade_up: i32,
+    /// `C_PostProcessingVolume::m_flExposureFadeSpeedDown`.
+    pub pp_fade_down: i32,
+    /// `C_PostProcessingVolume::m_flTonemapEVSmoothingRange`.
+    pub pp_smoothing: i32,
+    /// `C_PostProcessingVolume::m_bExposureControl`.
+    pub pp_exposure_control: i32,
+    /// `C_TonemapController2::m_flAutoExposureMin`.
+    pub tm_min_exposure: i32,
+    /// `C_TonemapController2::m_flAutoExposureMax`.
+    pub tm_max_exposure: i32,
+    /// `C_TonemapController2::m_flExposureAdaptationSpeedUp`.
+    pub tm_adapt_up: i32,
+    /// `C_TonemapController2::m_flExposureAdaptationSpeedDown`.
+    pub tm_adapt_down: i32,
+    /// `C_TonemapController2::m_flTonemapEVSmoothingRange`.
+    pub tm_smoothing: i32,
+}
+
+impl WorldOffsets {
+    /// Fallback values from a known CS2 client build. Post-processing and
+    /// tonemap fields move with game updates, so the live schema is preferred.
+    pub const fn fallback() -> Self {
+        Self {
+            camera_services: 0x1328,
+            active_pp_volume: 0x200,
+            tonemap_controller: 0xa8,
+            pp_min_exposure: 0x11a4,
+            pp_max_exposure: 0x11a8,
+            pp_compensation: 0x11ac,
+            pp_fade_up: 0x11b0,
+            pp_fade_down: 0x11b4,
+            pp_smoothing: 0x11b8,
+            pp_exposure_control: 0x11bd,
+            // Linux `C_TonemapController2` layout (the old 0x6xx values were
+            // the Windows one and landed outside the entity).
+            tm_min_exposure: 0x77c,
+            tm_max_exposure: 0x780,
+            tm_adapt_up: 0x784,
+            tm_adapt_down: 0x788,
+            tm_smoothing: 0x78c,
+        }
+    }
+
+    pub fn is_ready(&self) -> bool {
+        self.camera_services > 0
+            && self.active_pp_volume > 0
+            && self.pp_min_exposure > 0
+            && self.pp_max_exposure > 0
+            && self.pp_exposure_control > 0
+    }
+
+    fn fill_missing(&mut self, fallback: &Self) {
+        let merge = |value: &mut i32, fallback: i32| {
+            if *value <= 0 {
+                *value = fallback;
+            }
+        };
+        merge(&mut self.camera_services, fallback.camera_services);
+        merge(&mut self.active_pp_volume, fallback.active_pp_volume);
+        merge(&mut self.tonemap_controller, fallback.tonemap_controller);
+        merge(&mut self.pp_min_exposure, fallback.pp_min_exposure);
+        merge(&mut self.pp_max_exposure, fallback.pp_max_exposure);
+        merge(&mut self.pp_compensation, fallback.pp_compensation);
+        merge(&mut self.pp_fade_up, fallback.pp_fade_up);
+        merge(&mut self.pp_fade_down, fallback.pp_fade_down);
+        merge(&mut self.pp_smoothing, fallback.pp_smoothing);
+        merge(&mut self.pp_exposure_control, fallback.pp_exposure_control);
+        merge(&mut self.tm_min_exposure, fallback.tm_min_exposure);
+        merge(&mut self.tm_max_exposure, fallback.tm_max_exposure);
+        merge(&mut self.tm_adapt_up, fallback.tm_adapt_up);
+        merge(&mut self.tm_adapt_down, fallback.tm_adapt_down);
+        merge(&mut self.tm_smoothing, fallback.tm_smoothing);
+    }
+
+    fn from_scope(scope: &ModuleScope) -> Self {
+        let field = |class: &str, name: &str| scope.offset(class, name).unwrap_or(0);
+        Self {
+            camera_services: field("C_BasePlayerPawn", "m_pCameraServices"),
+            active_pp_volume: field("CPlayer_CameraServices", "m_hActivePostProcessingVolume"),
+            tonemap_controller: field("CPlayer_CameraServices", "m_hTonemapController"),
+            pp_min_exposure: field("C_PostProcessingVolume", "m_flMinExposure"),
+            pp_max_exposure: field("C_PostProcessingVolume", "m_flMaxExposure"),
+            pp_compensation: field("C_PostProcessingVolume", "m_flExposureCompensation"),
+            pp_fade_up: field("C_PostProcessingVolume", "m_flExposureFadeSpeedUp"),
+            pp_fade_down: field("C_PostProcessingVolume", "m_flExposureFadeSpeedDown"),
+            pp_smoothing: field("C_PostProcessingVolume", "m_flTonemapEVSmoothingRange"),
+            pp_exposure_control: field("C_PostProcessingVolume", "m_bExposureControl"),
+            tm_min_exposure: field("C_TonemapController2", "m_flAutoExposureMin"),
+            tm_max_exposure: field("C_TonemapController2", "m_flAutoExposureMax"),
+            tm_adapt_up: field("C_TonemapController2", "m_flExposureAdaptationSpeedUp"),
+            tm_adapt_down: field("C_TonemapController2", "m_flExposureAdaptationSpeedDown"),
+            tm_smoothing: field("C_TonemapController2", "m_flTonemapEVSmoothingRange"),
+        }
+    }
+}
+
+/// Field offsets for the map entities that make up an actual day/night
+/// transition: the environment sky tint, the global light (sun/moon), the
+/// gradient fog and the dynamic light entities.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LightingOffsets {
+    pub sky: SkyOffsets,
+    /// Absolute field offsets for a `C_GlobalLight` entity (the embedded
+    /// `CGlobalLightBase` already included).
+    pub global_light: GlobalLightOffsets,
+    pub fog: FogOffsets,
+    pub cubemap_fog: CubemapFogOffsets,
+    pub barn_light: BarnLightOffsets,
+    /// `C_EnvCombinedLightProbeVolume` — the map's baked light probe volume.
+    ///
+    /// Modern CS2 maps no longer ship `env_global_light`; their sun and
+    /// ambient light are baked into this volume, whose colour and brightness
+    /// still scale that light at render time. On such maps this is the only
+    /// live lever for the world lighting.
+    pub probe: ProbeOffsets,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SkyOffsets {
+    /// `C_EnvSky::m_vTintColor` (Color/RGBA bytes).
+    pub tint: i32,
+    /// `C_EnvSky::m_vTintColorLightingOnly`.
+    pub tint_lighting: i32,
+    /// `C_EnvSky::m_flBrightnessScale`.
+    pub brightness: i32,
+    /// `C_EnvSky::m_bStartDisabled` (a map can ship the sky disabled).
+    pub start_disabled: i32,
+    /// `C_EnvSky::m_bEnabled`.
+    pub enabled: i32,
+}
+
+/// Offset of the embedded `CGlobalLightBase` inside `C_GlobalLight`.
+///
+/// The base class fields are not repeated in `C_GlobalLight`'s own schema
+/// entry, so a schema lookup only yields the base-relative offset. Writing
+/// those values without the shift lands in unrelated entity data.
+///
+/// The base sits right after the inherited `C_BaseEntity` and ends at the
+/// entity's first own field: `C_GlobalLight::m_WindClothForceHandle` (+0xC40 in
+/// the current Linux build) directly follows the base, whose last field
+/// `m_hEnvSky` is at +0x4BC, i.e. `CGlobalLightBase` is 0x4C0 bytes and starts
+/// at 0xC40 - 0x4C0 = 0x780. The old 0x600 value came from a Windows build
+/// with a smaller `C_BaseEntity`; with it every sun write landed 0x180 bytes
+/// too early, in unrelated entity data.
+pub const GLOBAL_LIGHT_BASE_OFFSET: i32 = 0x780;
+
+/// `sizeof(CGlobalLightBase)`: its last field `m_hEnvSky` is at +0x4BC.
+pub const GLOBAL_LIGHT_BASE_SIZE: i32 = 0x4c0;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GlobalLightOffsets {
+    /// `CGlobalLightBase::m_SpotLightAngles` (QAngle: pitch/yaw/roll).
+    pub angles: i32,
+    /// `CGlobalLightBase::m_LightColor`.
+    pub light_color: i32,
+    pub ambient1: i32,
+    pub ambient2: i32,
+    pub ambient3: i32,
+    pub ambient_scale1: i32,
+    pub ambient_scale2: i32,
+    pub ground_scale: i32,
+    /// `CGlobalLightBase::m_flLightScale` (sun/moon intensity).
+    pub light_scale: i32,
+    /// `CGlobalLightBase::m_flCloudScale`.
+    pub cloud_scale: i32,
+    pub cloud1_speed: i32,
+    pub cloud2_speed: i32,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FogOffsets {
+    /// `C_GradientFog::m_fogColor`.
+    pub color: i32,
+    /// `C_GradientFog::m_flFogStrength`.
+    pub strength: i32,
+    /// `C_GradientFog::m_bStartDisabled`.
+    pub start_disabled: i32,
+    /// `C_GradientFog::m_bIsEnabled`.
+    pub enabled: i32,
+    /// `C_GradientFog::m_flFogStartDistance`.
+    pub start_distance: i32,
+    /// `C_GradientFog::m_flFogEndDistance`.
+    pub end_distance: i32,
+    /// `C_GradientFog::m_bHeightFogEnabled`.
+    pub height_fog_enabled: i32,
+    /// `C_GradientFog::m_flFogStartHeight`.
+    pub start_height: i32,
+    /// `C_GradientFog::m_flFogEndHeight`.
+    pub end_height: i32,
+    /// `C_GradientFog::m_flFogMaxOpacity`.
+    pub max_opacity: i32,
+    /// `C_GradientFog::m_flFogFalloffExponent`.
+    pub falloff: i32,
+    /// `C_GradientFog::m_flFogVerticalExponent`.
+    pub vertical_exponent: i32,
+    /// `C_GradientFog::m_flFadeTime`.
+    pub fade_time: i32,
+}
+
+/// `C_EnvCubemapFog` — the distance/height fog the sky cubemap is drawn with.
+/// A reference night map raises its opacity and lowers the LOD bias, which is
+/// what gives the horizon its haze; it is not baked into the lightmaps, so it
+/// can be reproduced on any map.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CubemapFogOffsets {
+    pub start_distance: i32,
+    pub end_distance: i32,
+    pub falloff: i32,
+    pub height_fog_enabled: i32,
+    pub height_end: i32,
+    pub height_exponent: i32,
+    pub lod_bias: i32,
+    pub active: i32,
+    pub max_opacity: i32,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ProbeOffsets {
+    /// `C_EnvCombinedLightProbeVolume::m_Entity_Color`.
+    pub color: i32,
+    /// `m_Entity_flBrightness`.
+    pub brightness: i32,
+    /// `m_Entity_bStartDisabled`.
+    pub start_disabled: i32,
+    /// `m_Entity_bEnabled`.
+    pub enabled: i32,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BarnLightOffsets {
+    /// `C_BarnLight::m_bEnabled`.
+    pub enabled: i32,
+    /// `C_BarnLight::m_flBrightness`.
+    pub brightness: i32,
+    /// `C_BarnLight::m_flBrightnessScale`.
+    pub brightness_scale: i32,
+    /// `C_BarnLight::m_nDirectLight` — the flag that makes the light
+    /// contribute to direct lighting.
+    pub direct_light: i32,
+    /// `C_BarnLight::m_flFogStrength` — the volumetric halo around the light.
+    pub fog_strength: i32,
+}
+
+impl LightingOffsets {
+    pub const fn fallback() -> Self {
+        Self {
+            // Linux client layout (the old 0x10xx values were the Windows
+            // one; on Linux they point past the entity's sky fields).
+            sky: SkyOffsets {
+                tint: 0x1034,
+                tint_lighting: 0x1038,
+                brightness: 0x103c,
+                start_disabled: 0x1030,
+                enabled: 0x1054,
+            },
+            global_light: GlobalLightOffsets {
+                angles: GLOBAL_LIGHT_BASE_OFFSET + 0x20,
+                light_color: GLOBAL_LIGHT_BASE_OFFSET + 0x6c,
+                ambient1: GLOBAL_LIGHT_BASE_OFFSET + 0x70,
+                ambient2: GLOBAL_LIGHT_BASE_OFFSET + 0x74,
+                ambient3: GLOBAL_LIGHT_BASE_OFFSET + 0x78,
+                ambient_scale1: GLOBAL_LIGHT_BASE_OFFSET + 0xb0,
+                ambient_scale2: GLOBAL_LIGHT_BASE_OFFSET + 0xb4,
+                ground_scale: GLOBAL_LIGHT_BASE_OFFSET + 0xb8,
+                light_scale: GLOBAL_LIGHT_BASE_OFFSET + 0xbc,
+                cloud_scale: GLOBAL_LIGHT_BASE_OFFSET + 0x90,
+                cloud1_speed: GLOBAL_LIGHT_BASE_OFFSET + 0x94,
+                cloud2_speed: GLOBAL_LIGHT_BASE_OFFSET + 0x9c,
+            },
+            fog: FogOffsets {
+                color: 0x7ac,
+                strength: 0x7b0,
+                start_disabled: 0x7b8,
+                enabled: 0x7b9,
+                start_distance: 0x788,
+                end_distance: 0x78c,
+                height_fog_enabled: 0x790,
+                start_height: 0x794,
+                end_height: 0x798,
+                max_opacity: 0x7a0,
+                falloff: 0x7a4,
+                vertical_exponent: 0x7a8,
+                fade_time: 0x7b4,
+            },
+            cubemap_fog: CubemapFogOffsets {
+                start_distance: 0x780,
+                end_distance: 0x77c,
+                falloff: 0x784,
+                height_fog_enabled: 0x788,
+                height_end: 0x790,
+                height_exponent: 0x798,
+                lod_bias: 0x79c,
+                active: 0x7a0,
+                max_opacity: 0x7a4,
+            },
+            barn_light: BarnLightOffsets {
+                enabled: 0x1020,
+                brightness: 0x1030,
+                brightness_scale: 0x1034,
+                direct_light: 0x1038,
+                fog_strength: 0x118c,
+            },
+            probe: ProbeOffsets {
+                color: 0x898,
+                brightness: 0x89c,
+                start_disabled: 0x910,
+                enabled: 0x951,
+            },
+        }
+    }
+
+    fn fill_missing(&mut self, fallback: &Self) {
+        let merge = |value: &mut i32, fallback: i32| {
+            if *value <= 0 {
+                *value = fallback;
+            }
+        };
+        merge(&mut self.sky.tint, fallback.sky.tint);
+        merge(&mut self.sky.tint_lighting, fallback.sky.tint_lighting);
+        merge(&mut self.sky.brightness, fallback.sky.brightness);
+        merge(&mut self.sky.start_disabled, fallback.sky.start_disabled);
+        merge(&mut self.sky.enabled, fallback.sky.enabled);
+
+        merge(&mut self.global_light.angles, fallback.global_light.angles);
+        merge(
+            &mut self.global_light.light_color,
+            fallback.global_light.light_color,
+        );
+        merge(&mut self.global_light.ambient1, fallback.global_light.ambient1);
+        merge(&mut self.global_light.ambient2, fallback.global_light.ambient2);
+        merge(&mut self.global_light.ambient3, fallback.global_light.ambient3);
+        merge(
+            &mut self.global_light.ambient_scale1,
+            fallback.global_light.ambient_scale1,
+        );
+        merge(
+            &mut self.global_light.ambient_scale2,
+            fallback.global_light.ambient_scale2,
+        );
+        merge(
+            &mut self.global_light.ground_scale,
+            fallback.global_light.ground_scale,
+        );
+        merge(
+            &mut self.global_light.light_scale,
+            fallback.global_light.light_scale,
+        );
+        merge(
+            &mut self.global_light.cloud_scale,
+            fallback.global_light.cloud_scale,
+        );
+        merge(
+            &mut self.global_light.cloud1_speed,
+            fallback.global_light.cloud1_speed,
+        );
+        merge(
+            &mut self.global_light.cloud2_speed,
+            fallback.global_light.cloud2_speed,
+        );
+
+        merge(&mut self.fog.color, fallback.fog.color);
+        merge(&mut self.fog.strength, fallback.fog.strength);
+        merge(&mut self.fog.start_disabled, fallback.fog.start_disabled);
+        merge(&mut self.fog.enabled, fallback.fog.enabled);
+        merge(&mut self.fog.start_distance, fallback.fog.start_distance);
+        merge(&mut self.fog.end_distance, fallback.fog.end_distance);
+        merge(
+            &mut self.fog.height_fog_enabled,
+            fallback.fog.height_fog_enabled,
+        );
+        merge(&mut self.fog.start_height, fallback.fog.start_height);
+        merge(&mut self.fog.end_height, fallback.fog.end_height);
+        merge(&mut self.fog.max_opacity, fallback.fog.max_opacity);
+        merge(&mut self.fog.falloff, fallback.fog.falloff);
+        merge(
+            &mut self.fog.vertical_exponent,
+            fallback.fog.vertical_exponent,
+        );
+        merge(&mut self.fog.fade_time, fallback.fog.fade_time);
+
+        merge(
+            &mut self.cubemap_fog.start_distance,
+            fallback.cubemap_fog.start_distance,
+        );
+        merge(
+            &mut self.cubemap_fog.end_distance,
+            fallback.cubemap_fog.end_distance,
+        );
+        merge(
+            &mut self.cubemap_fog.falloff,
+            fallback.cubemap_fog.falloff,
+        );
+        merge(
+            &mut self.cubemap_fog.height_fog_enabled,
+            fallback.cubemap_fog.height_fog_enabled,
+        );
+        merge(
+            &mut self.cubemap_fog.height_end,
+            fallback.cubemap_fog.height_end,
+        );
+        merge(
+            &mut self.cubemap_fog.height_exponent,
+            fallback.cubemap_fog.height_exponent,
+        );
+        merge(&mut self.cubemap_fog.lod_bias, fallback.cubemap_fog.lod_bias);
+        merge(&mut self.cubemap_fog.active, fallback.cubemap_fog.active);
+        merge(
+            &mut self.cubemap_fog.max_opacity,
+            fallback.cubemap_fog.max_opacity,
+        );
+
+        merge(&mut self.barn_light.enabled, fallback.barn_light.enabled);
+        merge(
+            &mut self.barn_light.brightness,
+            fallback.barn_light.brightness,
+        );
+        merge(
+            &mut self.barn_light.brightness_scale,
+            fallback.barn_light.brightness_scale,
+        );
+        merge(
+            &mut self.barn_light.direct_light,
+            fallback.barn_light.direct_light,
+        );
+        merge(
+            &mut self.barn_light.fog_strength,
+            fallback.barn_light.fog_strength,
+        );
+
+        merge(&mut self.probe.color, fallback.probe.color);
+        merge(&mut self.probe.brightness, fallback.probe.brightness);
+        merge(&mut self.probe.start_disabled, fallback.probe.start_disabled);
+        merge(&mut self.probe.enabled, fallback.probe.enabled);
+    }
+
+    fn from_scope(scope: &ModuleScope) -> Self {
+        let sky = |name: &str| scope.offset("C_EnvSky", name).unwrap_or(0);
+        // `C_GlobalLight` embeds `CGlobalLightBase`; the schema only lists the
+        // base fields under `CGlobalLightBase`, so a field the game repeats on
+        // the entity itself is already absolute; everything else has to be
+        // shifted by the embedded base offset. Derive that offset from the
+        // entity's first own field (`m_WindClothForceHandle`) minus the base
+        // size instead of trusting a build-specific constant.
+        let base = scope
+            .offset("C_GlobalLight", "m_WindClothForceHandle")
+            .filter(|offset| *offset > GLOBAL_LIGHT_BASE_SIZE)
+            .map(|offset| offset - GLOBAL_LIGHT_BASE_SIZE)
+            .unwrap_or(GLOBAL_LIGHT_BASE_OFFSET);
+        let light = |name: &str| {
+            if let Some(absolute) = scope
+                .offset("C_GlobalLight", name)
+                .or_else(|| scope.offset("CEnvGlobalLight", name))
+            {
+                return absolute;
+            }
+            scope
+                .offset("CGlobalLightBase", name)
+                .filter(|offset| *offset > 0)
+                .map(|offset| offset + base)
+                .unwrap_or(0)
+        };
+        let fog = |name: &str| scope.offset("C_GradientFog", name).unwrap_or(0);
+        let cubemap_fog = |name: &str| scope.offset("C_EnvCubemapFog", name).unwrap_or(0);
+        let probe = |name: &str| {
+            scope
+                .offset("C_EnvCombinedLightProbeVolume", name)
+                .unwrap_or(0)
+        };
+        let barn = |name: &str| scope.offset("C_BarnLight", name).unwrap_or(0);
+
+        Self {
+            sky: SkyOffsets {
+                tint: sky("m_vTintColor"),
+                tint_lighting: sky("m_vTintColorLightingOnly"),
+                brightness: sky("m_flBrightnessScale"),
+                start_disabled: sky("m_bStartDisabled"),
+                enabled: sky("m_bEnabled"),
+            },
+            global_light: GlobalLightOffsets {
+                angles: light("m_SpotLightAngles"),
+                light_color: light("m_LightColor"),
+                ambient1: light("m_AmbientColor1"),
+                ambient2: light("m_AmbientColor2"),
+                ambient3: light("m_AmbientColor3"),
+                ambient_scale1: light("m_flAmbientScale1"),
+                ambient_scale2: light("m_flAmbientScale2"),
+                ground_scale: light("m_flGroundScale"),
+                light_scale: light("m_flLightScale"),
+                cloud_scale: light("m_flCloudScale"),
+                cloud1_speed: light("m_flCloud1Speed"),
+                cloud2_speed: light("m_flCloud2Speed"),
+            },
+            fog: FogOffsets {
+                color: fog("m_fogColor"),
+                strength: fog("m_flFogStrength"),
+                start_disabled: fog("m_bStartDisabled"),
+                enabled: fog("m_bIsEnabled"),
+                start_distance: fog("m_flFogStartDistance"),
+                end_distance: fog("m_flFogEndDistance"),
+                height_fog_enabled: fog("m_bHeightFogEnabled"),
+                start_height: fog("m_flFogStartHeight"),
+                end_height: fog("m_flFogEndHeight"),
+                max_opacity: fog("m_flFogMaxOpacity"),
+                falloff: fog("m_flFogFalloffExponent"),
+                vertical_exponent: fog("m_flFogVerticalExponent"),
+                fade_time: fog("m_flFadeTime"),
+            },
+            cubemap_fog: CubemapFogOffsets {
+                start_distance: cubemap_fog("m_flStartDistance"),
+                end_distance: cubemap_fog("m_flEndDistance"),
+                falloff: cubemap_fog("m_flFogFalloffExponent"),
+                height_fog_enabled: cubemap_fog("m_bHeightFogEnabled"),
+                height_end: cubemap_fog("m_flFogHeightEnd"),
+                height_exponent: cubemap_fog("m_flFogHeightExponent"),
+                lod_bias: cubemap_fog("m_flLODBias"),
+                active: cubemap_fog("m_bActive"),
+                max_opacity: cubemap_fog("m_flFogMaxOpacity"),
+            },
+            barn_light: BarnLightOffsets {
+                enabled: barn("m_bEnabled"),
+                brightness: barn("m_flBrightness"),
+                brightness_scale: barn("m_flBrightnessScale"),
+                direct_light: barn("m_nDirectLight"),
+                fog_strength: barn("m_flFogStrength"),
+            },
+            probe: ProbeOffsets {
+                color: probe("m_Entity_Color"),
+                brightness: probe("m_Entity_flBrightness"),
+                start_disabled: probe("m_Entity_bStartDisabled"),
+                enabled: probe("m_Entity_bEnabled"),
+            },
+        }
+    }
+}
+
+/// Resolves the day/night entity fields from the live schema, keeping the
+/// known-build layout for any field the schema does not expose.
+pub fn resolve_lighting_offsets() -> LightingOffsets {
+    let mut offsets = live_lighting_offsets().unwrap_or_default();
+    offsets.fill_missing(&LightingOffsets::fallback());
+    offsets
+}
+
+fn live_lighting_offsets() -> Option<LightingOffsets> {
+    let module = platform::find_module(SCHEMA_MODULE)?;
+    let schema_system = match pattern::resolve(&module, &SCHEMA_SYSTEM) {
+        Ok(Resolved::Address(address)) if address != 0 => address,
+        _ => return None,
+    };
+
+    let schema = Schema::new(&Reader::new(), schema_system)?;
+    let client = schema.library(CLIENT_MODULE)?;
+    Some(LightingOffsets::from_scope(client))
+}
+
+/// Resolves the world lighting offsets from the live schema, falling back to a
+/// known client layout when `libschemasystem.so` cannot be inspected.
+pub fn resolve_world_offsets() -> Option<WorldOffsets> {
+    let module = platform::find_module(SCHEMA_MODULE)?;
+    let schema_system = match pattern::resolve(&module, &SCHEMA_SYSTEM) {
+        Ok(Resolved::Address(address)) if address != 0 => address,
+        _ => return None,
+    };
+
+    let schema = Schema::new(&Reader::new(), schema_system)?;
+    let client = schema.library(CLIENT_MODULE)?;
+    let mut offsets = WorldOffsets::from_scope(client);
+    offsets.fill_missing(&WorldOffsets::fallback());
+    offsets.is_ready().then_some(offsets)
+}
+
+/// Built-in world lighting offsets used when the live schema is unavailable.
+pub fn fallback_world_offsets() -> WorldOffsets {
+    WorldOffsets::fallback()
+}
+
+/// Field tables of every lighting-related class in the live client schema,
+/// with the fields sorted by offset.
+///
+/// The in-game world dump uses these to turn raw entity bytes into named
+/// values. Returns an empty list when the schema module cannot be inspected.
+pub fn lighting_classes() -> Vec<(String, Vec<(String, i32)>)> {
+    let Some(module) = platform::find_module(SCHEMA_MODULE) else {
+        return Vec::new();
+    };
+    let schema_system = match pattern::resolve(&module, &SCHEMA_SYSTEM) {
+        Ok(Resolved::Address(address)) if address != 0 => address,
+        _ => return Vec::new(),
+    };
+
+    let reader = Reader::new();
+    let Some(schema) = Schema::new(&reader, schema_system) else {
+        return Vec::new();
+    };
+    let Some(client) = schema.library(CLIENT_MODULE) else {
+        return Vec::new();
+    };
+
+    let mut classes: Vec<(String, Vec<(String, i32)>)> = client
+        .classes
+        .iter()
+        .filter(|(name, _)| is_lighting_class_name(name))
+        .map(|(name, class)| {
+            let mut fields: Vec<(String, i32)> = class
+                .fields
+                .iter()
+                .map(|(field, offset)| (field.clone(), *offset))
+                .collect();
+            fields.sort_by(|a, b| a.1.cmp(&b.1).then(a.0.cmp(&b.0)));
+            (name.clone(), fields)
+        })
+        .collect();
+    classes.sort_by(|a, b| a.0.cmp(&b.0));
+    classes
+}
+
+/// Class-name shape the world dump treats as lighting-related. Mirrors
+/// `game::dump::is_lighting_class`, kept here so the schema module does not
+/// depend on the game module.
+fn is_lighting_class_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    [
+        "light",
+        "sky",
+        "fog",
+        "probe",
+        "tonemap",
+        "postprocess",
+        "barn",
+        "cubemap",
+        "sun",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+}
+
 /// Resolves the physics mesh/hull field offsets from the live schema, falling
 /// back to known layouts when `libvphysics2.so` is missing from the schema.
 pub fn resolve_physics_offsets() -> PhysicsOffsets {
@@ -316,7 +979,7 @@ pub fn fallback_aim_offsets() -> AimOffsets {
 /// process mappings before it is dereferenced, so a wrong pattern cannot fault
 /// the game process.
 struct Reader {
-    ranges: Vec<(usize, usize)>,
+    ranges: std::sync::Arc<Vec<(usize, usize)>>,
 }
 
 impl Reader {
@@ -500,6 +1163,89 @@ impl Class {
 #[cfg(test)]
 mod tests {
     use super::{AimOffsets, PhysicsOffsets};
+
+    #[test]
+    fn world_fallback_has_every_required_field() {
+        let fallback = super::WorldOffsets::fallback();
+        assert!(fallback.is_ready());
+        assert_eq!(fallback.camera_services, 0x1328);
+        assert_eq!(fallback.active_pp_volume, 0x200);
+        assert_eq!(fallback.tonemap_controller, 0xa8);
+        assert!(fallback.pp_min_exposure > 0);
+        assert!(fallback.pp_max_exposure > 0);
+    }
+
+    #[test]
+    fn lighting_fallback_has_every_required_field() {
+        let fallback = super::LightingOffsets::fallback();
+        // Linux `C_EnvSky` layout.
+        assert_eq!(fallback.sky.tint, 0x1034);
+        assert_eq!(fallback.sky.tint_lighting, 0x1038);
+        assert_eq!(fallback.sky.brightness, 0x103c);
+        assert_eq!(fallback.sky.start_disabled, 0x1030);
+        assert_eq!(fallback.sky.enabled, 0x1054);
+        // `C_GlobalLight` embeds `CGlobalLightBase` right after `C_BaseEntity`:
+        // the base is 0x4C0 bytes and `m_WindClothForceHandle` follows it at
+        // +0xC40, so the base starts at 0x780.
+        assert_eq!(super::GLOBAL_LIGHT_BASE_OFFSET, 0x780);
+        assert_eq!(
+            fallback.global_light.light_color,
+            super::GLOBAL_LIGHT_BASE_OFFSET + 0x6c
+        );
+        assert_eq!(
+            fallback.global_light.light_scale,
+            super::GLOBAL_LIGHT_BASE_OFFSET + 0xbc
+        );
+        assert_eq!(
+            fallback.global_light.angles,
+            super::GLOBAL_LIGHT_BASE_OFFSET + 0x20
+        );
+        assert_eq!(fallback.fog.color, 0x7ac);
+        assert_eq!(fallback.fog.end_distance, 0x78c);
+        assert_eq!(fallback.fog.max_opacity, 0x7a0);
+        assert_eq!(fallback.cubemap_fog.end_distance, 0x77c);
+        assert_eq!(fallback.cubemap_fog.max_opacity, 0x7a4);
+        assert_eq!(fallback.barn_light.brightness, 0x1030);
+        assert_eq!(fallback.barn_light.direct_light, 0x1038);
+        assert_eq!(fallback.barn_light.fog_strength, 0x118c);
+        assert_eq!(fallback.probe.color, 0x898);
+        assert_eq!(fallback.probe.brightness, 0x89c);
+    }
+
+    #[test]
+    fn lighting_fill_missing_keeps_live_values() {
+        let fallback = super::LightingOffsets::fallback();
+        let mut offsets = super::LightingOffsets {
+            sky: super::SkyOffsets {
+                tint: 0x2222,
+                ..super::SkyOffsets::default()
+            },
+            ..super::LightingOffsets::default()
+        };
+        offsets.fill_missing(&fallback);
+
+        assert_eq!(offsets.sky.tint, 0x2222);
+        assert_eq!(offsets.sky.brightness, fallback.sky.brightness);
+        assert_eq!(offsets.barn_light.brightness, fallback.barn_light.brightness);
+        assert_eq!(
+            offsets.global_light.light_scale,
+            fallback.global_light.light_scale
+        );
+    }
+
+    #[test]
+    fn world_fill_missing_keeps_live_values() {
+        let fallback = super::WorldOffsets::fallback();
+        let mut offsets = super::WorldOffsets {
+            pp_min_exposure: 0x2222,
+            ..super::WorldOffsets::default()
+        };
+        offsets.fill_missing(&fallback);
+
+        assert_eq!(offsets.pp_min_exposure, 0x2222);
+        assert_eq!(offsets.active_pp_volume, fallback.active_pp_volume);
+        assert!(offsets.is_ready());
+    }
 
     #[test]
     fn physics_fallback_has_every_required_field() {

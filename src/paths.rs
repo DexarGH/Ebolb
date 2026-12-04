@@ -11,6 +11,11 @@ pub fn vibekill_dir() -> Option<PathBuf> {
     Some(PathBuf::from(base).join(build::VIBEKILL_DIR_NAME))
 }
 
+/// `$HOME/VibeKill/dumps` — world dumps written by the in-game bind.
+pub fn dump_dir() -> Option<PathBuf> {
+    Some(vibekill_dir()?.join("dumps"))
+}
+
 pub fn config_dir() -> Option<PathBuf> {
     Some(vibekill_dir()?.join(build::CONFIG_DIR_NAME))
 }

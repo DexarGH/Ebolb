@@ -496,6 +496,53 @@ fn menu_data(config: &Config) -> String {
     ];
     tabs.push(tab_js("esp", "ESP", esp));
 
+    let world = vec![module_js(
+        "night_mode",
+        "Night Mode",
+        "Ночное небо, солнце, туман и источники света карты",
+        "night_mode.enabled",
+        config.night_mode.enabled,
+        vec![
+            number_js(
+                "Яркость",
+                "night_mode.brightness",
+                config.night_mode.brightness,
+                0.01,
+                1.0,
+                0.01,
+                2,
+                "",
+            ),
+            number_js(
+                "Компенсация",
+                "night_mode.compensation",
+                config.night_mode.compensation,
+                -2.0,
+                2.0,
+                0.05,
+                2,
+                "",
+            ),
+            flag_js(
+                "Post-processing (экспозиция)",
+                "night_mode.post_processing",
+                config.night_mode.post_processing,
+            ),
+            flag_js("Ночное небо", "night_mode.sky", config.night_mode.sky),
+            flag_js(
+                "Приглушить источники света",
+                "night_mode.lights",
+                config.night_mode.lights,
+            ),
+            flag_js(
+                "Приглушить освещение мира",
+                "night_mode.world_light",
+                config.night_mode.world_light,
+            ),
+        ],
+    )];
+    tabs.push(tab_js("world", "World", world));
+
     let hud = vec![
         module_js(
             "fov_circle",
@@ -963,7 +1010,7 @@ mod tests {
     #[test]
     fn script_contains_every_tab_and_escapes_quotes() {
         let script = create_script(&Config::default(), "Hud");
-        for tab in ["Бомба", "ESP", "HUD", "Combat"] {
+        for tab in ["Бомба", "ESP", "World", "HUD", "Combat"] {
             assert!(script.contains(tab), "missing tab {tab}");
         }
         assert!(script.contains("VK_MENU_ROOT"));

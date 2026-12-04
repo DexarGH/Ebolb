@@ -21,11 +21,12 @@ use std::time::{Duration, Instant};
 use crate::build;
 use crate::config::{AimKeyMode, ConfigStore};
 use crate::cs2::{Diagnostics, Offsets};
-use crate::features::{Feature, Frame, default_features};
-use crate::game::Game;
+use crate::features::{default_features, Feature, Frame};
 use crate::game::aimbot::AimbotState;
 use crate::game::rcs::RcsState;
 use crate::game::triggerbot::{self, TriggerbotState};
+use crate::game::Game;
+use crate::game::NightModeState;
 use crate::logging;
 use crate::panorama::{Panorama, PanoramaOffsets};
 use crate::paths;
@@ -52,6 +53,8 @@ struct Shared {
     outline_glow_applied: Vec<usize>,
     /// Entities whose model glow was last applied, see [`Self::outline_glow_applied`].
     model_glow_applied: Vec<usize>,
+    /// Night mode's saved exposure values, restored when it is disabled.
+    night_mode: NightModeState,
     aimbot: AimbotState,
     triggerbot: TriggerbotState,
     rcs: RcsState,
@@ -76,6 +79,8 @@ struct Shared {
     aimbot_hotkey_active: bool,
     triggerbot_hotkey_down: bool,
     triggerbot_hotkey_active: bool,
+    /// Last sampled state of the world-dump bind, for its rising edge.
+    world_dump_key_down: bool,
     trigger_hook_installed: bool,
     last_tick: Instant,
     last_status_log: Instant,
@@ -199,6 +204,40 @@ impl Shared {
         self.frame.clear();
         for feature in &mut self.features {
             feature.update(&settings, &snapshot, &mut self.frame);
+        }
+
+        // The world dumper is a diagnostic, not a feature: on the rising edge of
+        // its bind it writes a file with every lighting entity of the current
+        // map, so a reference night map can be diffed against a day map. It
+        // walks the entity list, so it only runs on the game thread.
+        let dump = &settings.world_dump;
+        let dump_down = if dump.enabled {
+            dump.bind
+                .mouse_button()
+                .and_then(crate::ingame_ui::mouse_button_down)
+                .or_else(|| {
+                    dump.bind
+                        .scancode()
+                        .and_then(crate::ingame_ui::keyboard_key_down)
+                })
+                .unwrap_or(false)
+        } else {
+            false
+        };
+        let dump_pressed = dump_down && !self.world_dump_key_down;
+        self.world_dump_key_down = dump_down;
+        if dump_pressed && game_thread {
+            match unsafe { game.dump_world() } {
+                Some(path) => logging::info(format!(
+                    "world dump written to {} (bind again on the other map to compare)",
+                    path.display()
+                )),
+                None => logging::warn("world dump failed: no entity list or no dump directory"),
+            }
+        } else if dump_pressed {
+            // The entity list walk races with the engine off the game thread;
+            // refuse rather than risk a crash in the game.
+            logging::warn("world dump needs the game-thread hook, which is not installed");
         }
 
         // Writing view angles is engine state, like the glows below. It only
@@ -365,6 +404,13 @@ impl Shared {
         unsafe {
             game.apply_outline_glow(&outline, &mut self.outline_glow_applied);
             game.apply_model_glow(&model, &mut self.model_glow_applied);
+            // Night mode writes entity fields and periodically scans the entity
+            // list. The polling fallback holds the shared lock while it ticks,
+            // so doing that there stalls the game thread's `try_lock`; keep it
+            // on the render hook.
+            if game_thread {
+                game.apply_night_mode(self.frame.night_mode.as_ref(), &mut self.night_mode);
+            }
         }
 
         // Publish a small debug HUD for diagnosing aimbot/RCS.
@@ -658,6 +704,16 @@ fn run() {
             (offsets, false)
         }
     };
+    // The skybox rebuild signature postdates the build-time dump, so a
+    // dump-based start leaves it at zero and night mode never rebuilds the
+    // cached skybox (the tint is written but the screen keeps the day sky).
+    offsets.resolve_night_skybox(&client);
+    if offsets.night_skybox_update == 0 {
+        logging::warn(
+            "night mode: skybox update signature not found; the sky tint will not be visible",
+        );
+    }
+
     // The dump stores signature offsets only; aimbot fields live in the
     // schema. Resolve them after the client is up and retry briefly in case
     // `libschemasystem.so` is still being mapped.
@@ -682,6 +738,40 @@ fn run() {
             logging::warn("aimbot offsets: game schema unavailable, using built-in fallback");
             offsets.aim = Some(crate::cs2::schema::fallback_aim_offsets());
         }
+    }
+
+    // Night mode needs the camera-services chain and the exposure fields. Like
+    // the aim offsets they live in the schema, so resolve them separately and
+    // keep a known-build fallback for a closed schema.
+    offsets.world = crate::cs2::schema::resolve_world_offsets();
+    match &offsets.world {
+        Some(world) => logging::info(format!(
+            "night mode offsets: camera=+{:#x} volume=+{:#x} pp_exposure=+{:#x} tonemap=+{:#x}",
+            world.camera_services,
+            world.active_pp_volume,
+            world.pp_min_exposure,
+            world.tonemap_controller
+        )),
+        None => {
+            logging::warn("night mode offsets: game schema unavailable, using built-in fallback");
+            offsets.world = Some(crate::cs2::schema::fallback_world_offsets());
+        }
+    }
+
+    // The day/night transition also writes map entities (`env_sky`,
+    // `light_environment`, gradient fog and dynamic lights). These are pure
+    // schema fields, so always keep a usable layout.
+    offsets.lighting = Some(crate::cs2::schema::resolve_lighting_offsets());
+    if let Some(lighting) = &offsets.lighting {
+        logging::info(format!(
+            "night sky offsets: tint=+{:#x} sun=+{:#x} fog=+{:#x} lights=+{:#x} probe=+{:#x} skybox={:#x}",
+            lighting.sky.tint,
+            lighting.global_light.light_color,
+            lighting.fog.color,
+            lighting.barn_light.brightness,
+            lighting.probe.color,
+            offsets.night_skybox_update
+        ));
     }
 
     // Writing `v_angle` alone is not enough once the input system rebuilds the
@@ -758,6 +848,7 @@ fn run() {
         frame: Frame::default(),
         outline_glow_applied: Vec::new(),
         model_glow_applied: Vec::new(),
+        night_mode: NightModeState::default(),
         aimbot: AimbotState::default(),
         triggerbot: TriggerbotState::default(),
         rcs: RcsState::default(),
@@ -772,6 +863,7 @@ fn run() {
         aimbot_hotkey_active: false,
         triggerbot_hotkey_down: false,
         triggerbot_hotkey_active: false,
+        world_dump_key_down: false,
         trigger_hook_installed: false,
         last_tick: Instant::now(),
         last_status_log: Instant::now(),

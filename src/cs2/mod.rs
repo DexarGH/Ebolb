@@ -217,6 +217,10 @@ pub const SPECS: &[SpecEntry] = &[
         name: "bomb_defuse_end",
         spec: patterns::BOMB_DEFUSE_END,
     },
+    SpecEntry {
+        name: "night_skybox_update",
+        spec: patterns::NIGHT_SKYBOX_UPDATE,
+    },
 ];
 
 /// Field and pointer offsets resolved from the game's code section.
@@ -240,6 +244,10 @@ pub struct Offsets {
     pub scene_system: usize,
     /// `CSceneSystem::AllocateAttributeList`.
     pub allocate_attribute_list: usize,
+    /// `C_EnvSky::ForceUpdateSkybox`, used to rebuild the cached skybox after
+    /// night mode rewrites the sky tint. Zero when the signature is missing;
+    /// the sky tint then stays invisible.
+    pub night_skybox_update: usize,
 
     // Struct field offsets.
     pub entity_list: i32,
@@ -273,6 +281,12 @@ pub struct Offsets {
     /// because the build-time dump only stores signature values; it stays
     /// `None` when `libschemasystem.so` could not be inspected.
     pub aim: Option<schema::AimOffsets>,
+    /// Schema-derived fields night mode needs (camera services, active
+    /// post-processing volume, tonemap controller). Resolved separately from
+    /// the signature dump and `None` while the schema is unavailable.
+    pub world: Option<schema::WorldOffsets>,
+    /// Schema-derived entity fields for the actual day/night transition.
+    pub lighting: Option<schema::LightingOffsets>,
     /// Live `CCSGOInput` object, found through RTTI. `None` means the aimbot
     /// can only write `v_angle`; the input system may then overwrite it.
     pub input: Option<input::InputOffsets>,
@@ -408,6 +422,7 @@ impl Offsets {
             set_scene_object_attribute: address("set_scene_object_attribute").unwrap_or(0),
             scene_system: address("scene_system").unwrap_or(0),
             allocate_attribute_list: address("allocate_attribute_list").unwrap_or(0),
+            night_skybox_update: address("night_skybox_update").unwrap_or(0),
             c4_planting: offset("c4_planting")?,
             c4_arming_end: offset("c4_arming_end")?,
             bomb_site: offset("bomb_site")?,
@@ -416,6 +431,8 @@ impl Offsets {
             bomb_defuser: offset("bomb_defuser")?,
             bomb_defuse_end: offset("bomb_defuse_end")?,
             aim: None,
+            world: None,
+            lighting: None,
             input: None,
         })
     }
@@ -427,9 +444,28 @@ impl Offsets {
             if !offsets.model_glow_ready() {
                 offsets.fill_scene_offsets(client);
             }
+            offsets.resolve_night_skybox(client);
             return Ok(offsets);
         }
         Self::scan(client)
+    }
+
+    /// Resolves the skybox rebuild signature when it is still unknown.
+    ///
+    /// `dumper/offsets.txt` was written before `NIGHT_SKYBOX_UPDATE` existed,
+    /// so [`Self::from_dump`] leaves the field at zero. Without the function
+    /// the sky tint never reaches the renderer. Resolving it here keeps the
+    /// dump-based start (the common one) fully working.
+    pub fn resolve_night_skybox(&mut self, client: &Module) {
+        if self.night_skybox_update != 0 {
+            return;
+        }
+        self.night_skybox_update = Resolver {
+            module: client,
+            missing: MissingPatterns::default(),
+        }
+        .address("night_skybox_update", &patterns::NIGHT_SKYBOX_UPDATE)
+        .unwrap_or(0);
     }
 
     /// True when every offset model glow needs is present.
@@ -580,6 +616,9 @@ impl Offsets {
         let bomb_defuser = resolver.offset("bomb_defuser", &patterns::BOMB_DEFUSER);
         let bomb_defuse_end = resolver.offset("bomb_defuse_end", &patterns::BOMB_DEFUSE_END);
 
+        let night_skybox_update =
+            resolver.address("night_skybox_update", &patterns::NIGHT_SKYBOX_UPDATE);
+
         // `view_render` only enables the game-thread hook; the player-color
         // pair only refines `player_or_team`. Without them the runtime still
         // runs, falling back to polling and team colors respectively.
@@ -598,6 +637,7 @@ impl Offsets {
                     | "scene_system"
                     | "allocate_attribute_list"
                     | "set_scene_object_attribute"
+                    | "night_skybox_update"
             )
         });
 
@@ -630,6 +670,7 @@ impl Offsets {
             set_scene_object_attribute: set_scene_object_attribute.unwrap_or(0),
             scene_system: scene_system.unwrap_or(0),
             allocate_attribute_list: allocate_attribute_list.unwrap_or(0),
+            night_skybox_update: night_skybox_update.unwrap_or(0),
             c4_planting: c4_planting.unwrap(),
             c4_arming_end: c4_arming_end.unwrap(),
             bomb_site: bomb_site.unwrap(),
@@ -638,6 +679,8 @@ impl Offsets {
             bomb_defuser: bomb_defuser.unwrap(),
             bomb_defuse_end: bomb_defuse_end.unwrap(),
             aim: None,
+            world: None,
+            lighting: None,
             input: None,
         })
     }

@@ -98,6 +98,139 @@ impl Default for GlowSettings {
     }
 }
 
+/// World lighting settings. Night mode drives both exposure sources the game
+/// uses: the active post-processing volume (map exposure clamp) and the
+/// tonemap controller entity (final auto-exposure range).
+#[derive(Clone, Debug, PartialEq)]
+pub struct NightModeSettings {
+    pub enabled: bool,
+    /// Night level (`0.01..=1.0`). It only trims exposure (45%..85%):
+    /// the darkness itself comes from the world light scale, the probe
+    /// volumes and the sky/fog, so a low value does not turn the screen into
+    /// a grey filter.
+    pub brightness: f32,
+    /// Extra exposure compensation in EV (`-2.0..=2.0`).
+    pub compensation: f32,
+    /// Write `C_PostProcessingVolume::m_flMinExposure/MaxExposure`.
+    /// This is the only lever that darkens the baked lightmaps at render time
+    /// on every map, so it is on by default.
+    pub post_processing: bool,
+    /// Write `C_TonemapController2::m_flAutoExposureMin/Max`.
+    pub tonemap_controller: bool,
+    /// Recolour the sky/global light/fog into a moonlit night.
+    pub sky: bool,
+    /// Dim the map's dynamic light entities.
+    pub lights: bool,
+    /// Scale the engine's baked world lighting (`r_directlighting` /
+    /// `r_indirectlighting`). This is the only lever that darkens the world
+    /// itself: the reference night map's darkness lives in its lightmaps.
+    pub world_light: bool,
+}
+
+impl Default for NightModeSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            // Trim only. The sky/sun/fog entities do the actual night
+            // lighting, so the default no longer has to crush the image.
+            brightness: 0.45,
+            compensation: 0.0,
+            // The probe/fog/sky entities are baked into the map, so they alone
+            // cannot darken an arbitrary day map. Exposure keeps a range (see
+            // `night_exposure`), which darkens the world without the flat
+            // black-overlay look a pinned min==max produced.
+            post_processing: true,
+            tonemap_controller: true,
+            sky: true,
+            lights: true,
+            world_light: true,
+        }
+    }
+}
+
+impl NightModeSettings {
+    fn parse(&mut self, name: &str, value: &str) -> bool {
+        match name {
+            "enabled" => self.enabled = parse_bool(value),
+            "brightness" => {
+                self.brightness = parse_f32(value, self.brightness).clamp(0.01, 1.0)
+            }
+            "compensation" => {
+                self.compensation = parse_f32(value, self.compensation).clamp(-2.0, 2.0)
+            }
+            "post_processing" => self.post_processing = parse_bool(value),
+            "tonemap_controller" => self.tonemap_controller = parse_bool(value),
+            "sky" => self.sky = parse_bool(value),
+            "lights" => self.lights = parse_bool(value),
+            "world_light" => self.world_light = parse_bool(value),
+            _ => return false,
+        }
+        true
+    }
+
+    fn serialize_into(&self, output: &mut String) {
+        use std::fmt::Write as _;
+        let _ = writeln!(output, "night_mode.enabled = {}", self.enabled);
+        let _ = writeln!(output, "night_mode.brightness = {}", self.brightness);
+        let _ = writeln!(output, "night_mode.compensation = {}", self.compensation);
+        let _ = writeln!(
+            output,
+            "night_mode.post_processing = {}",
+            self.post_processing
+        );
+        let _ = writeln!(
+            output,
+            "night_mode.tonemap_controller = {}",
+            self.tonemap_controller
+        );
+        let _ = writeln!(output, "night_mode.sky = {}", self.sky);
+        let _ = writeln!(output, "night_mode.lights = {}", self.lights);
+        let _ = writeln!(output, "night_mode.world_light = {}", self.world_light);
+    }
+}
+
+/// World lighting dumper (`world_dump.*`).
+///
+/// Pressing `bind` in game writes a full snapshot of every lighting entity to
+/// `$HOME/VibeKill/dumps/`, so a map that already ships a reference night
+/// lighting can be diffed against a day map field by field.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WorldDumpSettings {
+    pub enabled: bool,
+    pub bind: AimHotkey,
+}
+
+impl Default for WorldDumpSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            // SDL scancode 66 is F9.
+            bind: AimHotkey::Key(66),
+        }
+    }
+}
+
+impl WorldDumpSettings {
+    fn parse(&mut self, name: &str, value: &str) -> bool {
+        match name {
+            "enabled" => self.enabled = parse_bool(value),
+            "bind" => {
+                if let Some(hotkey) = AimHotkey::parse(value) {
+                    self.bind = hotkey;
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn serialize_into(&self, output: &mut String) {
+        use std::fmt::Write as _;
+        let _ = writeln!(output, "world_dump.enabled = {}", self.enabled);
+        let _ = writeln!(output, "world_dump.bind = {}", self.bind.as_string());
+    }
+}
+
 /// How the aimbot picks between multiple valid bones/targets.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum AimTargetingMode {
@@ -626,6 +759,8 @@ pub struct Config {
     pub screen_height: u32,
     pub model_glow: GlowSettings,
     pub outline_glow: GlowSettings,
+    pub night_mode: NightModeSettings,
+    pub world_dump: WorldDumpSettings,
     /// Combat: aimbot master switch.
     pub aimbot_enabled: bool,
     pub aimbot: AimSettings,
@@ -645,6 +780,8 @@ impl Default for Config {
             screen_height: 1080,
             model_glow: GlowSettings::default(),
             outline_glow: GlowSettings::default(),
+            night_mode: NightModeSettings::default(),
+            world_dump: WorldDumpSettings::default(),
             aimbot_enabled: true,
             aimbot: AimSettings::default(),
             triggerbot: TriggerbotSettings::default(),
@@ -682,6 +819,8 @@ impl Config {
         self.aimbot.serialize_into(&mut output);
         self.triggerbot.serialize_into(&mut output);
         self.rcs.serialize_into(&mut output);
+        self.night_mode.serialize_into(&mut output);
+        self.world_dump.serialize_into(&mut output);
 
         for (prefix, glow) in [("model", &self.model_glow), ("outline", &self.outline_glow)] {
             let _ = writeln!(output, "glow.{prefix}.enabled = {}", glow.enabled);
@@ -765,6 +904,18 @@ impl Config {
                 }
                 continue;
             }
+            if let Some(name) = key.strip_prefix("night_mode.") {
+                if !config.night_mode.parse(name, value) {
+                    unknown.push(key.to_owned());
+                }
+                continue;
+            }
+            if let Some(name) = key.strip_prefix("world_dump.") {
+                if !config.world_dump.parse(name, value) {
+                    unknown.push(key.to_owned());
+                }
+                continue;
+            }
 
             match key {
                 "bomb_timer.enabled" => config.bomb_timer_enabled = parse_bool(value),
@@ -821,6 +972,9 @@ impl Config {
         }
         if let Some(name) = key.strip_prefix("glow.outline.") {
             return parse_glow_setting(name, value, &mut self.outline_glow);
+        }
+        if let Some(name) = key.strip_prefix("night_mode.") {
+            return self.night_mode.parse(name, value);
         }
 
         match key {
@@ -1090,6 +1244,20 @@ mod tests {
                 enabled: true,
                 ..GlowSettings::default()
             },
+            night_mode: NightModeSettings {
+                enabled: true,
+                brightness: 0.2,
+                compensation: 0.5,
+                post_processing: false,
+                tonemap_controller: true,
+                sky: false,
+                lights: true,
+                world_light: false,
+            },
+            world_dump: WorldDumpSettings {
+                enabled: false,
+                bind: AimHotkey::Key(67),
+            },
             triggerbot: TriggerbotSettings {
                 enabled: true,
                 mode: AimKeyMode::Toggle,
@@ -1136,6 +1304,18 @@ mod tests {
         assert_eq!(config.outline_glow.color_mode, GlowColorMode::HealthBased);
         assert!(config.set_key("bomb_timer.show_defuse_countdown", "false"));
         assert!(!config.bomb_timer_show_defuse_countdown);
+        assert!(config.set_key("night_mode.enabled", "1"));
+        assert!(config.night_mode.enabled);
+        assert!(config.set_key("night_mode.brightness", "0.25"));
+        assert_eq!(config.night_mode.brightness, 0.25);
+        assert!(config.set_key("night_mode.brightness", "5"));
+        assert_eq!(config.night_mode.brightness, 1.0);
+        assert!(config.set_key("night_mode.post_processing", "false"));
+        assert!(!config.night_mode.post_processing);
+        assert!(config.set_key("night_mode.sky", "false"));
+        assert!(!config.night_mode.sky);
+        assert!(config.set_key("night_mode.lights", "false"));
+        assert!(!config.night_mode.lights);
         assert!(!config.set_key("does.not.exist", "1"));
     }
 

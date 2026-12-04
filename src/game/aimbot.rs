@@ -206,8 +206,7 @@ impl Game<'_> {
             for bone_position in &bone_positions {
                 if settings.visibility_check {
                     if let Some(bvh) = self.collision_bvh.as_deref() {
-                        let to =
-                            glam::Vec3::new(bone_position.x, bone_position.y, bone_position.z);
+                        let to = glam::Vec3::new(bone_position.x, bone_position.y, bone_position.z);
                         if !bvh.has_line_of_sight(from, to) {
                             continue;
                         }
@@ -302,7 +301,12 @@ impl Game<'_> {
         eye.is_finite().then_some(eye)
     }
 
-    pub(crate) unsafe fn bone_position(&self, entity: usize, bone: u8, aim: &AimOffsets) -> Option<Vec3> {
+    pub(crate) unsafe fn bone_position(
+        &self,
+        entity: usize,
+        bone: u8,
+        aim: &AimOffsets,
+    ) -> Option<Vec3> {
         if bone >= MAX_BONES {
             return None;
         }
@@ -335,7 +339,10 @@ impl Game<'_> {
         // offsets lands directly on `m_iItemDefinitionIndex`. The field is a
         // 2-byte int, so reading 4 bytes would fold in `m_iEntityQuality`
         // and produce a bogus value.
-        if aim.weapon_attribute_manager <= 0 || aim.weapon_item <= 0 || aim.weapon_item_definition_index <= 0 {
+        if aim.weapon_attribute_manager <= 0
+            || aim.weapon_item <= 0
+            || aim.weapon_item_definition_index <= 0
+        {
             return None;
         }
         let index_address = super::add(

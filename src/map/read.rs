@@ -318,7 +318,7 @@ fn rtti_name(reader: &Reader, object: usize) -> String {
 }
 
 struct Reader {
-    ranges: Vec<(usize, usize)>,
+    ranges: std::sync::Arc<Vec<(usize, usize)>>,
 }
 
 impl Reader {

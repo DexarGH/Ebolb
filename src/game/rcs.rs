@@ -15,13 +15,13 @@
 use std::collections::VecDeque;
 
 use crate::config::RcsSettings;
-use crate::logging;
 use crate::features::aimbot::{
     compute_max_acceleration_component, record_acceleration, soft_clamp_acceleration, vec2_clamp,
     AccelTuning,
 };
 use crate::game::aimbot::WeaponClass;
 use crate::game::{Game, Snapshot, Vec2};
+use crate::logging;
 
 /// Per-axis acceleration limits, in degrees per tick.
 ///

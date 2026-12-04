@@ -34,7 +34,7 @@ src/pattern/mod.rs  Pattern, find/count, MemSegment, scan_segments, SpecScan,
                     PatternSpec, Resolved, ScanResult
 src/cs2/mod.rs      constants, Offsets (23 signatures), SPECS, Diagnostics
 src/cs2/patterns.rs Linux signatures
-src/cs2/schema.rs   runtime schema reader; resolves aimbot pawn/bone offsets
+src/cs2/schema.rs   runtime schema reader; resolves aimbot and night-mode offsets
 src/cs2/input.rs    RTTI lookup of the live CCSGOInput (m_angViewAngles)
 src/game/mod.rs     Game<'offsets>, entity list/handles, players, bomb, C4
 src/game/aimbot.rs  internal aimbot: target selection + direct angle write
@@ -43,6 +43,7 @@ src/features/aimbot.rs  angle math ported from deadlocked (pure, tested)
 src/config/mod.rs   Config, GlowSettings, GlowColorMode, ConfigStore
 src/features/mod.rs Frame + Feature trait + default_features()
 src/features/glow.rs ModelGlow/OutlineGlow decision + color layer
+src/features/night_mode.rs NightMode: publishes exposure values in Frame
 src/hooks.rs        VmtHook (copy table; hook/install/uninstall)
 src/panorama/       Panorama HUD/ESP/menu; RunScript bridge + panel attributes
 src/ingame_ui.rs    SDL input helpers: INSERT, mouse, keyboard, window size
@@ -205,6 +206,274 @@ so turning a feature off clears its own effect. `Frame.model_glow` /
 Only players are supported. Weapons, bombs, grenades, defuse kits and hostages
 need entity-class classification, which is not ported.
 
+## Night mode
+
+`features/night_mode.rs` is a pure feature: it publishes `NightModeView` in
+`Frame` only while `night_mode.enabled`. `runtime::Shared` owns
+`NightModeState` and calls `Game::apply_night_mode` every tick, including while
+the feature is off so saved values can be restored.
+
+Two exposure sources are written together, avoiding an inline hook:
+
+- the active `C_PostProcessingVolume` from
+  `CPlayer_CameraServices::m_hActivePostProcessingVolume` — min/max exposure,
+  compensation, fade in/out, smoothing and light-exposure control;
+- the `C_TonemapController2` / `env_tonemap_controller2` entity — min/max
+  exposure, adaptation up/down and smoothing.
+
+The tonemap controller is a **world** entity. `CPlayer_CameraServices::
+`m_hTonemapController` is null on most maps, so reading it meant the auto
+-exposure range was never written (the log still showed the camera handle
+because only the offset was printed). `refresh_night_entities` now records the
+handle of the class containing `TonemapController` and that entity is written
+first, with the camera handle kept only as a fallback.
+
+Exposure is a **trim**, not the night itself (`night_exposure`):
+`night_mode.brightness` 0..1 maps to 45%..85% exposure, and min is written as
+45% of max instead of min==max. Pinning both ends at e.g. 0.15 killed the
+auto-exposure and read as a translucent black overlay, with no contrast; a
+range keeps the game's adaptation working, which looks like real night.
+`night_mode.post_processing` defaults to **on**: the entity pass below cannot
+darken a day map's baked lightmaps on its own, so exposure is what actually
+turns the world dark while the sky/fog/probe pass makes it look like night.
+
+Both entity offsets come from `cs2/schema.rs` (`WorldOffsets`), with a
+known-build fallback (`resolve_world_offsets` / `fallback_world_offsets`).
+Only the currently active entity is tracked; when the handle changes at a map
+or round transition the old target is dropped rather than written, because its
+memory may already be reused. Disabling restores the original fields only when
+the tracked entity is still the active one. Writes go through
+`Game::writable` (`platform::writable_ranges`), not just the readable check.
+
+`night_mode.sky` additionally changes the map entities, not the screen:
+`Game::refresh_night_entities` scans the entity list (cached for 2 s) and keeps
+entity handles for `C_EnvSky`, `C_EnvCombinedLightProbeVolume`, the
+`env_global_light` entity, `C_GradientFog` and every dynamic `light_*` class.
+It writes a dim blue sky tint/brightness (with `m_bStartDisabled` cleared), a
+low pale-blue sun/moon angle+colour+low intensity, a cold blue light-probe
+tint (`PROBE_TINT`) at `PROBE_DIM` (0.35) of the baked brightness, a dark blue
+gradient fog, and dims every `C_BarnLight`-derived dynamic light to
+`LIGHT_DIM` (0.25) of its brightness.
+
+Every `C_EnvCombinedLightProbeVolume` is tracked, not the last one found: a
+modern CS2 map ships dozens (90 on `de_ancient`, one per region), and writing
+a single volume left the rest of the map at full daylight brightness — the
+in-game symptom was "only the sky changes". Probe volumes and lamps are also
+rebuilt through `PostDataUpdate` after the write (throttled to 1 s per
+entity), because their render state is cached the same way the sky's is; the
+write alone only shows up in the readback, never on screen.
+`night_mode.lights` controls only the dynamic-light pass. Dimming, not
+disabling: a reference night map keeps all of its lamps on, and a lamp's baked
+glow is part of the lightmap, so switching the entity off never removes it.
+The write is computed from the stored original every frame, so it is
+idempotent and disabling night mode restores the map values exactly.
+
+**The probe volume does NOT darken the map.** Valve's lighting docs split the
+two systems: static world geometry is lit by baked **lightmap textures**, while
+`env_combined_light_probe_volume` + cubemaps supply ambient lighting on
+**dynamic objects** and reflections. Writing `m_Entity_Color`/
+`m_Entity_flBrightness` on every volume (which this now does) only darkens
+players, props and reflections; the walls stay at daytime brightness. That is
+the "only the sky changes" symptom, and it is expected — the entity pass alone
+cannot produce a night map.
+
+Two levers remain for the world itself:
+
+1. **Exposure** (implemented, works): `C_PostProcessingVolume` min/max. A map
+   ships several volumes (`post_process=5` on `de_ancient`), but only the one
+   the camera is inside — resolved from `m_hActivePostProcessingVolume` — is
+   written. Writing every volume was removed: it was unnecessary and the extra
+   writes made injection less stable. The log line
+   `night mode: post-processing written to the active volume min/max=…` proves
+   the write happened; when the camera leaves all volumes the original fields
+   are restored.
+2. **Aggregate scene object light data** (not implemented): the real "colour"
+   of static world geometry lives in the scene system's per-element 32-byte
+   `lightData` entries (`(nIndex + i) << 5`), written by
+   `DrawAggregateSceneObjectArray` in `libscenesystem.so`. Darkening those is
+   what public CS2 night modes call "world modulation"; it needs a hook in
+   that module plus the `CSceneSystem::lightData` pointer, both build-specific
+   and not resolvable by pattern yet. `libscenesystem.so` exports no matching
+   symbols, so the entry point has to be found through RTTI
+   (`CAggregateSceneObjectDesc`) or a signature from a live build.
+
+`r_directlighting` / `r_indirectlighting` (FCVAR_CHEAT, present in both
+`libclient.so` and `libengine2.so`) are the other candidate, but the `ConVar`
+objects are created at runtime: the modules contain neither a pointer nor a
+relocation to the name strings.
+Entity class names come from `CEntityInstance::m_pEntity → class info → name`;
+handles are re-resolved and class-checked before every write/restore. Maps can
+contain more than one `C_EnvSky` (main sky and a fog helper), so every handle is
+kept and updated.
+
+Matching is by class-name shape, not exact equality: `*EnvSky`, any class
+containing `GlobalLight` (`C_GlobalLight`/`CGlobalLight`),
+`*CombinedLightProbeVolume` and `*GradientFog`. If the sun entity is absent the
+scan logs the other
+light-looking class names it saw (`other_lights=[...]`), which is how a map
+that spells it differently is diagnosed.
+
+**Lighting offsets are absolute.** `C_GlobalLight` embeds `CGlobalLightBase`,
+and the schema only exposes the base fields, so `LightingOffsets::from_scope`
+adds the embedded-base offset to base-relative lookups (the fallback table
+already includes it). That offset is now **derived**, not hardcoded:
+`C_GlobalLight::m_WindClothForceHandle` directly follows the base, and the base
+is `GLOBAL_LIGHT_BASE_SIZE` (0x4C0, its last field `m_hEnvSky` is at +0x4BC),
+so `base = m_WindClothForceHandle - 0x4C0` — 0x780 on the current Linux build.
+The old 0x600 came from a Windows build with a smaller `C_BaseEntity` and put
+every sun write 0x180 bytes early, in unrelated entity data. Writing the raw
+base offset (`+0x6c`) misses the light data as well. Reads are checked for
+plausible values (finite scale, opaque colour) before the first write, so a
+stale layout cannot scramble the entity.
+
+The fallback table in `schema.rs` is the **Linux** client layout
+(`C_EnvSky` tint +0x1034, brightness +0x103c, enabled +0x1054; `C_GradientFog`
+colour +0x7ac, strength +0x7b0; `C_BarnLight` enabled +0x1020, brightness
++0x1030; `C_EnvCombinedLightProbeVolume` colour +0x898, brightness +0x89c). The
+previous values were the Windows ones and pointed past the entities' fields.
+Cross-check any new field against `Broshan-dumper/output/libclient_so.rs`.
+
+Raw field writes do not rebuild the cached render state by themselves: the
+`C_EnvSky`/`C_GlobalLight` fields carry a `SkyStateChanged` change callback.
+After writing, `Game` calls `CEntityInstance::PostDataUpdate` (virtual index 7)
+on the game thread, guarded by a readable-vtable check and a range check
+against `libclient.so`; the call is throttled to once per second per entity
+while night mode stays on. This is the same trigger upstream cheats use after
+retinting the sky (`CallVFunc<void, 7>(entity, 1)`).
+
+`PostDataUpdate` alone is **not enough for the skybox**: `C_EnvSky`'s tint and
+brightness are copied into a client-only render state that the engine only
+rebuilds from its change callback. That callback is the Linux client function
+behind signature `night_skybox_update` (`NIGHT_SKYBOX_UPDATE` in
+`cs2/patterns.rs`, found at the head of the function that loads the material
+at `+0x1020` and the tint at `+0x1034`); advancedfx calls it
+`ForceUpdateSkybox` and cs2-internal calls the Windows equivalent by pattern.
+`Game::refresh_skybox` calls it with the entity pointer once per second after
+the write, on the game thread, only when the signature resolved to an address
+inside `libclient.so`. `Offsets::resolve_night_skybox` runs right after the
+offsets are obtained in `runtime::run`: the build-time `dumper/offsets.txt`
+predates the signature, so the dump path used to leave the field at zero and
+only the (uncommon) full-scenario path resolved it — which is exactly why the
+log showed `skybox=0x0` while the signature matched the module once. Without it the log shows the new tint while the screen
+keeps the daylight sky. Re-derive this signature after a game update (it is
+`unique` in the current module; the offline check is
+grepping `client.asm` for `lea 0x1034(%rdi)`).
+
+## World dump (reference-lighting capture)
+
+Tuning night mode by eye is guesswork. `game/dump.rs` captures a map that
+already ships the wanted lighting (for example a real night map) so its values
+can be copied instead of invented.
+
+Binding `world_dump.bind` (default `key:66`, i.e. F9, `world_dump.enabled =
+true`) on the game thread walks the entity list and writes
+`$HOME/VibeKill/dumps/world-<map>-<unix>.txt` containing:
+
+- the lighting/world offsets this build uses, so a raw offset can be mapped to
+  a field name even when the schema lookup differs;
+- the live schema field tables of every lighting-shaped class
+  (`cs2::schema::lighting_classes`), offsets sorted;
+- the local pawn → camera-services chain with
+  `m_hActivePostProcessingVolume` / `m_hTonemapController` handles and the
+  current values of both entities;
+- for every lighting entity (class name containing light/sky/fog/probe/
+  tonemap/postprocess/barn/cubemap/sun): class, handle, entity index, address,
+  every schema field as `f32/i32/u8[4]/raw` plus the address, and the first
+  `0x1300` bytes of the entity as hex;
+- the full entity class histogram, so a class the feature does not handle (and
+  a missing `env_global_light`) is visible immediately.
+
+Dump with night mode **off** on both maps: the feature overwrites the very
+fields the diff is meant to compare. Two dumps of the same map taken at
+different spots also differ in pointer/handle noise, so compare field values
+(and the hex only where a value differs structurally).
+
+### What the reference night map showed (de_ancient vs de_ancient_night)
+
+Dumps: `world-de_ancient-*.txt` (209 lighting entities) and
+`world-de_ancient_night-*.txt` (308). Findings that decide where a real night
+look can come from:
+
+| field | day | night |
+|---|---|---|
+| `C_EnvSky.m_vTintColor` | `ffffffff` | `ffffffff` (white) |
+| `C_EnvSky.m_vTintColorLightingOnly` | 0 | 0 |
+| `C_EnvCombinedLightProbeVolume.m_Entity_Color` | white | white |
+| `m_Entity_flBrightness` | 1.0 | 1.0 |
+| `C_GradientFog.m_fogColor` | `c5ccd9` | `7d9dd4` |
+| `m_flFogMaxOpacity` | 0.4 | 0.7 |
+| `m_flFogEndDistance` | 4000 | 3000 |
+| `m_flFogEndHeight` | 600 | 400 |
+| `m_flFogFalloffExponent` | 1.4 | 2.0 |
+| `C_PostProcessingVolume` min/max exposure | 0.8..1.0 / 1.0..1.7 | 0.8..1.0 / 1.0..1.1 |
+| `C_BarnLight` / `C_RectLight` / `C_OmniLight` instances | 15 / 53 / 23 | 48 / 102 / 40 |
+
+So **the reference night is not made by entities**: the sky is untinted, the
+probe volume is at full white brightness, no `C_GlobalLight` /
+`C_LightDirectionalEntity` / `C_TonemapController2` instance exists on either
+map, and `m_hTonemapController` is `0xffffffff`. The darkness lives in the
+baked lightmaps of that map and in its own night sky *material*
+(`m_hSkyMaterial`); none of that can be copied to another map. The ten
+`C_LightEnvironmentEntity` instances are position-only on the client (the
+class has no fields), so the sun cannot be written on such maps either.
+
+Consequences for night mode:
+
+- the tonemap-controller option can never do anything on these maps (there is
+  no controller entity and the camera handle is null);
+- lamps are *on* in the reference night map, and their baked glow is part of
+  the lightmap, so "remove light sources" is not how a night look is made;
+- the portable levers are the sky tint (works, see `ForceUpdateSkybox`), the
+  gradient fog and `C_EnvCubemapFog` (neither is baked), and exposure;
+- the reference does not crush exposure (min 0.8, max 1.0–1.1), which is why
+  the old `min == max == 0.15` clamp read as a black overlay.
+
+### World lighting scale (`game/world_light.rs`)
+
+Because the darkness is baked, the only runtime lever for it is the renderer's
+own scale: the `r_directlighting` / `r_indirectlighting` console variables.
+`WorldLight` resolves them without symbols:
+
+1. find the NUL-terminated cvar name in a readable segment of `libclient.so`;
+2. find a pointer to that string in the module's writable segments. The heap
+   is deliberately **not** scanned: the `ConVar`s are registered at runtime,
+   so this normally finds nothing, but a heap scan could match the stack frame
+   of the registration code and writing there froze and then crashed the game;
+3. validate the `ConVar` layout — the word at `name + 0x08` must point at a
+   short numeric default-value string, and the float at `name + 0x1c` must be
+   the shipped `1.0`;
+4. write `0.2 + 0.6 * night_mode.brightness` (≈0.29 at the default 0.45) and
+   restore both values when the feature is off.
+
+The name string is looked up in **both** `libclient.so` and `libengine2.so`
+(the renderer copy is the engine one, and a `ConVar` points at its own module's
+string), and every pointer hit is tried instead of only the first one.
+
+**Validation must stay strict** (name pointer at the site, numeric default
+string at `+0x08`, float `1.0` at `+0x1c`). An earlier revision accepted any
+`1.0` float in a window around the name pointer; it matched the stack frame of
+the registration code, wrote a float into it every tick, and the game froze and
+crashed right after injection (first symptom: textures darkening in the main
+menu). With the fixed layout the worst case is the "not found" warning and no
+write at all. The resolve also runs at most three times (30 s apart, polling
+thread only) so a failed lookup cannot cost frames.
+
+A changed layout makes the check fail and logs
+`night mode: r_directlighting/r_indirectlighting not found` instead of writing
+into unrelated memory. `night_mode.world_light` toggles it. The first resolve
+walks the modules' writable segments, so it is refused on the game thread and
+happens on the polling tick instead.
+
+`Tonemap controller` was removed from the menu: neither reference map has a
+`C_TonemapController2` instance and the camera handle is `0xffffffff`, so the
+option could never do anything there.
+
+The night fog now copies the reference geometry (`end 3000`, height fog
+`-200..400`, `maxOpacity 0.7`, `falloff 2.0`) with a colour matched to our sky
+tint, and the cubemap fog fades the distance into that sky (`start 0`,
+`opacity 0.85`, `LOD bias 0.5`). The clip-space darkness of the world itself
+still needs a render-side multiplier — see the notes on `libscenesystem`.
+
 ## Aimbot
 
 Ported from deadlocked's `cs2/features/aimbot.rs` + target selection. External
@@ -330,6 +599,11 @@ aimbot.flash_check (true), aimbot.fov (2.5), aimbot.smooth (5),
 aimbot.inertia (1), aimbot.pitch_scale (1), aimbot.yaw_scale (1),
 aimbot.prediction_time (0.05),
 aimbot.targeting_mode (fov|distance), aimbot.bones (head,neck,spine4..hip)
+night_mode.enabled (false), night_mode.brightness (0.45, 0.01..=1.0),
+night_mode.compensation (0, -2..=2),
+night_mode.post_processing (true), night_mode.tonemap_controller (true),
+night_mode.sky (true), night_mode.lights (true), night_mode.world_light (true)
+world_dump.enabled (true), world_dump.bind (key:66 = F9)
 glow.model.* / glow.outline.*:
   enabled (false), players (true), only_enemies (true),
   player_color_mode (player_or_team), player_blue_hue (215),

@@ -18,10 +18,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::build::CLIENT_MODULE;
 use crate::config::TriggerbotSettings;
 use crate::cs2::input::InputOffsets;
-use crate::logging;
 use crate::cs2::{patterns, schema::AimOffsets};
 use crate::features::aimbot::angles_to_fov;
 use crate::game::{add, Game, Snapshot, Vec2, Vec3};
+use crate::logging;
 use crate::pattern::{self, Resolved};
 use crate::platform;
 
@@ -264,10 +264,7 @@ impl Game<'_> {
         let now = Instant::now();
         // Advance the previous shot before looking for a target, so a held
         // button is released even when the crosshair leaves the enemy.
-        if state
-            .shot_start
-            .is_some_and(|shot_start| now >= shot_start)
-        {
+        if state.shot_start.is_some_and(|shot_start| now >= shot_start) {
             state.mouse_down = true;
             state.shot_start = None;
             state.shot_end = Some(now + state.shot_duration);
@@ -386,8 +383,7 @@ impl Game<'_> {
 
     unsafe fn active_weapon(&self, pawn: usize) -> Option<usize> {
         let weapon_services = platform::read_ptr(add(pawn, self.offsets.weapon_services)?)?;
-        let handle =
-            platform::read::<u32>(add(weapon_services, self.offsets.active_weapon)?)?;
+        let handle = platform::read::<u32>(add(weapon_services, self.offsets.active_weapon)?)?;
         self.entity_from_handle(handle)
     }
 
@@ -486,7 +482,6 @@ impl Game<'_> {
         let head_radius_fov = 3.5 / distance * 100.0;
         fov <= head_radius_fov
     }
-
 }
 
 fn sample_delay(min_ms: u64, max_ms: u64) -> Duration {

@@ -8,6 +8,7 @@
 //! API below.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 #[cfg(target_os = "linux")]
 mod linux;
@@ -28,6 +29,7 @@ pub enum Protection {
 pub struct Segment {
     pub start: usize,
     pub end: usize,
+    pub writable: bool,
 }
 
 impl Segment {
@@ -137,7 +139,23 @@ pub fn is_readable(address: usize, len: usize) -> bool {
     imp::is_readable(address, len)
 }
 
-type RangeCache = std::sync::Mutex<Option<(std::time::Instant, Vec<(usize, usize)>)>>;
+type RangeCache = std::sync::Mutex<Option<(std::time::Instant, Arc<Vec<(usize, usize)>>)>>;
+
+fn cached_ranges(
+    cache: &RangeCache,
+    refresh: impl FnOnce() -> Vec<(usize, usize)>,
+) -> Arc<Vec<(usize, usize)>> {
+    let mut guard = cache.lock().unwrap_or_else(|error| error.into_inner());
+    if let Some((at, ranges)) = guard.as_ref() {
+        if at.elapsed() < std::time::Duration::from_secs(1) {
+            return Arc::clone(ranges);
+        }
+    }
+
+    let ranges = Arc::new(refresh());
+    *guard = Some((std::time::Instant::now(), Arc::clone(&ranges)));
+    ranges
+}
 
 /// Cached snapshot of the readable mappings (refreshed once per second).
 ///
@@ -145,55 +163,25 @@ type RangeCache = std::sync::Mutex<Option<(std::time::Instant, Vec<(usize, usize
 /// that changed with a game update. Validating them against this snapshot
 /// before dereferencing is what keeps a wrong pointer from raising SIGSEGV in
 /// the game process.
-pub fn readable_ranges() -> Vec<(usize, usize)> {
+///
+/// The snapshot is shared behind an [`Arc`]: hot paths validate many addresses
+/// per frame, and cloning the range list on every check used to dominate the
+/// night-mode tick.
+pub fn readable_ranges() -> Arc<Vec<(usize, usize)>> {
     static CACHE: RangeCache = std::sync::Mutex::new(None);
-
-    let mut guard = CACHE.lock().unwrap_or_else(|error| error.into_inner());
-    if let Some((at, ranges)) = guard.as_ref() {
-        if at.elapsed() < std::time::Duration::from_secs(1) {
-            return ranges.clone();
-        }
-    }
-
-    let ranges = imp::readable_ranges().unwrap_or_default();
-    *guard = Some((std::time::Instant::now(), ranges.clone()));
-    ranges
+    cached_ranges(&CACHE, || imp::readable_ranges().unwrap_or_default())
 }
 
 /// Cached snapshot of the writable mappings (refreshed once per second).
-pub fn writable_ranges() -> Vec<(usize, usize)> {
+pub fn writable_ranges() -> Arc<Vec<(usize, usize)>> {
     static CACHE: RangeCache = std::sync::Mutex::new(None);
-
-    let mut guard = CACHE.lock().unwrap_or_else(|error| error.into_inner());
-    if let Some((at, ranges)) = guard.as_ref() {
-        if at.elapsed() < std::time::Duration::from_secs(1) {
-            return ranges.clone();
-        }
-    }
-
-    let ranges = imp::writable_ranges().unwrap_or_default();
-    *guard = Some((std::time::Instant::now(), ranges.clone()));
-    ranges
+    cached_ranges(&CACHE, || imp::writable_ranges().unwrap_or_default())
 }
 
 /// Cached snapshot of the executable mappings (refreshed once per second).
-pub fn executable_ranges() -> Vec<(usize, usize)> {
+pub fn executable_ranges() -> Arc<Vec<(usize, usize)>> {
     static CACHE: RangeCache = std::sync::Mutex::new(None);
-
-    fn refresh() -> Vec<(usize, usize)> {
-        imp::executable_ranges().unwrap_or_default()
-    }
-
-    let mut guard = CACHE.lock().unwrap_or_else(|error| error.into_inner());
-    if let Some((at, ranges)) = guard.as_ref() {
-        if at.elapsed() < std::time::Duration::from_secs(1) {
-            return ranges.clone();
-        }
-    }
-
-    let ranges = refresh();
-    *guard = Some((std::time::Instant::now(), ranges.clone()));
-    ranges
+    cached_ranges(&CACHE, || imp::executable_ranges().unwrap_or_default())
 }
 
 /// True when `[address, address + len)` is inside one readable range.
