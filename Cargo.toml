@@ -1,5 +1,5 @@
 [package]
-name = "vibekill"
+name = "ebolb"
 version = "0.1.0"
 edition = "2021"
 description = "Standalone Rust internal for Counter-Strike 2 on Linux"

@@ -1,7 +1,7 @@
 //! Internal aimbot, ported from deadlocked's `cs2/features/aimbot.rs`.
 //!
 //! The external cheat converts the angle difference into relative mouse
-//! deltas. VibeKill lives inside CS2, so the same angle step is written
+//! deltas. ebolb lives inside CS2, so the same angle step is written
 //! directly to the local pawn's `v_angle` (and `m_angEyeAngles`) once per game
 //! tick. There is no mouse loop and no sensitivity scaling: both belong to the
 //! uinput path that cannot exist in-process.

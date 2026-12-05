@@ -1,6 +1,6 @@
 //! Platform abstraction.
 //!
-//! VibeKill runs *inside* the game process, so "platform memory" simply means
+//! ebolb runs *inside* the game process, so "platform memory" simply means
 //! raw pointers into our own address space plus the OS helpers needed to find
 //! modules and change page protections.
 //!
@@ -97,7 +97,7 @@ impl Module {
 }
 
 /// A process whose memory can be read: the current one or another process on
-/// the machine (used by the `vibekill-diag` CLI).
+/// the machine (used by the `ebolb-diag` CLI).
 pub struct Process {
     imp: imp::Process,
 }

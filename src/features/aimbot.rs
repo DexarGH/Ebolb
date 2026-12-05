@@ -51,7 +51,7 @@ pub fn angle_delta(view: Vec2, target: Vec2) -> Vec2 {
 
 /// Per-axis acceleration limits, ported from deadlocked's `AccelTuning`.
 ///
-/// The upstream values are in mouse counts; VibeKill works in degrees, so the
+/// The upstream values are in mouse counts; ebolb works in degrees, so the
 /// limits are supplied by the module that uses them (`game::rcs`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AccelTuning {

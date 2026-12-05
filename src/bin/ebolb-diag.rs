@@ -1,14 +1,14 @@
 //! Prints a signature report for a running CS2 process.
 //!
 //! The tool attaches read-only to the game, scans the client module for every
-//! signature in [`vibekill::cs2::SPECS`], counts occurrences and resolves the
+//! signature in [`ebolb::cs2::SPECS`], counts occurrences and resolves the
 //! result exactly like the injected runtime does. Use it after a game update
 //! to see which patterns broke or became ambiguous.
 //!
 //! ```text
-//! vibekill-diag --pid 12345
-//! vibekill-diag --pid 12345 --module libclient.so --json
-//! vibekill-diag --self --module libc.so.6
+//! ebolb-diag --pid 12345
+//! ebolb-diag --pid 12345 --module libclient.so --json
+//! ebolb-diag --self --module libc.so.6
 //! ```
 //!
 //! Exit codes: `0` all signatures resolved, `2` at least one missing,
@@ -16,9 +16,9 @@
 
 use std::process::ExitCode;
 
-use vibekill::cs2::Diagnostics;
-use vibekill::pattern::MemSegment;
-use vibekill::platform::{Module, Process, Segment};
+use ebolb::cs2::Diagnostics;
+use ebolb::pattern::MemSegment;
+use ebolb::platform::{Module, Process, Segment};
 
 struct Args {
     pid: Option<u32>,
@@ -33,7 +33,7 @@ impl Default for Args {
         Self {
             pid: None,
             self_process: false,
-            module: vibekill::build::CLIENT_MODULE.to_owned(),
+            module: ebolb::build::CLIENT_MODULE.to_owned(),
             json: false,
             cvars: false,
         }
@@ -42,11 +42,11 @@ impl Default for Args {
 
 fn usage() -> String {
     format!(
-        "vibekill-diag — signature report for a running game process\n\
+        "ebolb-diag — signature report for a running game process\n\
          \n\
-         Usage: vibekill-diag --pid <PID> [--module <NAME>] [--json]\n\
-         \x20      vibekill-diag --pid <PID> --cvars\n\
-         \x20      vibekill-diag --self [--module <NAME>] [--json]\n\
+         Usage: ebolb-diag --pid <PID> [--module <NAME>] [--json]\n\
+         \x20      ebolb-diag --pid <PID> --cvars\n\
+         \x20      ebolb-diag --self [--module <NAME>] [--json]\n\
          \n\
          Options:\n\
          \x20 --pid <PID>      process id to inspect (read-only)\n\
@@ -57,7 +57,7 @@ fn usage() -> String {
          \x20 -h, --help      show this help\n\
          \n\
          Exit codes: 0 all signatures resolved, 2 missing signatures, 1 error.",
-        vibekill::build::CLIENT_MODULE
+        ebolb::build::CLIENT_MODULE
     )
 }
 

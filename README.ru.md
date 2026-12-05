@@ -1,10 +1,10 @@
 <div align="center">
 
 <p>
-  <img src="logo.jpg" width="380" alt="VibeKill logo">
+  <img src="logo/logo_mini.webp" width="380" alt="ebolb logo">
 </p>
 
-# VibeKill
+# ebolb
 
 <img src="https://img.shields.io/badge/version-1.0.0-blue?style=for-the-badge" alt="Version 0.0.0">
 <img src="https://img.shields.io/badge/CS2-Source%202-brightgreen?style=for-the-badge" alt="Counter-Strike 2">
@@ -18,7 +18,7 @@
 <br>
 
 > [!WARNING]
-> VibeKill пишет в память процесса игры и работает в игровом потоке. Серверные
+> ebolb пишет в память процесса игры и работает в игровом потоке. Серверные
 > античиты могут детектить и забанить — используйте только на своих / тестовых
 > серверах и только там, где вы принимаете последствия.
 
@@ -41,7 +41,7 @@ Developed by such legends as:
 
 ## Project origins
 
-VibeKill построен поверх [**Osiris**](https://github.com/danielkrupinski/Osiris) — оригинального C++ CS2 internal (базовая архитектура, сигнатуры, оффсеты).
+ebolb построен поверх [**Osiris**](https://github.com/danielkrupinski/Osiris) — оригинального C++ CS2 internal (базовая архитектура, сигнатуры, оффсеты).
 
 Много готовых решений были взяты из [**deadlocked**](https://github.com/avitran0/deadlocked) (ветка `rust`).
 
@@ -58,8 +58,8 @@ cargo build --release
 Результат:
 
 ```
-target/release/libvibekill.so       # Linux
-target/release/vibekill-diag        # CLI-отчёт по сигнатурам
+target/release/libebolb.so       # Linux
+target/release/ebolb-diag        # CLI-отчёт по сигнатурам
 ```
 
 **2. Запустить CS2 и дождаться полной загрузки клиентского модуля**
@@ -95,11 +95,11 @@ cargo build --release
 | Command | Description |
 |---------|-------------|
 | `./inject.sh` | Найти `cs2` через `pidof` и `dlopen` библиотеку |
-| `./target/release/vibekill-diag --pid <pid>` | Отчёт по 23 сигнатурам чужого процесса |
-| `./target/release/vibekill-diag --pid <pid> --json` | То же, но JSON для скриптов |
-| `VIBEKILL_DIAG=1 ./target/release/vibekill-diag --self --module libc.so.6` | Smoke-test механизма чтения |
+| `./target/release/ebolb-diag --pid <pid>` | Отчёт по 23 сигнатурам чужого процесса |
+| `./target/release/ebolb-diag --pid <pid> --json` | То же, но JSON для скриптов |
+| `EBOLB_DIAG=1 ./target/release/ebolb-diag --self --module libc.so.6` | Smoke-test механизма чтения |
 
-Коды выхода `vibekill-diag`: `0` — все сигнатуры найдены, `2` — есть отсутствующие, `1` — ошибка аргументов/чтения. Чтение чужого процесса требует того же пользователя и разрешений ptrace (`kernel.yama.ptrace_scope`).
+Коды выхода `ebolb-diag`: `0` — все сигнатуры найдены, `2` — есть отсутствующие, `1` — ошибка аргументов/чтения. Чтение чужого процесса требует того же пользователя и разрешений ptrace (`kernel.yama.ptrace_scope`).
 
 <br>
 
@@ -110,9 +110,9 @@ cargo build --release
 ```bash
 cd dumper
 cargo build --release
-./target/release/vibekill-dumper            # ждать cs2 и сдампить
-./target/release/vibekill-dumper --pid 123 # или конкретный процесс
-./target/release/vibekill-dumper --timeout 300 --output /tmp/offsets.txt
+./target/release/ebolb-dumper            # ждать cs2 и сдампить
+./target/release/ebolb-dumper --pid 123 # или конкретный процесс
+./target/release/ebolb-dumper --timeout 300 --output /tmp/offsets.txt
 ```
 
 `build.rs` вшивает `dumper/offsets.txt` в бинарник; рантайм использует вшитую таблицу и откатывается на скан при отсутствии. После обновления игры перезапустите дампер.
@@ -145,7 +145,7 @@ cargo build --release
 ### How it works
 
 ```
-libvibekill.so / vibekill.dll
+libebolb.so / ebolb.dll
           │
           ├─ entry        .init_array → runtime::start()
           ├─ runtime      wait for client module → resolve 23 signatures
@@ -164,10 +164,10 @@ libvibekill.so / vibekill.dll
 ## Project Layout
 
 ```
-VibeKill
+ebolb
 ├── src/
 │   ├── lib.rs              # корень крейта, список модулей
-│   ├── entry.rs            # .init_array (не в vibekill-diag)
+│   ├── entry.rs            # .init_array (не в ebolb-diag)
 │   ├── runtime.rs          # startup, game-thread tick, polling fallback
 │   ├── render_hook.rs      # VMT-хук CViewRender::OnRenderStart
 │   ├── platform/           # Linux: модули, память, защита страниц
@@ -177,15 +177,15 @@ VibeKill
 │   ├── features/           # BombTimer, PlantAlert, Esp, ModelGlow, OutlineGlow
 │   ├── config/             # Config, GlowSettings, ConfigStore
 │   ├── panorama/           # Panorama HUD/ESP/menu bridge
-│   ├── logging.rs          # файловый лог с VIBEKILL_LOG
-│   ├── paths.rs            # ~/VibeKill
-│   └── bin/vibekill-diag.rs  # CLI-отчёт по сигнатурам
+│   ├── logging.rs          # файловый лог с EBOLB_LOG
+│   ├── paths.rs            # ~/ebolb
+│   └── bin/ebolb-diag.rs  # CLI-отчёт по сигнатурам
 ├── dumper/                 # отдельный крейт: ждёт cs2 и пишет offsets.txt
 ├── build.rs                # читает dumper/offsets.txt и вшивает оффсеты
 ├── .ai.readme              # полная карта архитектуры для агентов
 ├── Cargo.toml
 ├── inject.sh               # gdb + dlopen в запущенный cs2
-├── logo.jpg
+├── logo/                   # logo.png, logo_mini.webp
 └── .github/workflows/rust.yml
 ```
 
@@ -196,7 +196,7 @@ VibeKill
 <details>
 <summary>Where are my configs and logs?</summary>
 
-`~/VibeKill`: `configs/default.cfg`, `vibekill.log`. Файл создаётся при первом запуске. Если домашний каталог недоступен, конфиг остаётся только в памяти.
+`~/ebolb`: `configs/default.cfg`, `ebolb.log`. Файл создаётся при первом запуске. Если домашний каталог недоступен, конфиг остаётся только в памяти.
 
 </details>
 
@@ -214,7 +214,7 @@ VibeKill
 <details>
 <summary>Signatures are missing after a game update</summary>
 
-Запустите `vibekill-diag --pid <pid>` и сравните с предупреждением при старте; обновите `src/cs2/patterns.rs` и перезапустите.
+Запустите `ebolb-diag --pid <pid>` и сравните с предупреждением при старте; обновите `src/cs2/patterns.rs` и перезапустите.
 
 </details>
 
@@ -223,7 +223,7 @@ VibeKill
 <details>
 <summary>Why is ESP not drawn / glow not visible?</summary>
 
-ESP рисуется Panorama-панелями; если нет — проверьте строки `panorama:` в `vibekill.log`. Outline glow пишет в `CGlowProperty` каждый тик; если не виден — смещение `m_Glow` устарело (перезапустите `vibekill-dumper`). Model glow повторяет попытки, пока цепочка scene-объекта не разрешится.
+ESP рисуется Panorama-панелями; если нет — проверьте строки `panorama:` в `ebolb.log`. Outline glow пишет в `CGlowProperty` каждый тик; если не виден — смещение `m_Glow` устарело (перезапустите `ebolb-dumper`). Model glow повторяет попытки, пока цепочка scene-объекта не разрешится.
 
 </details>
 
@@ -232,7 +232,7 @@ ESP рисуется Panorama-панелями; если нет — провер
 <details>
 <summary>Does it modify my game installation?</summary>
 
-Файлы игры не записываются. Рантайм читает/пишет только память процесса; конфиги и логи живут в `VibeKill`. Чистого runtime-unload нет — перезапустите игру.
+Файлы игры не записываются. Рантайм читает/пишет только память процесса; конфиги и логи живут в `ebolb`. Чистого runtime-unload нет — перезапустите игру.
 
 </details>
 

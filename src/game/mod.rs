@@ -856,7 +856,7 @@ impl<'offsets> Game<'offsets> {
     ///
     /// Logged at debug level while no player can be found, so a broken chain
     /// (null entity system, unreadable chunks, offsets that no longer match the
-    /// class layout) shows up in `vibekill.log` instead of an empty snapshot with
+    /// class layout) shows up in `ebolb.log` instead of an empty snapshot with
     /// no explanation.
     pub unsafe fn entity_walk_report(&self) -> String {
         let Some(system) = self.entity_system() else {
@@ -1105,7 +1105,7 @@ impl<'offsets> Game<'offsets> {
         if !self.model_glow_ready() {
             if !MODEL_GLOW_WARNED.swap(true, Ordering::SeqCst) {
                 logging::warn(
-                    "model glow: scene-object offsets unavailable; rerun vibekill-dumper",
+                    "model glow: scene-object offsets unavailable; rerun ebolb-dumper",
                 );
             }
             return;
@@ -1254,7 +1254,7 @@ impl<'offsets> Game<'offsets> {
         let mut lights = Vec::new();
         // Class names that look like lights but are none of the entities the
         // feature writes. Logged with the counts so a map that spells its sun
-        // entity differently can be diagnosed from vibekill.log.
+        // entity differently can be diagnosed from ebolb.log.
         let mut other_light_classes: Vec<String> = Vec::new();
 
         for chunk_index in 0..cs2::ENTITY_CHUNKS {

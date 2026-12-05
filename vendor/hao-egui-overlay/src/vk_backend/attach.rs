@@ -15,7 +15,7 @@
 //! swapchain so the swapchain hook fires.
 
 use std::ffi::{c_void, CStr};
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use ash::vk;
@@ -77,8 +77,18 @@ pub(crate) fn try_init() -> bool {
             return false;
         }
     };
-    install_hooks(&own);
+    // Publish the Vulkan state BEFORE the detours go live. The render thread
+    // may call vkAcquireNextImageKHR / vkCreateSwapchainKHR the instant the
+    // hook is applied, and ensure_device_state() needs OWN to be populated;
+    // installing first panicked with "own vk set in try_init" (panic = abort,
+    // which killed CS2 and left a multi-GB core dump behind).
     *OWN.lock().unwrap() = Some(own);
+    {
+        let guard = OWN.lock().unwrap();
+        if let Some(own) = guard.as_ref() {
+            install_hooks(own);
+        }
+    }
     tracing::info!("hao-egui-overlay: Vulkan already loaded — inline attach hooks installed");
     true
 }
@@ -229,7 +239,12 @@ unsafe fn ensure_device_state(game_device: vk::Device) {
     if map.is_some() {
         return;
     }
-    let own = OWN.lock().unwrap().take().expect("own vk set in try_init");
+    // Another thread may already have consumed OWN (or try_init never stored
+    // it). Never panic from a render-thread detour: the overlay is optional.
+    let Some(own) = OWN.lock().unwrap().take() else {
+        tracing::warn!("hao-egui-overlay: device capture raced; overlay disabled");
+        return;
+    };
 
     let get_dev_proc = own.instance.fp_v1_0().get_device_proc_addr;
     let ash_device = ash::Device::load_with(
@@ -283,8 +298,20 @@ unsafe extern "C" fn attach_create_swapchain(
 
     let info = &modified;
     let map = DEVICE_MAP.lock().unwrap();
-    let ds = map.as_ref().unwrap();
-    let images = ds.swapchain_fn.get_swapchain_images(*swapchain).unwrap();
+    let Some(ds) = map.as_ref() else {
+        // The device could not be captured (setup failed or raced). Let the
+        // game keep its swapchain instead of forcing another recreate.
+        tracing::error!("hao-egui-overlay: no captured device; skipping overlay for this swapchain");
+        return result;
+    };
+    let images = match ds.swapchain_fn.get_swapchain_images(*swapchain) {
+        Ok(images) => images,
+        Err(error) => {
+            // Panicking here would abort the game (panic = abort).
+            tracing::error!("hao-egui-overlay: get_swapchain_images failed: {error:?}");
+            return result;
+        }
+    };
     let mut state = STATE.lock().unwrap();
     if let Some(mut old) = state.take() {
         old.destroy(&ds.device);
@@ -345,14 +372,13 @@ unsafe extern "C" fn attach_present(
     let original: vk::PFN_vkQueuePresentKHR =
         std::mem::transmute(REAL_PRESENT.load(Ordering::Acquire));
 
+    let map = DEVICE_MAP.lock().unwrap();
     // Not captured yet: forward unchanged. The acquire hook drives the swapchain
     // recreation that fires attach_create_swapchain and captures the device.
-    if DEVICE_MAP.lock().unwrap().is_none() {
+    let Some(ds) = map.as_ref() else {
+        drop(map);
         return original(queue, present_info);
-    }
-
-    let map = DEVICE_MAP.lock().unwrap();
-    let ds = map.as_ref().unwrap();
+    };
 
     let info = &*present_info;
     let wait_sems = if info.wait_semaphore_count > 0 {
@@ -408,10 +434,18 @@ unsafe extern "C" fn attach_acquire(
         std::mem::transmute(REAL_ACQUIRE.load(Ordering::Acquire));
     if DEVICE_MAP.lock().unwrap().is_none() {
         static LOGGED: AtomicBool = AtomicBool::new(false);
-        if !LOGGED.swap(true, Ordering::Relaxed) {
-            tracing::info!("hao-egui-overlay: forcing swapchain recreate via acquire");
+        static ATTEMPTS: AtomicUsize = AtomicUsize::new(0);
+        // Force a couple of recreates to fire attach_create_swapchain, then
+        // give up and forward normally: repeatedly returning OUT_OF_DATE to a
+        // game whose device never got captured would spin its swapchain
+        // forever and look like a frozen renderer.
+        if ATTEMPTS.fetch_add(1, Ordering::Relaxed) < 3 {
+            if !LOGGED.swap(true, Ordering::Relaxed) {
+                tracing::info!("hao-egui-overlay: forcing swapchain recreate via acquire");
+            }
+            return vk::Result::ERROR_OUT_OF_DATE_KHR;
         }
-        return vk::Result::ERROR_OUT_OF_DATE_KHR;
+        tracing::error!("hao-egui-overlay: device not captured; acquire forwarding normally");
     }
     original(device, swapchain, timeout, semaphore, fence, image_index)
 }

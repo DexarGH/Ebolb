@@ -56,7 +56,7 @@ static STATE: Mutex<Option<State>> = Mutex::new(None);
 /// Installs the overlay hooks. Call once from the runtime thread.
 pub fn start() {
     // `hao-egui-overlay` reports through `tracing`; forward it to the normal
-    // VibeKill log so hook failures are visible.
+    // ebolb log so hook failures are visible.
     match tracing::subscriber::set_global_default(LogSubscriber) {
         Ok(()) => logging::info("egui overlay: tracing subscriber installed"),
         Err(error) => logging::warn(format!(

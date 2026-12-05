@@ -1,4 +1,4 @@
-//! The VibeKill settings menu, drawn with egui.
+//! The ebolb settings menu, drawn with egui.
 //!
 //! This is a 1:1 port of the Panorama menu that used to live in
 //! `src/panorama/menu.rs`: the same tabs, modules, labels, keys, ranges and
@@ -65,7 +65,7 @@ const ACCENT: Color32 = Color32::from_rgb(138, 208, 245);
 const ACCENT_BG: Color32 = Color32::from_rgb(47, 79, 98);
 const TAB_ACTIVE: Color32 = Color32::from_rgb(47, 79, 98);
 const PRIMARY: Color32 = Color32::from_rgb(240, 242, 245);
-const HEADER_HEIGHT: f32 = 84.0;
+const HEADER_HEIGHT: f32 = 100.0;
 const TABS_WIDTH: f32 = 210.0;
 
 pub struct Action {
@@ -310,7 +310,7 @@ pub fn show(
     let default_pos = viewport.center() - size * 0.5;
     let window_pos = pos.unwrap_or(default_pos);
 
-    let response = egui::Window::new("VIBEKILL")
+    let response = egui::Window::new("ebolb")
         .title_bar(false)
         .resizable(false)
         .movable(false)
@@ -476,13 +476,8 @@ fn header(ui: &mut Ui, action: &mut Action, open: bool) {
             ui.horizontal(|ui| {
                 ui.add_space(26.0);
                 ui.vertical(|ui| {
-                    ui.add_space(16.0);
-                    ui.label(
-                        RichText::new("VIBEKILL")
-                            .font(head_font(30.0))
-                            .extra_letter_spacing(1.2)
-                            .color(PRIMARY),
-                    );
+                    ui.add_space(12.0);
+                    logo(ui);
                     ui.add_space(1.0);
                     ui.label(
                         RichText::new("CS2 / INTERNAL")
@@ -494,6 +489,59 @@ fn header(ui: &mut Ui, action: &mut Action, open: bool) {
             });
         },
     );
+}
+
+/// Header brand image, baked from `logo/logo.png` by `logo/logo_rgba.bin`
+/// (8-byte little-endian width/height header followed by RGBA pixels).
+fn logo_texture(ctx: &egui::Context) -> Option<egui::TextureHandle> {
+    let id = egui::Id::unique("vk_logo_texture");
+    if let Some(tex) = ctx.data_mut(|data| data.get_temp::<egui::TextureHandle>(id)) {
+        return Some(tex);
+    }
+
+    const RAW: &[u8] = include_bytes!("../../logo/logo_rgba.bin");
+    if RAW.len() < 8 {
+        return None;
+    }
+    let width = u32::from_le_bytes([RAW[0], RAW[1], RAW[2], RAW[3]]) as usize;
+    let height = u32::from_le_bytes([RAW[4], RAW[5], RAW[6], RAW[7]]) as usize;
+    let pixels: Vec<Color32> = RAW[8..]
+        .chunks_exact(4)
+        .take(width * height)
+        .map(|px| Color32::from_rgba_unmultiplied(px[0], px[1], px[2], px[3]))
+        .collect();
+    if pixels.len() != width * height || width == 0 || height == 0 {
+        return None;
+    }
+
+    let image = egui::ColorImage::new([width, height], pixels);
+    let tex = ctx.load_texture("vk_logo", image, egui::TextureOptions::LINEAR);
+    ctx.data_mut(|data| data.insert_temp(id, tex.clone()));
+    Some(tex)
+}
+
+fn logo(ui: &mut Ui) {
+    let height = 60.0;
+    match logo_texture(ui.ctx()) {
+        Some(tex) => {
+            let width = height * tex.size_vec2().x / tex.size_vec2().y;
+            let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+            ui.painter().image(
+                tex.id(),
+                rect,
+                Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                Color32::WHITE,
+            );
+        }
+        None => {
+            ui.label(
+                RichText::new("ebolb")
+                    .font(head_font(30.0))
+                    .extra_letter_spacing(1.2)
+                    .color(PRIMARY),
+            );
+        }
+    }
 }
 
 fn gradient_hline(painter: &egui::Painter, rect: Rect, left: Color32, right: Color32) {

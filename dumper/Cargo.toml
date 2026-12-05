@@ -1,16 +1,16 @@
 [package]
-name = "vibekill-dumper"
+name = "ebolb-dumper"
 version = "0.1.0"
 edition = "2021"
 description = "Waits for CS2, scans libclient.so signatures and dumps offsets for the main crate"
 license = "MIT"
 
 [[bin]]
-name = "vibekill-dumper"
+name = "ebolb-dumper"
 path = "src/main.rs"
 
 [dependencies]
-vibekill = { path = ".." }
+ebolb = { path = ".." }
 
 [profile.release]
 opt-level = 3

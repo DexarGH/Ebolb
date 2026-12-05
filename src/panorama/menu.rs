@@ -135,7 +135,7 @@ const CREATE_TEMPLATE: &str = r##"(function(){
     if (root.SetMouseCapture) root.SetMouseCapture(true);
     if (!root.GetAttributeString('vk_deny', '') && typeof UiToolkitAPI !== 'undefined' && UiToolkitAPI.AddDenyInputFlagsToGame) {
       try {
-        var handle = UiToolkitAPI.AddDenyInputFlagsToGame(root, 'VibeKillMenu', 'ShareMouse');
+        var handle = UiToolkitAPI.AddDenyInputFlagsToGame(root, 'ebolbMenu', 'ShareMouse');
         if (handle) root.SetAttributeString('vk_deny', String(handle));
       } catch (e) { $.Msg('VK: input capture failed: ' + e); }
     }
@@ -207,7 +207,7 @@ const CREATE_TEMPLATE: &str = r##"(function(){
       style: 'width:fill-parent-flow(1); height:100%; flow-children:down; vertical-align:center;'
     });
     $.CreatePanel('Label', brand, '', {
-      text: 'VIBEKILL',
+      text: 'EBOLB',
       style: 'font-size:26px; font-weight:bold; color:#cccccc; letter-spacing:3px; margin-top:15px;'
     });
     $.CreatePanel('Label', brand, '', {

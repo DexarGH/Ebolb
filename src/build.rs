@@ -2,16 +2,16 @@
 //! layer and the documentation.
 
 /// Directory created inside the user profile (`$HOME`).
-pub const VIBEKILL_DIR_NAME: &str = "VibeKill";
+pub const EBOLB_DIR_NAME: &str = "ebolb";
 
-/// Sub-directory of [`VIBEKILL_DIR_NAME`] holding config files.
+/// Sub-directory of [`EBOLB_DIR_NAME`] holding config files.
 pub const CONFIG_DIR_NAME: &str = "configs";
 
 /// Name of the default config file.
 pub const CONFIG_FILE_NAME: &str = "default.cfg";
 
-/// Name of the log file inside [`VIBEKILL_DIR_NAME`].
-pub const LOG_FILE_NAME: &str = "vibekill.log";
+/// Name of the log file inside [`EBOLB_DIR_NAME`].
+pub const LOG_FILE_NAME: &str = "ebolb.log";
 
 /// How often the background loop reads the game state.
 pub const TICK_HZ: u64 = 60;

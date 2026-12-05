@@ -9,7 +9,7 @@
 //! toggles** (value `1`), not float scales, so they cannot dim the baked
 //! lighting smoothly. Their live `ConVar` objects also sit on the heap, and
 //! resolving them from inside the game previously walked whole module images on
-//! the polling thread and froze the process. `vibekill-diag --cvars` now finds
+//! the polling thread and froze the process. `ebolb-diag --cvars` now finds
 //! those nodes read-only, outside the game.
 //!
 //! The real lever is the reference cheat's scene-object light data (the

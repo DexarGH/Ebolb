@@ -13,7 +13,7 @@
 //! * for every lighting-related world entity: class, handle, index, every
 //!   schema field with its value, and the raw entity memory as hex.
 //!
-//! Dumps are written to `$HOME/VibeKill/dumps/world-<map>-<unix>.txt` from a
+//! Dumps are written to `$HOME/ebolb/dumps/world-<map>-<unix>.txt` from a
 //! bind (`world_dump.bind`), on the game thread only.
 
 use std::fmt::Write as _;
@@ -143,7 +143,7 @@ impl Game<'_> {
         let path = dir.join(format!("world-{}-{stamp}.txt", sanitize(&map)));
 
         let mut out = String::with_capacity(1 << 20);
-        let _ = writeln!(out, "# VibeKill world lighting dump");
+        let _ = writeln!(out, "# ebolb world lighting dump");
         let _ = writeln!(out, "# map: {map}");
         let _ = writeln!(out, "# captured_at: {stamp} (unix seconds)");
         let _ = writeln!(

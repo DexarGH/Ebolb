@@ -18,7 +18,7 @@ pub use crate::build::CLIENT_MODULE;
 
 /// Offsets embedded at build time from the dumper output.
 ///
-/// `build.rs` parses `dumper/offsets.txt` (or `$VIBEKILL_OFFSETS`) and writes
+/// `build.rs` parses `dumper/offsets.txt` (or `$EBOLB_OFFSETS`) and writes
 /// this module into `OUT_DIR`. `DUMPED` holds `(name, value, is_address)`:
 /// addresses are relative to the module base, offsets are raw struct fields.
 mod dump {
@@ -90,7 +90,7 @@ pub struct SpecEntry {
 
 /// Every signature the runtime needs, in resolution order.
 ///
-/// Keep this in sync with [`Offsets::resolve`]; `vibekill-diag` and the startup
+/// Keep this in sync with [`Offsets::resolve`]; `ebolb-diag` and the startup
 /// diagnostics iterate this table.
 pub const SPECS: &[SpecEntry] = &[
     SpecEntry {
@@ -723,7 +723,7 @@ pub struct PatternReport {
 
 /// Signature report for a module image.
 ///
-/// The runtime logs this once at startup and `vibekill-diag` prints it for a
+/// The runtime logs this once at startup and `ebolb-diag` prints it for a
 /// running game process. A signature matching more than once is ambiguous:
 /// the first match is used, but after a game update it may be the wrong one.
 #[derive(Clone, Debug)]
@@ -845,7 +845,7 @@ impl Diagnostics {
         output
     }
 
-    /// Machine-readable report used by `vibekill-diag --json`.
+    /// Machine-readable report used by `ebolb-diag --json`.
     pub fn json(&self) -> String {
         let mut output = format!(
             "{{\"module\":\"{}\",\"base\":{},\"resolved\":{},\"total\":{},\"patterns\":[",
@@ -1004,14 +1004,14 @@ mod diagnostics_tests {
         }
         assert!(
             Offsets::from_dump(0x1000).is_some(),
-            "embedded dump is incomplete; rerun vibekill-dumper"
+            "embedded dump is incomplete; rerun ebolb-dumper"
         );
     }
 
     #[test]
     fn json_report_is_escaped() {
         let diagnostics = Diagnostics {
-            module: "/home/user/VibeKill \"CS2\"/libclient.so".to_owned(),
+            module: "/home/user/ebolb \"CS2\"/libclient.so".to_owned(),
             base: 16,
             reports: vec![PatternReport {
                 name: "global_vars",
@@ -1023,7 +1023,7 @@ mod diagnostics_tests {
         };
 
         let json = diagnostics.json();
-        assert!(json.contains("/home/user/VibeKill \\\"CS2\\\"/libclient.so"));
+        assert!(json.contains("/home/user/ebolb \\\"CS2\\\"/libclient.so"));
         assert!(json.contains("\"result\":\"0x20\""));
         assert!(json.contains("quote \\\" here"));
         assert!(json.starts_with('{') && json.ends_with('}'));

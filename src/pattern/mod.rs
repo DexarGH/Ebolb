@@ -234,7 +234,7 @@ pub enum Resolved {
 /// A readable chunk of memory together with its absolute address.
 ///
 /// Used to run the same scanning logic over in-process module segments and
-/// over buffers copied out of another process (`vibekill-diag`).
+/// over buffers copied out of another process (`ebolb-diag`).
 #[derive(Clone, Copy)]
 pub struct MemSegment<'a> {
     pub start: usize,

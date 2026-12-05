@@ -4,7 +4,7 @@
 //! widgets. Since the UI is gone, settings are a small flat key/value file:
 //!
 //! ```text
-//! # VibeKill configuration
+//! # ebolb configuration
 //! bomb_timer.enabled = true
 //! bomb_timer.show_defuse_countdown = true
 //! ```
@@ -190,7 +190,7 @@ impl NightModeSettings {
 /// World lighting dumper (`world_dump.*`).
 ///
 /// Pressing `bind` in game writes a full snapshot of every lighting entity to
-/// `$HOME/VibeKill/dumps/`, so a map that already ships a reference night
+/// `$HOME/ebolb/dumps/`, so a map that already ships a reference night
 /// lighting can be diffed against a day map field by field.
 #[derive(Clone, Debug, PartialEq)]
 pub struct WorldDumpSettings {
@@ -371,7 +371,7 @@ impl AimHotkey {
 }
 
 /// Aim settings ported from deadlocked's `AimbotConfig`. Sensitivity and
-/// penetration checks are absent because VibeKill writes view angles in-process
+/// penetration checks are absent because ebolb writes view angles in-process
 /// and the map BVH is only used for the geometry-based wall check.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AimSettings {
@@ -848,7 +848,7 @@ impl Config {
         use std::fmt::Write as _;
 
         let mut output = String::new();
-        let _ = writeln!(output, "# VibeKill configuration");
+        let _ = writeln!(output, "# ebolb configuration");
         let _ = writeln!(
             output,
             "# Generated automatically; edit and save to reload at runtime."
@@ -1517,7 +1517,7 @@ mod tests {
     fn saves_atomically_to_disk() {
         let mut path = std::env::temp_dir();
         path.push(format!(
-            "vibekill-config-test-{}-{}.cfg",
+            "ebolb-config-test-{}-{}.cfg",
             std::process::id(),
             mtime_key()
         ));

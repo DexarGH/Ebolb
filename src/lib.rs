@@ -1,4 +1,4 @@
-//! VibeKill — a standalone Rust internal for Counter-Strike 2.
+//! ebolb — a standalone Rust internal for Counter-Strike 2.
 //!
 //! The crate builds as a Linux shared library that is injected into the game
 //! process (LD_PRELOAD). Features publish plain data through
@@ -12,7 +12,7 @@
 #![allow(dead_code)]
 
 #[cfg(not(target_os = "linux"))]
-compile_error!("VibeKill is Linux-only; Windows support was removed.");
+compile_error!("ebolb is Linux-only; Windows support was removed.");
 
 pub mod build;
 pub mod bvh;

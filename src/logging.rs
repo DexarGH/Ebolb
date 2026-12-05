@@ -1,9 +1,9 @@
 //! Minimal logger.
 //!
 //! A cheat cannot use `println!` reliably: stdout/stderr of the game process
-//! usually goes nowhere. Everything is appended to `~/VibeKill/vibekill.log`
+//! usually goes nowhere. Everything is appended to `~/ebolb/ebolb.log`
 //! (see [`crate::paths::log_file`]) and mirrored to stderr in debug builds.
-//! The level can be overridden with the `VIBEKILL_LOG` environment variable
+//! The level can be overridden with the `EBOLB_LOG` environment variable
 //! (`error`, `warn`, `info`, `debug`, `trace`).
 
 use std::fs::{File, OpenOptions};
@@ -49,7 +49,7 @@ static MAX_LEVEL: OnceLock<Level> = OnceLock::new();
 
 fn max_level() -> Level {
     *MAX_LEVEL.get_or_init(|| {
-        std::env::var("VIBEKILL_LOG")
+        std::env::var("EBOLB_LOG")
             .ok()
             .and_then(|value| Level::parse(&value))
             .unwrap_or(Level::Info)
@@ -59,7 +59,7 @@ fn max_level() -> Level {
 /// Creates the log file (if possible). Safe to call multiple times.
 pub fn init() {
     LOGGER.get_or_init(|| {
-        let file = crate::paths::vibekill_dir().and_then(|dir| {
+        let file = crate::paths::ebolb_dir().and_then(|dir| {
             let _ = std::fs::create_dir_all(&dir);
             OpenOptions::new()
                 .create(true)

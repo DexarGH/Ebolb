@@ -480,7 +480,7 @@ pub fn start() {
     STOP.store(false, Ordering::SeqCst);
 
     let spawned = std::thread::Builder::new()
-        .name("vibekill".to_owned())
+        .name("ebolb".to_owned())
         .stack_size(1 << 20)
         .spawn(run);
 
@@ -604,7 +604,7 @@ fn run() {
     logging::init();
     crate::overlay::start();
     logging::info(format!(
-        "VibeKill {} starting ({})",
+        "ebolb {} starting ({})",
         build::VERSION,
         std::env::consts::OS
     ));
@@ -737,7 +737,7 @@ fn run() {
         logging::warn("view_render not available; using the polling thread");
     }
     if from_dump {
-        logging::info("signature scan skipped; rerun vibekill-dumper after a game update");
+        logging::info("signature scan skipped; rerun ebolb-dumper after a game update");
     } else {
         log_diagnostics(&client);
     }

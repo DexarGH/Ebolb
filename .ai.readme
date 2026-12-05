@@ -1,12 +1,12 @@
-# VibeKill Rust — agent notes
+# ebolb Rust — agent notes
 
 Read this before changing anything. It is the compressed state of the rewrite.
 
 ## Verified state (2026-12-03)
 
 - `cargo test --all-targets` → **99/99 pass**.
-- `cargo build --release` → `.so` + `vibekill-diag` built on Linux.
-- CLI smoke test: `VIBEKILL_DIAG=1 vibekill-diag --self --module libc.so.6`
+- `cargo build --release` → `.so` + `ebolb-diag` built on Linux.
+- CLI smoke test: `EBOLB_DIAG=1 ebolb-diag --self --module libc.so.6`
    prints 23 signatures, JSON parses, exit code 2 (patterns absent in libc).
 - The game's ImGui is dead code in this build: `ImGui::Render` was never called
   (checked in-game). The menu, HUD and ESP are Panorama panels.
@@ -20,12 +20,12 @@ Rerun `cargo test` after touching `pattern`, `cs2`, `config`, `game`,
 
 ```
 src/lib.rs          crate root; modules; #![allow(dead_code)] is intentional
-build.rs            parses dumper/offsets.txt ($VIBEKILL_OFFSETS) into
+build.rs            parses dumper/offsets.txt ($EBOLB_OFFSETS) into
                     OUT_DIR/offsets.rs: DUMP_SOURCE + DUMPED table
-src/build.rs        names/constants: VIBEKILL_DIR_NAME, CONFIG_FILE_NAME, TICK_HZ,
+src/build.rs        names/constants: EBOLB_DIR_NAME, CONFIG_FILE_NAME, TICK_HZ,
                     CLIENT_MODULE ("libclient.so"), VERSION
 src/entry.rs        .init_array constructor. Gated with `not(test)`; skipped in
-                    vibekill-diag (exe name or VIBEKILL_DIAG env var).
+                    ebolb-diag (exe name or EBOLB_DIAG env var).
 src/runtime.rs      startup thread + Shared state + on_game_frame() + fallback
 src/render_hook.rs  VMT hook on CViewRender::OnRenderStart (index 4)
 src/platform/mod.rs Module/Segment/Protection/Process; read/write/protect
@@ -48,9 +48,9 @@ src/hooks.rs        VmtHook (copy table; hook/install/uninstall)
 src/panorama/       Panorama HUD/ESP/menu; RunScript bridge + panel attributes
 src/ingame_ui.rs    SDL input helpers: INSERT, mouse, keyboard, window size
 src/ui/mod.rs       status/pending config helpers
-src/logging.rs      file logger, VIBEKILL_LOG level override
-src/paths.rs        ~/VibeKill
-src/bin/vibekill-diag.rs read-only signature report for a PID
+src/logging.rs      file logger, EBOLB_LOG level override
+src/paths.rs        ~/ebolb
+src/bin/ebolb-diag.rs read-only signature report for a PID
 ```
 
 `Feature` is `Send` because feature objects live in
@@ -112,7 +112,7 @@ consumer.
 ## Offsets dump (build-time)
 
 `dumper/` is a **separate package** (not a workspace member) depending on the
-`vibekill` rlib. `vibekill-dumper` waits for a process whose `/proc/<pid>/comm` is
+`ebolb` rlib. `ebolb-dumper` waits for a process whose `/proc/<pid>/comm` is
 `cs2`, attaches read-only, waits for `libclient.so`, runs `Diagnostics::collect`
 over every `SPECS` entry and writes `dumper/offsets.txt`.
 
@@ -135,7 +135,7 @@ before falling back to `Offsets::scan`. `Offsets::scan` is the old resolve
 body. A missing/incomplete file logs a cargo warning and leaves `DUMPED`
 empty. Re-run the dumper + rebuild after a game update.
 
-`entry.rs::diagnostic_process` also skips `vibekill-dumper*` by exe stem, so the
+`entry.rs::diagnostic_process` also skips `ebolb-dumper*` by exe stem, so the
 dumper never starts the game runtime. Dumper target dir is `/dumper/target/`
 (gitignored).
 
@@ -146,7 +146,7 @@ counts matches and resolves the first. `SpecScan { matches, resolved, error }`.
 `Diagnostics::collect` runs every `SPECS` entry and exposes `missing()`,
 `duplicates()`, `resolved_count()`, `is_complete()`, `table()`, `json()`.
 
-`vibekill-diag` attaches read-only to a PID:
+`ebolb-diag` attaches read-only to a PID:
 
 - Uses `/proc/<pid>/maps` for modules, `/proc/<pid>/mem` via `FileExt::read_at`.
   Requires same user and ptrace permission (`kernel.yama.ptrace_scope`).
@@ -156,7 +156,7 @@ counts matches and resolves the first. `SpecScan { matches, resolved, error }`.
 - `--self` inspects its own process (works with any module, e.g. `libc.so.6`)
   and is the smoke test used in CI-less development.
 - Entry point is suppressed for this binary; keep that guard if the binary is
-  renamed (it also checks `VIBEKILL_DIAG`).
+  renamed (it also checks `EBOLB_DIAG`).
 
 ## Glow (ModelGlow / OutlineGlow)
 
@@ -367,7 +367,7 @@ can be copied instead of invented.
 
 Binding `world_dump.bind` (default `key:66`, i.e. F9, `world_dump.enabled =
 true`) on the game thread walks the entity list and writes
-`$HOME/VibeKill/dumps/world-<map>-<unix>.txt` containing:
+`$HOME/ebolb/dumps/world-<map>-<unix>.txt` containing:
 
 - the lighting/world offsets this build uses, so a raw offset can be mapped to
   a field name even when the schema lookup differs;
@@ -636,12 +636,12 @@ reported once. Reload is mtime-based (no watcher). Save is temp file + rename.
   `+0x4a0` and may call into the engine to refresh the scene node. **Never call
   it (or any other game function) from the polling thread** — `Game::game_thread`
   is false there and `players()` then reports `position: None`. Calling it from
-  the polling thread froze CS2 on the first tick: `~/VibeKill/vibekill.log`
+  the polling thread froze CS2 on the first tick: `~/ebolb/ebolb.log`
   ended ~0.2 s after `runtime started`, before the ImGui detour had ever been
   entered (`DETOUR_ENTRIES == 0`) and before the `CViewRender` hook installed.
 - Release uses `panic = "abort"`: a panic kills the game. Avoid `unwrap` in
   runtime paths.
-- A SIGSEGV in `libvibekill.so` does not "hang" the game: CS2 then dumps core
+- A SIGSEGV in `libebolb.so` does not "hang" the game: CS2 then dumps core
   (`CoreDumping: 1`, all threads in `do_exit`). Check `coredumpctl list` /
   `journalctl -k | grep segfault` before blaming the render hook.
 - The render hook runs arbitrary feature code on the render thread; keep ticks
