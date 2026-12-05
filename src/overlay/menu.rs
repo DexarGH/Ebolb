@@ -8,14 +8,26 @@
 use std::sync::Arc;
 
 use egui::{
-    pos2, vec2, Align, Align2, Color32, CornerRadius, FontFamily, FontId, Frame, Layout, Margin,
-    Mesh, Pos2, Rect, RichText, ScrollArea, Sense, Shadow, Shape, Stroke, StrokeKind, TextStyle,
-    Ui, Vec2,
+    pos2, vec2, Align, Align2, Area, Color32, CornerRadius, FontFamily, FontId, Frame, Layout,
+    Margin, Mesh, Order, Pos2, Rect, RichText, ScrollArea, Sense, Shadow, Shape, Stroke, StrokeKind,
+    TextStyle, Ui, Vec2,
 };
+
+use egui::ecolor::Hsva;
 
 use crate::config::{Config, GlowSettings};
 
 const KEY_MODES: &[(&str, &str)] = &[("hold", "Hold"), ("toggle", "Toggle")];
+const ARROW_COLOR_MODES: &[(&str, &str)] = &[("player", "Player"), ("custom", "Custom")];
+
+const CHOICE_WIDTH: f32 = 210.0;
+
+const PICKER_SV: f32 = 176.0;
+const PICKER_HUE_HEIGHT: f32 = 12.0;
+const PICKER_FIELD_WIDTH: f32 = 44.0;
+const PICKER_COLUMN_WIDTH: f32 = 58.0;
+const PICKER_WIDTH: f32 = PICKER_SV + 10.0 + PICKER_COLUMN_WIDTH;
+const PICKER_HEIGHT: f32 = PICKER_SV + 8.0 + PICKER_HUE_HEIGHT;
 const TARGETING_MODES: &[(&str, &str)] = &[("fov", "FOV"), ("distance", "Distance")];
 const COLOR_MODES: &[(&str, &str)] = &[
     ("player_or_team", "Player / Team"),
@@ -262,6 +274,12 @@ pub fn show(
     anim: f32,
     pos: &mut Option<Pos2>,
 ) -> Action {
+    if config.esp_arrow_color_mode != crate::config::ArrowColorMode::Custom {
+        ctx.data_mut(|data| {
+            data.remove::<bool>(egui::Id::unique("vk_color_popup"));
+        });
+    }
+
     let tabs = build(config);
     let mut action = Action {
         changed: false,
@@ -769,9 +787,10 @@ fn separator(ui: &mut Ui) {
 
 fn setting_key(setting: &Setting) -> &str {
     match setting {
-        Setting::Flag { key, .. } | Setting::Choice { key, .. } | Setting::Number { key, .. } => {
-            key
-        }
+        Setting::Flag { key, .. }
+        | Setting::Choice { key, .. }
+        | Setting::Number { key, .. }
+        | Setting::Color { key, .. } => key,
     }
 }
 
@@ -785,7 +804,8 @@ fn setting_row(
     let label = match setting {
         Setting::Flag { label, .. }
         | Setting::Choice { label, .. }
-        | Setting::Number { label, .. } => *label,
+        | Setting::Number { label, .. }
+        | Setting::Color { label, .. } => *label,
     };
     let row_height = 34.0;
     let (rect, _) =
@@ -862,7 +882,235 @@ fn setting_row(
                 config_set(config, key, text, action);
             }
         }
+        Setting::Color { key, value, .. } => {
+            let (swatch, _) = child.allocate_exact_size(Vec2::new(210.0, 28.0), Sense::hover());
+            let response = child.interact(swatch, egui::Id::unique("vk_color_swatch"), Sense::click());
+            let hover = ui
+                .ctx()
+                .animate_bool_with_time(response.id.with("hover"), response.hovered(), 0.12);
+            ui.painter().rect(
+                swatch,
+                CornerRadius::from(2.0),
+                Color32::from_rgb(value[0], value[1], value[2]),
+                Stroke::new(1.0, if hover > 0.5 { ACCENT } else { BORDER }),
+                StrokeKind::Inside,
+            );
+
+            let state_id = egui::Id::unique("vk_color_popup");
+            let mut popup_open = ui
+                .ctx()
+                .data_mut(|data| data.get_temp::<bool>(state_id).unwrap_or(false));
+            if open && response.clicked() {
+                popup_open = !popup_open;
+            }
+            if let Some(picked) = color_palette(ui, state_id, swatch, *value, &mut popup_open) {
+                config_set(config, key, crate::config::format_hex_color(picked), action);
+            }
+            ui.ctx()
+                .data_mut(|data| data.insert_temp(state_id, popup_open));
+        }
     }
+}
+
+/// Color picker that floats right under the swatch.
+///
+/// Its right edge is pinned to the swatch's right edge, so it always opens
+/// next to the control you clicked instead of drifting across the panel.
+/// The animation runs both ways: it fades and slides in over ~0.12 s and keeps
+/// drawing while it fades back out, so closing it is not a hard cut.
+fn color_palette(
+    ui: &mut Ui,
+    id: egui::Id,
+    anchor: Rect,
+    current: [u8; 3],
+    open: &mut bool,
+) -> Option<[u8; 3]> {
+    let ctx = ui.ctx().clone();
+    let anim = ctx.animate_bool_with_time(id.with("anim"), *open, 0.12);
+    if !*open && anim <= 0.0 {
+        return None;
+    }
+
+    // Keep the hue while saturation or value drop to zero, when RGB alone can
+    // no longer tell which hue the user was on.
+    let cache_id = id.with("hsva");
+    let mut hsva = ctx
+        .data_mut(|data| data.get_temp::<Hsva>(cache_id))
+        .unwrap_or_else(|| Hsva::from_srgba_unmultiplied([current[0], current[1], current[2], 255]));
+    let cached = hsva.to_srgba_unmultiplied();
+    if [cached[0], cached[1], cached[2]] != current {
+        hsva = Hsva::from_srgba_unmultiplied([current[0], current[1], current[2], 255]);
+    }
+
+    let mut rgb = current;
+    let mut edited = false;
+    let mut field_changed = false;
+    let area = Area::new(id)
+        .order(Order::Foreground)
+        .pivot(Align2::LEFT_TOP)
+        .fixed_pos(pos2(anchor.left(), anchor.bottom() + 6.0))
+        .show(&ctx, |ui| {
+            ui.multiply_opacity(anim);
+            ui.add_space((1.0 - anim) * 6.0);
+            Frame::default()
+                .fill(PANEL)
+                .stroke(Stroke::new(1.0, BORDER))
+                .corner_radius(CornerRadius::from(2.0))
+                .inner_margin(Margin::same(10))
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                    ui.spacing_mut().button_padding = Vec2::new(6.0, 3.0);
+                    // Fixed size: the popup never grows or shrinks while the
+                    // values change, and the fields always fit three digits.
+                    ui.set_min_size(Vec2::new(PICKER_WIDTH, PICKER_HEIGHT));
+                    ui.horizontal_top(|ui| {
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(PICKER_SV, PICKER_HEIGHT),
+                            Layout::top_down(Align::Min),
+                            |ui| {
+                                ui.set_min_size(Vec2::new(PICKER_SV, PICKER_HEIGHT));
+                                sat_value_square(ui, &mut hsva, &mut edited);
+                                ui.add_space(8.0);
+                                hue_strip(ui, &mut hsva, &mut edited);
+                            },
+                        );
+                        ui.add_space(4.0);
+                        if edited {
+                            let [r, g, b, _] = hsva.to_srgba_unmultiplied();
+                            rgb = [r, g, b];
+                        }
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(PICKER_COLUMN_WIDTH, PICKER_HEIGHT),
+                            Layout::top_down(Align::Min),
+                            |ui| {
+                                ui.set_min_size(Vec2::new(PICKER_COLUMN_WIDTH, PICKER_HEIGHT));
+                                for (label, index) in [("R", 0usize), ("G", 1), ("B", 2)] {
+                                    let mut value = u32::from(rgb[index]);
+                                    let field = ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(label)
+                                                .font(body_font(11.0))
+                                                .color(MUTED),
+                                        );
+                                        ui.add_sized(
+                                            [PICKER_FIELD_WIDTH, 20.0],
+                                            egui::DragValue::new(&mut value)
+                                                .range(0..=255)
+                                                .speed(0.5)
+                                                .fixed_decimals(0),
+                                        )
+                                    });
+                                    if field.inner.changed() {
+                                        rgb[index] = value.min(255) as u8;
+                                        field_changed = true;
+                                    }
+                                    ui.add_space(4.0);
+                                }
+                            },
+                        );
+                    });
+                });
+        });
+
+    if *open
+        && !area.response.contains_pointer()
+        && (ctx.input(|input| input.pointer.any_pressed())
+            || ctx.input(|input| input.key_pressed(egui::Key::Escape)))
+    {
+        *open = false;
+    }
+    if anim > 0.0 && anim < 1.0 {
+        ctx.request_repaint();
+    }
+
+    if field_changed {
+        hsva = Hsva::from_srgba_unmultiplied([rgb[0], rgb[1], rgb[2], 255]);
+        edited = true;
+    }
+    ctx.data_mut(|data| data.insert_temp(cache_id, hsva));
+
+    (edited && rgb != current).then_some(rgb)
+}
+
+/// Saturation/value square for the current hue.
+fn sat_value_square(ui: &mut Ui, hsva: &mut Hsva, edited: &mut bool) {
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(PICKER_SV), Sense::click_and_drag());
+    let hue = Color32::from(Hsva {
+        h: hsva.h,
+        s: 1.0,
+        v: 1.0,
+        a: 1.0,
+    });
+    let mut mesh = Mesh::default();
+    mesh.colored_vertex(rect.left_top(), Color32::WHITE);
+    mesh.colored_vertex(rect.right_top(), hue);
+    mesh.colored_vertex(rect.right_bottom(), Color32::BLACK);
+    mesh.colored_vertex(rect.left_bottom(), Color32::BLACK);
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    ui.painter().add(Shape::mesh(mesh));
+
+    if let Some(pos) = response.interact_pointer_pos() {
+        if response.is_pointer_button_down_on() || response.clicked() {
+            hsva.s = ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
+            hsva.v = 1.0 - ((pos.y - rect.top()) / rect.height()).clamp(0.0, 1.0);
+            *edited = true;
+        }
+    }
+
+    let marker = pos2(
+        rect.left() + hsva.s * rect.width(),
+        rect.top() + (1.0 - hsva.v) * rect.height(),
+    );
+    ui.painter()
+        .circle_stroke(marker, 5.0, Stroke::new(1.5, Color32::WHITE));
+    ui.painter().circle_stroke(
+        marker,
+        6.5,
+        Stroke::new(1.0, Color32::from_black_alpha(140)),
+    );
+}
+
+/// Hue strip under the saturation/value square.
+fn hue_strip(ui: &mut Ui, hsva: &mut Hsva, edited: &mut bool) {
+    let (rect, response) = ui.allocate_exact_size(
+        Vec2::new(PICKER_SV, PICKER_HUE_HEIGHT),
+        Sense::click_and_drag(),
+    );
+    let mut mesh = Mesh::default();
+    for step in 0..=6 {
+        let t = step as f32 / 6.0;
+        let color = Color32::from(Hsva {
+            h: t,
+            s: 1.0,
+            v: 1.0,
+            a: 1.0,
+        });
+        let x = rect.left() + t * rect.width();
+        mesh.colored_vertex(pos2(x, rect.top()), color);
+        mesh.colored_vertex(pos2(x, rect.bottom()), color);
+    }
+    for step in 0..6u32 {
+        let base = step * 2;
+        mesh.add_triangle(base, base + 1, base + 2);
+        mesh.add_triangle(base + 1, base + 2, base + 3);
+    }
+    ui.painter().add(Shape::mesh(mesh));
+
+    if let Some(pos) = response.interact_pointer_pos() {
+        if response.is_pointer_button_down_on() || response.clicked() {
+            hsva.h = ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
+            *edited = true;
+        }
+    }
+
+    let x = rect.left() + hsva.h * rect.width();
+    ui.painter().rect_stroke(
+        Rect::from_min_max(pos2(x - 1.5, rect.top()), pos2(x + 1.5, rect.bottom())),
+        CornerRadius::ZERO,
+        Stroke::new(1.5, Color32::WHITE),
+        StrokeKind::Inside,
+    );
 }
 
 fn choice_value(
@@ -879,7 +1127,8 @@ fn choice_value(
         .find(|(candidate, _)| *candidate == value)
         .map(|(_, label)| *label)
         .unwrap_or(value);
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(210.0, 28.0), Sense::click());
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(CHOICE_WIDTH, 28.0), Sense::hover());
+    let response = ui.interact(rect, egui::Id::unique(("vk_choice", key)), Sense::click());
     let hover = ui
         .ctx()
         .animate_bool_with_time(response.id, response.hovered(), 0.12);
@@ -910,32 +1159,40 @@ fn choice_value(
         .fill(PANEL)
         .stroke(Stroke::new(1.0, BORDER))
         .corner_radius(CornerRadius::from(2.0))
-        .inner_margin(Margin::symmetric(4, 4));
+        .inner_margin(Margin::symmetric(0, 4));
     egui::Popup::menu(&response)
-        .width(210.0)
+        .id(egui::Id::unique(("vk_choice_popup", key)))
+        .width(CHOICE_WIDTH)
+        .align(egui::RectAlign::BOTTOM_END)
+        .gap(2.0)
         .frame(frame)
         .show(|ui| {
+            ui.set_min_width(CHOICE_WIDTH);
             for (candidate, label) in options {
                 let selected = *candidate == value;
-                let width = ui.available_width();
-                if ui
-                    .add_sized(
-                        [width, 28.0],
-                        egui::Button::new(
-                            RichText::new(*label)
-                                .font(body_font(13.0))
-                                .color(if selected { ACCENT } else { TEXT }),
-                        )
-                        .fill(if selected {
-                            ACCENT_BG
-                        } else {
-                            Color32::TRANSPARENT
-                        })
-                        .stroke(Stroke::NONE)
-                        .corner_radius(0),
-                    )
-                    .clicked()
-                {
+                let (item, response) =
+                    ui.allocate_exact_size(Vec2::new(CHOICE_WIDTH, 28.0), Sense::click());
+                let hover = ui.ctx().animate_bool_with_time(
+                    response.id.with("hover"),
+                    response.hovered(),
+                    0.1,
+                );
+                let fill = if selected {
+                    ACCENT_BG
+                } else if hover > 0.0 {
+                    Color32::from_white_alpha((8.0 * hover) as u8)
+                } else {
+                    Color32::TRANSPARENT
+                };
+                ui.painter().rect_filled(item, CornerRadius::ZERO, fill);
+                ui.painter().text(
+                    item.center(),
+                    Align2::CENTER_CENTER,
+                    *label,
+                    body_font(13.0),
+                    if selected { ACCENT } else { TEXT },
+                );
+                if response.clicked() {
                     config_set(config, key, candidate, action);
                     ui.close();
                 }
@@ -1033,6 +1290,11 @@ enum Setting {
         decimals: u32,
         suffix: &'static str,
     },
+    Color {
+        label: &'static str,
+        key: String,
+        value: [u8; 3],
+    },
 }
 
 fn build(config: &Config) -> Vec<Tab> {
@@ -1045,7 +1307,7 @@ fn build(config: &Config) -> Vec<Tab> {
                     "Метка и здоровье игроков",
                     "esp.enabled",
                     config.esp_enabled,
-                    Vec::new(),
+                    esp_settings(config),
                 ),
                 glow_module(
                     "Model Glow",
@@ -1445,6 +1707,14 @@ fn choice(
     }
 }
 
+fn color(label: &'static str, key: impl Into<String>, value: [u8; 3]) -> Setting {
+    Setting::Color {
+        label,
+        key: key.into(),
+        value,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn number(
     label: &'static str,
@@ -1466,6 +1736,31 @@ fn number(
         decimals,
         suffix,
     }
+}
+
+fn esp_settings(config: &Config) -> Vec<Setting> {
+    let mut settings = vec![
+        number("Size", "esp.size", config.esp_size, 0.5, 2.0, 0.05, 2, "x"),
+        flag(
+            "Ignore Teammates",
+            "esp.hide_teammates",
+            config.esp_hide_teammates,
+        ),
+        choice(
+            "Arrow Color",
+            "esp.arrow_color_mode",
+            config.esp_arrow_color_mode.as_str(),
+            ARROW_COLOR_MODES,
+        ),
+    ];
+    if config.esp_arrow_color_mode == crate::config::ArrowColorMode::Custom {
+        settings.push(color(
+            "Custom Color",
+            "esp.arrow_color",
+            config.esp_arrow_color,
+        ));
+    }
+    settings
 }
 
 fn glow_module(
@@ -1555,7 +1850,8 @@ mod tests {
                     match setting {
                         Setting::Flag { key, .. }
                         | Setting::Choice { key, .. }
-                        | Setting::Number { key, .. } => keys.push(key),
+                        | Setting::Number { key, .. }
+                        | Setting::Color { key, .. } => keys.push(key),
                     }
                 }
             }
@@ -1591,6 +1887,184 @@ mod tests {
             });
             output.textures_delta.clear();
         }
+    }
+
+    #[test]
+    fn custom_arrow_color_is_a_real_config_key() {
+        let mut config = Config::default();
+        config.esp_arrow_color_mode = crate::config::ArrowColorMode::Custom;
+        let keys: Vec<String> = build(&config)
+            .into_iter()
+            .flat_map(|tab| tab.modules)
+            .flat_map(|module| module.settings)
+            .map(|setting| setting_key(&setting).to_owned())
+            .collect();
+        assert!(keys.iter().any(|key| key == "esp.hide_teammates"));
+        assert!(keys.iter().any(|key| key == "esp.arrow_color"));
+
+        let mut copy = config.clone();
+        assert!(copy.set_key("esp.arrow_color", "#ff8800"));
+        assert_eq!(copy.esp_arrow_color, [255, 136, 0]);
+    }
+
+    #[test]
+    fn renders_the_color_palette_when_open() {
+        let ctx = egui::Context::default();
+        let mut config = Config::default();
+        config.esp_arrow_color_mode = crate::config::ArrowColorMode::Custom;
+        ctx.data_mut(|data| {
+            data.insert_temp(egui::Id::unique("vk_menu_tab"), 0usize);
+            data.insert_temp(egui::Id::unique("vk_color_popup"), true);
+        });
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1920.0, 1080.0),
+            )),
+            ..Default::default()
+        };
+        let mut output = ctx.run_pass(input, |ctx| {
+            configure(ctx);
+            let mut pos = None;
+            let action = show(ctx, &mut config, true, 1.0, &mut pos);
+            assert!(!action.changed);
+        });
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    fn color_popup_opens_right_under_the_swatch() {
+        let ctx = egui::Context::default();
+        let mut config = Config::default();
+        config.esp_arrow_color_mode = crate::config::ArrowColorMode::Custom;
+        ctx.data_mut(|data| {
+            data.insert_temp(egui::Id::unique("vk_menu_tab"), 0usize);
+            data.insert_temp(egui::Id::unique("vk_color_popup"), true);
+        });
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1920.0, 1080.0),
+            )),
+            ..Default::default()
+        };
+        let mut output = ctx.run_pass(input, |ctx| {
+            configure(ctx);
+            let mut pos = None;
+            show(ctx, &mut config, true, 1.0, &mut pos);
+        });
+        output.textures_delta.clear();
+
+        let swatch = ctx
+            .read_response(egui::Id::unique("vk_color_swatch"))
+            .expect("swatch response")
+            .rect;
+        let popup = ctx
+            .read_response(egui::Id::unique("vk_color_popup"))
+            .expect("popup response")
+            .rect;
+        assert!(
+            (popup.left() - swatch.left()).abs() < 1.5,
+            "popup {popup:?} is not aligned with swatch {swatch:?}"
+        );
+        assert!(
+            popup.top() >= swatch.bottom(),
+            "popup {popup:?} overlaps swatch {swatch:?}"
+        );
+    }
+
+    fn popup_rect_for(color: [u8; 3]) -> egui::Rect {
+        let ctx = egui::Context::default();
+        let mut config = Config::default();
+        config.esp_arrow_color_mode = crate::config::ArrowColorMode::Custom;
+        config.esp_arrow_color = color;
+        ctx.data_mut(|data| {
+            data.insert_temp(egui::Id::unique("vk_menu_tab"), 0usize);
+            data.insert_temp(egui::Id::unique("vk_color_popup"), true);
+        });
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1920.0, 1080.0),
+            )),
+            ..Default::default()
+        };
+        let mut output = ctx.run_pass(input, |ctx| {
+            configure(ctx);
+            let mut pos = None;
+            show(ctx, &mut config, true, 1.0, &mut pos);
+        });
+        output.textures_delta.clear();
+        ctx.read_response(egui::Id::unique("vk_color_popup"))
+            .expect("popup response")
+            .rect
+    }
+
+    #[test]
+    fn choice_popup_matches_the_control() {
+        let ctx = egui::Context::default();
+        let mut config = Config::default();
+        ctx.data_mut(|data| data.insert_temp(egui::Id::unique("vk_menu_tab"), 0usize));
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1920.0, 1080.0));
+        let mut run = |events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_pass(input, |ctx| {
+                configure(ctx);
+                let mut pos = None;
+                show(ctx, &mut config, true, 1.0, &mut pos);
+            });
+            output.textures_delta.clear();
+        };
+
+        run(Vec::new());
+        let control = ctx
+            .read_response(egui::Id::unique(("vk_choice", "esp.arrow_color_mode")))
+            .expect("choice control")
+            .rect;
+        let center = control.center();
+        run(vec![egui::Event::PointerMoved(center)]);
+        run(vec![egui::Event::PointerButton {
+            pos: center,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: Default::default(),
+        }]);
+        run(vec![egui::Event::PointerButton {
+            pos: center,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: Default::default(),
+        }]);
+        run(Vec::new());
+
+        let popup = ctx
+            .read_response(egui::Id::unique(("vk_choice_popup", "esp.arrow_color_mode")))
+            .expect("choice popup")
+            .rect;
+        // The popup box adds its 1 px border on each side and egui keeps a
+        // couple of points around the anchor, so allow a tiny difference.
+        assert!(
+            (popup.width() - control.width()).abs() <= 3.0,
+            "popup {popup:?} is not as wide as control {control:?}"
+        );
+        assert!(
+            (popup.right() - control.right()).abs() <= 5.0,
+            "popup {popup:?} is not aligned with control {control:?}"
+        );
+    }
+
+    #[test]
+    fn color_popup_keeps_a_constant_size() {
+        let white = popup_rect_for([255, 255, 255]).size();
+        let dark = popup_rect_for([1, 2, 3]).size();
+        assert!(
+            (white.x - dark.x).abs() < 0.5 && (white.y - dark.y).abs() < 0.5,
+            "popup resized between colors: {white:?} vs {dark:?}"
+        );
     }
 
     #[test]

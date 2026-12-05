@@ -106,10 +106,19 @@ impl Feature for Esp {
         };
 
         let (width, height) = projection_size(config);
+        let local_team = world
+            .players
+            .iter()
+            .find(|player| player.is_local)
+            .map(|player| player.team)
+            .filter(|team| *team > 1);
 
         for player in &world.players {
             // The upstream project never draws a box on the local player.
             if player.is_local {
+                continue;
+            }
+            if config.esp_hide_teammates && Some(player.team) == local_team {
                 continue;
             }
             let Some(origin) = player.position else {

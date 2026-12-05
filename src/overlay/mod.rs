@@ -9,6 +9,7 @@
 mod esp;
 mod input;
 mod menu;
+mod weapons;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
@@ -227,7 +228,7 @@ fn draw(ctx: &egui::Context) {
         };
         let state = guard.get_or_insert_with(State::new);
 
-        esp::draw(ctx, &state.frame);
+        esp::draw(ctx, &state.frame, &state.config);
 
         let dt = ctx.input(|input| input.stable_dt).clamp(0.0, 0.05);
         let target = if state.menu_open { 1.0 } else { 0.0 };

@@ -745,12 +745,61 @@ impl RcsSettings {
     }
 }
 
+/// How the ESP arrow is colored.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ArrowColorMode {
+    /// The color CS2 assigns to the player at spawn.
+    #[default]
+    Player,
+    /// A fixed color picked in the settings.
+    Custom,
+}
+
+impl ArrowColorMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Player => "player",
+            Self::Custom => "custom",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "player" | "cs2" => Some(Self::Player),
+            "custom" => Some(Self::Custom),
+            _ => None,
+        }
+    }
+}
+
+/// Parses `#rrggbb`; the leading `#` is optional.
+pub fn parse_hex_color(value: &str) -> Option<[u8; 3]> {
+    let hex = value.trim().trim_start_matches('#');
+    if hex.len() != 6 {
+        return None;
+    }
+    let channel = |range: std::ops::Range<usize>| u8::from_str_radix(&hex[range], 16).ok();
+    Some([channel(0..2)?, channel(2..4)?, channel(4..6)?])
+}
+
+pub fn format_hex_color(color: [u8; 3]) -> String {
+    format!("#{:02x}{:02x}{:02x}", color[0], color[1], color[2])
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Config {
     pub bomb_timer_enabled: bool,
     pub bomb_timer_show_defuse_countdown: bool,
     pub bomb_plant_alert_enabled: bool,
     pub esp_enabled: bool,
+    /// Size multiplier for the player ESP (1.0 keeps the default scale).
+    pub esp_size: f32,
+    /// Skip players on the local player's team.
+    pub esp_hide_teammates: bool,
+    /// `player` uses the CS2 player color, `custom` uses [`Config::esp_arrow_color`].
+    pub esp_arrow_color_mode: ArrowColorMode,
+    /// RGB of the arrow when [`Config::esp_arrow_color_mode`] is custom.
+    pub esp_arrow_color: [u8; 3],
     /// Show the in-game debug HUD (positions, ticks, weapon, enemies, aim/RCS).
     pub debug_enabled: bool,
     /// Viewport used by the ESP until the future overlay supplies the real
@@ -775,6 +824,10 @@ impl Default for Config {
             bomb_timer_show_defuse_countdown: true,
             bomb_plant_alert_enabled: false,
             esp_enabled: false,
+            esp_size: 1.0,
+            esp_hide_teammates: false,
+            esp_arrow_color_mode: ArrowColorMode::Player,
+            esp_arrow_color: [255, 255, 255],
             debug_enabled: false,
             screen_width: 1920,
             screen_height: 1080,
@@ -812,6 +865,22 @@ impl Config {
             self.bomb_plant_alert_enabled
         );
         let _ = writeln!(output, "esp.enabled = {}", self.esp_enabled);
+        let _ = writeln!(output, "esp.size = {:.2}", self.esp_size);
+        let _ = writeln!(
+            output,
+            "esp.hide_teammates = {}",
+            self.esp_hide_teammates
+        );
+        let _ = writeln!(
+            output,
+            "esp.arrow_color_mode = {}",
+            self.esp_arrow_color_mode.as_str()
+        );
+        let _ = writeln!(
+            output,
+            "esp.arrow_color = {}",
+            format_hex_color(self.esp_arrow_color)
+        );
         let _ = writeln!(output, "debug.enabled = {}", self.debug_enabled);
         let _ = writeln!(output, "esp.screen_width = {}", self.screen_width);
         let _ = writeln!(output, "esp.screen_height = {}", self.screen_height);
@@ -924,6 +993,22 @@ impl Config {
                 }
                 "bomb_plant_alert.enabled" => config.bomb_plant_alert_enabled = parse_bool(value),
                 "esp.enabled" => config.esp_enabled = parse_bool(value),
+                "esp.size" => {
+                    if let Ok(size) = value.parse::<f32>() {
+                        config.esp_size = size.clamp(0.2, 3.0);
+                    }
+                }
+                "esp.hide_teammates" => config.esp_hide_teammates = parse_bool(value),
+                "esp.arrow_color_mode" => {
+                    if let Some(mode) = ArrowColorMode::parse(value) {
+                        config.esp_arrow_color_mode = mode;
+                    }
+                }
+                "esp.arrow_color" => {
+                    if let Some(color) = parse_hex_color(value) {
+                        config.esp_arrow_color = color;
+                    }
+                }
                 "debug.enabled" => config.debug_enabled = parse_bool(value),
                 "esp.screen_width" => {
                     if let Ok(width) = value.parse::<u32>() {
@@ -984,6 +1069,22 @@ impl Config {
             }
             "bomb_plant_alert.enabled" => self.bomb_plant_alert_enabled = parse_bool(value),
             "esp.enabled" => self.esp_enabled = parse_bool(value),
+            "esp.size" => {
+                if let Ok(size) = value.parse::<f32>() {
+                    self.esp_size = size.clamp(0.2, 3.0);
+                }
+            }
+            "esp.hide_teammates" => self.esp_hide_teammates = parse_bool(value),
+            "esp.arrow_color_mode" => {
+                if let Some(mode) = ArrowColorMode::parse(value) {
+                    self.esp_arrow_color_mode = mode;
+                }
+            }
+            "esp.arrow_color" => {
+                if let Some(color) = parse_hex_color(value) {
+                    self.esp_arrow_color = color;
+                }
+            }
             "debug.enabled" => self.debug_enabled = parse_bool(value),
             "esp.screen_width" => {
                 if let Ok(width) = value.parse::<u32>() {
@@ -1211,6 +1312,10 @@ mod tests {
             bomb_timer_show_defuse_countdown: false,
             bomb_plant_alert_enabled: true,
             esp_enabled: true,
+            esp_size: 1.25,
+            esp_hide_teammates: true,
+            esp_arrow_color_mode: ArrowColorMode::Custom,
+            esp_arrow_color: [10, 20, 30],
             debug_enabled: true,
             screen_width: 2560,
             screen_height: 1440,
