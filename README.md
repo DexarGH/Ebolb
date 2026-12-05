@@ -9,7 +9,7 @@
 <img src="https://img.shields.io/badge/version-1.0.0-blue?style=for-the-badge" alt="Version 0.0.0">
 <img src="https://img.shields.io/badge/CS2-Source%202-brightgreen?style=for-the-badge" alt="Counter-Strike 2">
 <img src="https://img.shields.io/badge/build-Rust%20stable-orange?style=for-the-badge" alt="Build Rust">
-<img src="https://img.shields.io/badge/loader-LD__PRELOAD-9cf?style=for-the-badge" alt="LD Preload">
+<img src="https://img.shields.io/badge/loader-LD__PRELOAD-9cf?style=for-the-badge" alt="GDB">
 <img src="https://img.shields.io/badge/Linux-FCC624?style=for-the-badge&logo=linux&logoColor=black" alt="Linux">
 <img src="https://img.shields.io/badge/license-MIT-blue?style=for-the-badge" alt="License MIT">
 <img src="https://img.shields.io/badge/vibecode-100%25-ff69b4?style=for-the-badge" alt="100% vibecode">
@@ -64,16 +64,8 @@ target/release/vibekill-diag        # CLI signature report
 
 **3. Inject**
 
-Linux (`inject.sh` uses `gdb` and `dlopen` into an already running process):
-
 ```bash
 ./inject.sh
-```
-
-Or via Steam launch options:
-
-```
-LD_PRELOAD=/absolute/path/to/target/release/libvibekill.so %command%
 ```
 
 **4. Open menu on 'Insert'**
@@ -86,10 +78,9 @@ Prerequisites:
 
 * **Rust stable** (edition 2021)
 * **Linux x86_64** — Windows is not supported
-* **no external crates** — everything is `std`
 
 ```bash
-cargo test                 # 35 unit tests, no game needed
+cargo test                 
 cargo build --release
 ```
 
@@ -102,7 +93,6 @@ cargo build --release
 | Command | Description |
 |---------|-------------|
 | `./inject.sh` | Find `cs2` via `pidof` and `dlopen` the library |
-| `LD_PRELOAD=... %command%` | Load the library at game launch (Linux) |
 | `./target/release/vibekill-diag --pid <pid>` | Report on 23 signatures in another process |
 | `./target/release/vibekill-diag --pid <pid> --json` | Same, JSON for scripts |
 | `VIBEKILL_DIAG=1 ./target/release/vibekill-diag --self --module libc.so.6` | Smoke-test the read mechanism |
@@ -129,80 +119,24 @@ cargo build --release
 
 ## Features
 
-### Runtime
+* Combat
+  * Aim Bot - im bot
+  * Trigger Bot - fires when an enemy is in the crosshairs
+  * RCS - compensates for recoil
+* Hud
+  * Bomb HUD - shows information about the bomb
+  * FOV Circle - shows the circle where the aimbot operates
+  * Debug - you don’t need this.
+* World
+  * Night Mode - kind of beautiful, I guess
+* ESP
+  * Player ESP - draws an arrow on the screen
+  * the rest requires reworking...
 
-* Entry point with no loader hassle: `.init_array`
-* Waits up to 120s for `libclient.so`
-* Resolves 23 signatures, reports all misses in one list, retries every 5s
-* VMT hook `CViewRender::OnRenderStart` (index 4) — features tick in the game thread 60 times per second
-* If `view_render` is not found or the hook fails — polling thread remains
-* `CViewRender` changes on a new map / reconnect — a new hook is installed
-* Config is re-read by mtime, saved atomically (`default.new` → rename)
-
-### Bomb Timer
-
-* Time remaining until explosion and site name (index)
-* Defuse started flag and countdown to defuse end
-* Defuse color/status: whether defuse is still possible before explosion
-* Toggles: `bomb_timer.enabled`, `bomb_timer.show_defuse_countdown`
-
-### Bomb Plant Alert
-
-* Shows time until bomb planting finishes from the active C4
-* Active only in the `0..10` second window before `arming_end`, to avoid reacting to other weapons
-* Toggle: `bomb_plant_alert.enabled`
-
-### ESP (Player Info In World)
-
-* Drawn as `PlayerInfoInWorld` (Osiris): team-colored arrow + HP number with shadows. No boxes/bars.
-* Heuristic filter: alive, T/CT team, HP `1..100`; local player is not drawn
-* **Box data**: 8-corner projection is not ported yet — currently a simple origin model with approximate player height
-* Screen size is taken from the live SDL game window (fallback — config)
-* `Frame.player_boxes` contains position, size, health, team, weapon, ammo and local flag
-* Rendered by Panorama panels (`src/panorama/hud.rs`) with the game's own UI
-
-### Model Glow / Outline Glow
-
-* Two independent passes sharing the key sets `glow.model.*` / `glow.outline.*`
-* Color modes: `player_or_team`, `team`, `health`, `enemy_ally`
-* `player_or_team` reads the player color index from the controller (`0..4`) and falls back to team color if the signature is missing or the index is invalid
-* HSB → RGB ported 1:1 from upstream `Utils/ColorUtils.h` (6 segments)
-* Model: saturation `1.0`, alpha `255`, fallback white
-* Outline: saturation `0.5`, alpha `102`, fallback `(191,191,191,102)`
-* Filters: not local, HP > 0, team 2/3, `only_enemies` treats unknown relation as enemy (`value_or(true)`)
-* Players only for now: weapons, bomb, grenades, defuse kits and hostages are not classified
-* **Outline** is written to each player's `CGlowProperty` every tick (contour, like Osiris `OutlineGlow`).
-* **Model** glow highlights the whole model via scene-object attributes (`SpawnInvulnerability`, `InvulnerabilityColor`); the attribute chain is resolved once at runtime.
-
-### Signature Diagnostics
-
-* `PatternSpec` supports `read`, `abs` (RIP-relative) and `get`
-* `Offsets::resolve` validates field ranges and reports misses in batch
-* `vibekill-diag` reads memory via `/proc/<pid>/maps` + `/proc/<pid>/mem`
-* Each pattern: name, match count, address/offset, status `ok` / `not found` / `ambiguous`
-* `view_render`, `player_controller_handle`, `player_color_index` are optional: their absence does not block startup
 
 <br>
 
-## Technical features
-
-* Rust, `edition 2021`, **zero dependencies**, `panic = "abort"` in release
-* Linux layer: `libclient.so`, `mprotect`, `/proc/<pid>/maps` + `/proc/<pid>/mem`
-* Signature scanner with wildcard bytes and three resolution operations
-* VMT hook with a table copy; installed from a separate thread, atomic on x86
-* Tick in the game thread via `OnRenderStart` + polling fallback
-* `Snapshot` is separate from features: `Game` reads memory, features only update `Frame`
-* HUD, ESP and menu are Panorama panels injected into the game's UI
-* `INSERT` — SDL `GetKeyboardState` edge detection (works with game focus)
-* `vibekill-diag` reuses the same scanner as the runtime
-* CI: `.github/workflows/rust.yml` (Linux test + build)
-* Game files are never touched — everything happens in process memory
-
 ## Maybe soon
-
-* **Combat**:
-    * Trigget Bot
-    * RCS
 * **HUD**:
     * (osiris features)
 
@@ -271,7 +205,7 @@ If the home directory is unavailable, the config stays in memory only.
 <details>
 <summary>Injection fails / no effect in game</summary>
 
-Check CS2 is fully loaded, `libclient.so` present, arch matches (x86_64). `inject.sh` needs `sudo`+`gdb`; or use `LD_PRELOAD`. `VIBEKILL_LOG=debug` shows the signature table.
+Check CS2 is fully loaded, `libclient.so` present, arch matches (x86_64). `inject.sh` needs `sudo`+`gdb`.
 
 </details>
 
