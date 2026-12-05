@@ -4,7 +4,7 @@
   <img src="logo/logo_mini.webp" width="380" alt="ebolb logo">
 </p>
 
-# ebolb
+# EBOLB
 
 <img src="https://img.shields.io/badge/version-1.0.0-blue?style=for-the-badge" alt="Version 0.0.0">
 <img src="https://img.shields.io/badge/CS2-Source%202-brightgreen?style=for-the-badge" alt="Counter-Strike 2">
