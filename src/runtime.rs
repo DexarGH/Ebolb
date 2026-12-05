@@ -496,10 +496,165 @@ pub fn stop() {
     STOP.store(true, Ordering::SeqCst);
 }
 
+/// Disables core dumps for the host process.
+///
+/// A crash during teardown would otherwise make the kernel pipe a multi-GB
+/// core dump to `core_pattern`; if that helper does not drain the pipe the
+/// process wedges in `do_exit` forever. With dumps disabled the crash signal
+/// simply terminates CS2.
+fn disable_core_dumps() {
+    unsafe {
+        let limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        libc::setrlimit(libc::RLIMIT_CORE, &limit);
+        libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
+    }
+}
+
+/// Hard-exits the host process.
+///
+/// Use this when the game is gone (or is being terminated) but detached
+/// library threads or a stuck engine teardown would keep the CS2 process alive.
+/// `_exit` skips Rust/atexit destructors, so the overlay's Vulkan teardown
+/// cannot block in an uninterruptible driver wait.
+fn force_exit(reason: &'static str) -> ! {
+    logging::emergency_bytes(&[b"FATAL forced exit: ", reason.as_bytes(), b"\n"]);
+    // A fatal signal takes the kernel's signal path; `_exit`/`exit_group` from
+    // a detached thread can otherwise wedge the group in `do_exit`.
+    unsafe {
+        libc::kill(libc::getpid(), libc::SIGKILL);
+        libc::_exit(0)
+    }
+}
+
+/// The game terminates us with SIGTERM/SIGQUIT (Steam, `kill`, session end).
+/// Force the process down immediately instead of letting a hooked shutdown
+/// hang; this also skips a potential multi-GB core dump on SIGQUIT. Only
+/// async-signal-safe work happens here (`_exit`), so nothing can block.
+extern "C" fn on_termination_signal(_signal: libc::c_int) {
+    unsafe { libc::_exit(0) }
+}
+
+fn install_termination_handlers() {
+    for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGQUIT, libc::SIGHUP] {
+        unsafe {
+            libc::signal(
+                signal,
+                on_termination_signal as *const () as libc::sighandler_t,
+            );
+        }
+    }
+}
+
+/// Set once the client is up, so the watchdog only consults the cached window
+/// snapshot after the game thread has had a chance to populate it.
+static WINDOW_WATCH_READY: AtomicBool = AtomicBool::new(false);
+
+/// Watches the game's main thread and window. When the main thread exits
+/// (TID == PID disappears) or the game window is destroyed and stays gone, the
+/// host process has no reason to stay alive, even if the detached runtime and
+/// overlay threads do. Without this, closing CS2 could leave the process
+/// lingering and holding its memory.
+fn spawn_exit_watchdog() {
+    let spawned = std::thread::Builder::new()
+        .name("ebolb-exit".to_owned())
+        .spawn(|| {
+            let mut window_gone_since: Option<Instant> = None;
+            loop {
+                if WINDOW_WATCH_READY.load(Ordering::SeqCst) {
+                    // SDL is refreshed from the game thread so the watchdog can
+                    // never block in SDL while the game tears down.
+                    let (window_id, window_alive, _) = crate::ingame_ui::window_snapshot();
+                    if window_id != 0 {
+                        match window_alive {
+                            Some(true) => window_gone_since = None,
+                            Some(false) => {
+                                let since = *window_gone_since.get_or_insert_with(Instant::now);
+                                if since.elapsed() >= Duration::from_secs(8) {
+                                    force_exit("game window destroyed; game is closing");
+                                }
+                            }
+                            None => {}
+                        }
+                    }
+                }
+
+                if !platform::main_thread_alive() {
+                    force_exit("game main thread exited");
+                }
+
+                std::thread::sleep(Duration::from_millis(250));
+            }
+        });
+    if let Err(error) = spawned {
+        logging::warn(format!("cannot spawn exit watchdog: {error}"));
+    } else {
+        logging::info("exit watchdog running");
+    }
+}
+
+/// Separate, allocation-free watchdog for the swapchain shutdown signal.
+///
+/// It only reads atomics, sleeps and calls `_exit`, so a blocked `/proc` read,
+/// allocator or logger lock in the main watchdog cannot keep the process alive
+/// after CS2 destroys its swapchain.
+fn spawn_swapchain_watchdog() {
+    let spawned = std::thread::Builder::new()
+        .name("ebolb-sc-exit".to_owned())
+        .spawn(|| {
+            let mut swapchain_seen = false;
+            let mut gone_since: Option<Instant> = None;
+            let mut grace: Option<Duration> = None;
+            loop {
+                if WINDOW_WATCH_READY.load(Ordering::SeqCst) {
+                    match hao_egui_overlay::swapchain_alive() {
+                        Some(true) => {
+                            swapchain_seen = true;
+                            gone_since = None;
+                            grace = None;
+                        }
+                        Some(false) if swapchain_seen => {
+                            let since = *gone_since.get_or_insert_with(Instant::now);
+                            // Latch the grace when the swapchain first goes away:
+                            // a later MINIMIZED flag during teardown must not
+                            // stretch a 3 s exit into two minutes.
+                            let grace = *grace.get_or_insert_with(|| {
+                                let (_, window_alive, window_flags) =
+                                    crate::ingame_ui::window_snapshot();
+                                let minimized =
+                                    window_flags & crate::ingame_ui::SDL_WINDOW_MINIMIZED != 0;
+                                if minimized && window_alive != Some(false) {
+                                    Duration::from_secs(120)
+                                } else {
+                                    Duration::from_secs(3)
+                                }
+                            });
+                            if since.elapsed() >= grace {
+                                unsafe {
+                                    libc::kill(libc::getpid(), libc::SIGKILL);
+                                    libc::_exit(0);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+
+                std::thread::sleep(Duration::from_millis(250));
+            }
+        });
+    if let Err(error) = spawned {
+        logging::warn(format!("cannot spawn swapchain watchdog: {error}"));
+    }
+}
+
 /// Called from the `OnRenderStart` hook on the game thread. Runs on every
 /// rendered frame so the Panorama HUD/ESP follow the game instead of a fixed
 /// timer; the polling fallback still uses [`build::TICK_HZ`].
 pub fn on_game_frame() {
+    crate::ingame_ui::refresh_window_state();
     let Ok(mut guard) = SHARED.try_lock() else {
         return;
     };
@@ -601,7 +756,11 @@ fn shutdown(message: &str) {
 }
 
 fn run() {
+    disable_core_dumps();
     logging::init();
+    install_termination_handlers();
+    spawn_exit_watchdog();
+    spawn_swapchain_watchdog();
     crate::overlay::start();
     logging::info(format!(
         "ebolb {} starting ({})",
@@ -832,6 +991,7 @@ fn run() {
         .checked_sub(Duration::from_secs(5))
         .unwrap_or_else(Instant::now);
     let mut hook_instance = 0usize;
+    let mut module_missing = 0u32;
 
     logging::info(format!(
         "runtime started: {feature_count} feature(s), {} Hz",
@@ -841,6 +1001,10 @@ fn run() {
         "polling fallback is read-only (no C_BaseEntity calls); positions are read from memory",
     );
 
+    // From here on SDL is loaded by the game, so the watchdog may query the
+    // main window without racing the module load.
+    WINDOW_WATCH_READY.store(true, Ordering::SeqCst);
+
     loop {
         if stopping() {
             shutdown("runtime stopped");
@@ -849,10 +1013,18 @@ fn run() {
 
         // The game unloads the client module on shutdown; stop scanning then.
         // `/proc/self/maps` parsing is not free, so check every 5 seconds.
+        // Require two consecutive misses so a transient read error cannot kill
+        // the game. The main-thread watchdog handles the common case much
+        // faster; this covers a stuck engine teardown that already unloaded us.
         if last_module_check.elapsed() >= Duration::from_secs(5) {
             if platform::find_module(build::CLIENT_MODULE).is_none() {
-                shutdown("client module unloaded; stopping runtime");
-                return;
+                module_missing += 1;
+                if module_missing >= 2 {
+                    force_exit("client module unloaded; game is closing");
+                }
+                logging::warn("client module missing; confirming game shutdown");
+            } else {
+                module_missing = 0;
             }
             last_module_check = Instant::now();
         }

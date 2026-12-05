@@ -6,12 +6,16 @@
 
 use std::ffi::c_void;
 use std::os::raw::{c_char, c_int};
+use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
 use std::sync::OnceLock;
 
 use crate::logging;
 
 /// `SDL_SCANCODE_INSERT`.
 const SDL_SCANCODE_INSERT: usize = 73;
+
+/// `SDL_WINDOW_MINIMIZED`. Same bit in SDL2 and SDL3.
+pub const SDL_WINDOW_MINIMIZED: u32 = 0x40;
 
 /// Size of the array returned by `SDL_GetKeyboardState`.
 const SDL_NUM_SCANCODES: usize = 512;
@@ -39,6 +43,9 @@ type SdlGetMouseState = unsafe extern "C" fn(*mut c_int, *mut c_int) -> u32;
 type SdlGetKeyboardFocus = unsafe extern "C" fn() -> *mut c_void;
 type SdlGetMouseFocus = unsafe extern "C" fn() -> *mut c_void;
 type SdlGetWindowSize = unsafe extern "C" fn(*mut c_void, *mut c_int, *mut c_int);
+type SdlGetWindowID = unsafe extern "C" fn(*mut c_void) -> u32;
+type SdlGetWindowFromID = unsafe extern "C" fn(u32) -> *mut c_void;
+type SdlGetWindowFlags = unsafe extern "C" fn(*mut c_void) -> u32;
 type SdlGetCurrentVideoDriver = unsafe extern "C" fn() -> *const c_char;
 type Sdl3SetRelative = unsafe extern "C" fn(*mut c_void, bool) -> bool;
 type Sdl2SetRelative = unsafe extern "C" fn(c_int) -> c_int;
@@ -63,6 +70,9 @@ struct Sdl {
     get_keyboard_focus: Option<SdlGetKeyboardFocus>,
     get_mouse_focus: Option<SdlGetMouseFocus>,
     get_window_size: Option<SdlGetWindowSize>,
+    get_window_id: Option<SdlGetWindowID>,
+    get_window_from_id: Option<SdlGetWindowFromID>,
+    get_window_flags: Option<SdlGetWindowFlags>,
     get_video_driver: Option<SdlGetCurrentVideoDriver>,
     relative_mode: Option<RelativeMode>,
 }
@@ -87,6 +97,9 @@ impl Sdl {
                     let keyboard_focus = dlsym(handle, c"SDL_GetKeyboardFocus".as_ptr());
                     let mouse_focus = dlsym(handle, c"SDL_GetMouseFocus".as_ptr());
                     let window_size = dlsym(handle, c"SDL_GetWindowSize".as_ptr());
+                    let window_id = dlsym(handle, c"SDL_GetWindowID".as_ptr());
+                    let window_from_id = dlsym(handle, c"SDL_GetWindowFromID".as_ptr());
+                    let window_flags = dlsym(handle, c"SDL_GetWindowFlags".as_ptr());
                     let video_driver = dlsym(handle, c"SDL_GetCurrentVideoDriver".as_ptr());
                     let set_relative3 = dlsym(handle, c"SDL_SetWindowRelativeMouseMode".as_ptr());
                     let set_relative2 = dlsym(handle, c"SDL_SetRelativeMouseMode".as_ptr());
@@ -116,6 +129,12 @@ impl Sdl {
                             .then(|| std::mem::transmute(mouse_focus)),
                         get_window_size: (!window_size.is_null())
                             .then(|| std::mem::transmute(window_size)),
+                        get_window_id: (!window_id.is_null())
+                            .then(|| std::mem::transmute(window_id)),
+                        get_window_from_id: (!window_from_id.is_null())
+                            .then(|| std::mem::transmute(window_from_id)),
+                        get_window_flags: (!window_flags.is_null())
+                            .then(|| std::mem::transmute(window_flags)),
                         get_video_driver: (!video_driver.is_null())
                             .then(|| std::mem::transmute(video_driver)),
                         relative_mode,
@@ -186,6 +205,33 @@ impl Sdl {
         let (mut width, mut height) = (0, 0);
         unsafe { get_window_size(window, &mut width, &mut height) };
         (width > 0 && height > 0).then_some((width as u32, height as u32))
+    }
+
+    fn focused_window_id(&self) -> Option<u32> {
+        let window = self.focus_window()?;
+        let get_window_id = self.get_window_id?;
+        Some(unsafe { get_window_id(window) })
+    }
+
+    fn window_alive(&self, id: u32) -> Option<bool> {
+        let get_window_from_id = self.get_window_from_id?;
+        if id == 0 {
+            return None;
+        }
+        Some(!unsafe { get_window_from_id(id) }.is_null())
+    }
+
+    fn window_flags(&self, id: u32) -> Option<u32> {
+        let get_window_from_id = self.get_window_from_id?;
+        let get_window_flags = self.get_window_flags?;
+        if id == 0 {
+            return None;
+        }
+        let window = unsafe { get_window_from_id(id) };
+        if window.is_null() {
+            return None;
+        }
+        Some(unsafe { get_window_flags(window) })
     }
 
     fn is_wayland(&self) -> bool {
@@ -264,6 +310,55 @@ pub fn pressed_inputs() -> Option<Vec<PhysicalInput>> {
 /// Current game window size, used for world-to-screen projection.
 pub fn screen_size() -> Option<(u32, u32)> {
     sdl()?.screen_size()
+}
+
+/// Window id observed on the game thread (`0` = not captured yet).
+static WINDOW_ID: AtomicU32 = AtomicU32::new(0);
+/// `0` = unknown, `1` = alive, `2` = destroyed.
+static WINDOW_ALIVE: AtomicU8 = AtomicU8::new(0);
+/// Last known `SDL_WindowFlags`.
+static WINDOW_FLAGS: AtomicU32 = AtomicU32::new(0);
+
+/// Refreshes the cached window state. Must run on the game thread: SDL can
+/// block on its own lock or the loader lock during teardown, so the exit
+/// watchdog must never call into it directly.
+pub fn refresh_window_state() {
+    let Some(sdl) = sdl() else {
+        return;
+    };
+    let mut id = WINDOW_ID.load(Ordering::Relaxed);
+    if id == 0 {
+        match sdl.focused_window_id() {
+            Some(focused) if focused != 0 => {
+                id = focused;
+                WINDOW_ID.store(id, Ordering::Relaxed);
+            }
+            _ => return,
+        }
+    }
+    match sdl.window_alive(id) {
+        Some(true) => {
+            WINDOW_ALIVE.store(1, Ordering::Relaxed);
+            if let Some(flags) = sdl.window_flags(id) {
+                WINDOW_FLAGS.store(flags, Ordering::Relaxed);
+            }
+        }
+        Some(false) => WINDOW_ALIVE.store(2, Ordering::Relaxed),
+        None => {}
+    }
+}
+
+/// Lock-free window snapshot for the exit watchdog: `(id, alive, flags)`.
+/// `alive` is `None` when SDL could not tell, `Some(false)` once the window was
+/// seen destroyed. `flags` is the last raw `SDL_WindowFlags` (0 if unknown).
+pub fn window_snapshot() -> (u32, Option<bool>, u32) {
+    let id = WINDOW_ID.load(Ordering::Relaxed);
+    let alive = match WINDOW_ALIVE.load(Ordering::Relaxed) {
+        1 => Some(true),
+        2 => Some(false),
+        _ => None,
+    };
+    (id, alive, WINDOW_FLAGS.load(Ordering::Relaxed))
 }
 
 /// True when the game's SDL video driver is native Wayland.

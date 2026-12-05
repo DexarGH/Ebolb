@@ -88,6 +88,28 @@ src/bin/ebolb-diag.rs read-only signature report for a PID
 restart in the same process and does not join the thread. Shutdown sets
 `SHARED = None`, so a late hook call is a no-op but still chains the original.
 
+The runtime also owns the process teardown with two watchdog threads. The
+`ebolb-exit` thread polls `/proc/self/task/<pid>` and hard-exits (`libc::_exit`)
+once the game's main thread is gone, and the main loop hard-exits after the
+client module has been missing for two consecutive checks. It also watches the
+SDL window: destroyed for 8 s means CS2 is closing. A separate
+`ebolb-sc-exit` thread watches the Vulkan swapchain using only atomics, sleep
+and `_exit`, so a blocked allocator/logger/`/proc` call in the other watchdog
+cannot keep the process alive: a swapchain destroyed and not recreated for 3 s
+means the game stopped presenting. Only a real `SDL_WINDOW_MINIMIZED` window
+gets a 120 s grace (closing may merely hide the window, which must not delay
+the exit). The swapchain signal matters because closing CS2 destroys the
+swapchain first and can then hang before the main thread or window go away.
+Window state is refreshed on the game thread because calling SDL from a
+watchdog during teardown can block on SDL's or the loader's lock.
+SIGTERM/SIGINT/SIGQUIT/SIGHUP hard-exit immediately. `_exit` is used instead of
+`std::process::exit` so no destructor/atexit path can block, and forced-exit
+logging uses a pre-opened fd with `write(2)` so it never touches the allocator
+or the logger mutex. Core dumps are disabled at startup (`RLIMIT_CORE=0` plus
+`PR_SET_DUMPABLE=0`): a crash during teardown otherwise makes the kernel pipe a
+multi-GB core dump to `core_pattern`, and if that helper does not drain the pipe
+the process wedges in `do_exit` forever.
+
 ## Signatures
 
 `PatternSpec::op` semantics (upstream `CodePatternOperation`):

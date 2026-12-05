@@ -8,6 +8,8 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::Write;
+use std::os::fd::AsRawFd;
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
@@ -44,6 +46,9 @@ impl Level {
 }
 
 static LOGGER: OnceLock<Mutex<Option<File>>> = OnceLock::new();
+/// Independent append fd for the forced-exit path. Written with `write(2)` so
+/// it never touches the allocator or the logger mutex.
+static EMERGENCY_FD: AtomicI32 = AtomicI32::new(-1);
 static STARTED_AT: OnceLock<Instant> = OnceLock::new();
 static MAX_LEVEL: OnceLock<Level> = OnceLock::new();
 
@@ -67,6 +72,12 @@ pub fn init() {
                 .open(dir.join(crate::build::LOG_FILE_NAME))
                 .ok()
         });
+        if let Some(handle) = file.as_ref() {
+            let fd = unsafe { libc::dup(handle.as_raw_fd()) };
+            if fd >= 0 {
+                EMERGENCY_FD.store(fd, Ordering::Release);
+            }
+        }
         Mutex::new(file)
     });
     STARTED_AT.get_or_init(Instant::now);
@@ -113,6 +124,25 @@ pub fn error(message: impl AsRef<str>) {
 
 pub fn warn(message: impl AsRef<str>) {
     log(Level::Warn, message);
+}
+
+/// Appends static byte slices to the pre-opened emergency log fd.
+///
+/// No allocation, no locks, no `format!`: safe from the forced-exit watchdog
+/// even when the game died while holding the allocator or logger lock.
+pub fn emergency_bytes(parts: &[&[u8]]) {
+    let fd = EMERGENCY_FD.load(Ordering::Acquire);
+    if fd < 0 {
+        return;
+    }
+    for part in parts {
+        if part.is_empty() {
+            continue;
+        }
+        unsafe {
+            libc::write(fd, part.as_ptr() as *const libc::c_void, part.len());
+        }
+    }
 }
 
 pub fn info(message: impl AsRef<str>) {

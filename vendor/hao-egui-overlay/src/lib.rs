@@ -114,6 +114,23 @@ pub fn is_visible() -> bool {
         .is_some_and(|b| b.visible.load(Ordering::Relaxed))
 }
 
+/// Whether the game currently owns a live Vulkan swapchain.
+///
+/// `None` when the attach-time path is not active, so callers must not treat it
+/// as a shutdown. `Some(false)` after a swapchain was seen means the game
+/// destroyed its last swapchain and stopped presenting.
+#[cfg(all(feature = "vulkan", feature = "hooking"))]
+pub fn swapchain_alive() -> Option<bool> {
+    vk_backend::attach_swapchain_state()
+}
+
+/// Whether the game currently owns a live Vulkan swapchain (`None` when that
+/// cannot be determined).
+#[cfg(not(all(feature = "vulkan", feature = "hooking")))]
+pub fn swapchain_alive() -> Option<bool> {
+    None
+}
+
 /// Install OpenGL and Vulkan hooks. The first renderer the game activates wins.
 pub fn init() {
     tracing::info!("hao-egui-overlay: installing hooks");

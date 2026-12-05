@@ -139,6 +139,16 @@ pub fn is_readable(address: usize, len: usize) -> bool {
     imp::is_readable(address, len)
 }
 
+/// True while the process's main thread still exists.
+///
+/// The main thread's TID equals the PID. If the game ends its main thread
+/// (`pthread_exit`) while detached library threads are still running, the
+/// process would otherwise linger. The forced-exit watchdog uses this to detect
+/// that the game is gone.
+pub fn main_thread_alive() -> bool {
+    imp::main_thread_alive()
+}
+
 type RangeCache = std::sync::Mutex<Option<(std::time::Instant, Arc<Vec<(usize, usize)>>)>>;
 
 fn cached_ranges(

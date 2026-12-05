@@ -230,6 +230,11 @@ mod tests {
         assert_eq!(&magic, b"\x7fELF");
         assert!(!module.segments().is_empty());
     }
+
+    #[test]
+    fn main_thread_is_alive_in_this_process() {
+        assert!(main_thread_alive());
+    }
 }
 
 /// Sorted, merged readable ranges of the current process.
@@ -290,6 +295,15 @@ pub(super) fn executable_ranges() -> Option<Vec<(usize, usize)>> {
         }
     }
     Some(merged)
+}
+
+/// True while the process's main thread is still alive.
+///
+/// The main thread always has TID == PID. When only detached library threads
+/// remain, `/proc/self/task/<pid>` disappears while the process lives on.
+pub(super) fn main_thread_alive() -> bool {
+    let main_tid = std::process::id();
+    std::path::Path::new(&format!("/proc/self/task/{main_tid}")).exists()
 }
 
 pub(super) fn is_readable(address: usize, len: usize) -> bool {

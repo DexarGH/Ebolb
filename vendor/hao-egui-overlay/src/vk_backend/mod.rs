@@ -131,6 +131,14 @@ pub fn install() {
     tracing::info!("hao-egui-overlay: Vulkan hooks ready (via symbol export)");
 }
 
+/// Attach-path swapchain state: `None` = unknown/not using attach hooks,
+/// `Some(true)` = live, `Some(false)` = the game destroyed its last swapchain
+/// and has not recreated it (i.e. shutdown).
+#[cfg(feature = "hooking")]
+pub fn attach_swapchain_state() -> Option<bool> {
+    attach::swapchain_state()
+}
+
 /// Look up a Vulkan symbol, handling the RTLD_LOCAL case where libvulkan
 /// was dlopen'd without RTLD_GLOBAL (Godot, etc.).
 unsafe fn vk_dlsym(symbol: *const c_char) -> *mut c_void {

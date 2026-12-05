@@ -37,8 +37,23 @@ static REAL_ACQUIRE: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 /// swapchain before destroying the old one; without this check the destroy hook
 /// would tear down the freshly-created overlay.
 static CURRENT_SWAPCHAIN: AtomicU64 = AtomicU64::new(0);
+/// Set once the first swapchain was seen. Until then [`swapchain_state`] reports
+/// "unknown" instead of "gone" (the game simply has not created one yet).
+static SWAPCHAIN_SEEN: AtomicBool = AtomicBool::new(false);
 static LOGGED_PRESENT: AtomicBool = AtomicBool::new(false);
 static LOGGED_NULL_PRESENT: AtomicBool = AtomicBool::new(false);
+
+/// Whether the game currently owns a live swapchain.
+///
+/// `None` means the attach path never saw a swapchain (or is not active), so
+/// callers must not interpret it as "the game stopped presenting". `Some(false)`
+/// after a swapchain was seen is the shutdown signal: the engine destroyed its
+/// last swapchain and has not created a new one.
+pub(super) fn swapchain_state() -> Option<bool> {
+    SWAPCHAIN_SEEN
+        .load(Ordering::Acquire)
+        .then(|| CURRENT_SWAPCHAIN.load(Ordering::Acquire) != 0)
+}
 
 /// Overlays detached by `vkDestroySwapchainKHR`. They are destroyed on the
 /// next swapchain creation instead of inside the destroy hook: on Alt+F4 the
@@ -324,6 +339,7 @@ unsafe extern "C" fn attach_create_swapchain(
     ));
     drop(state);
     CURRENT_SWAPCHAIN.store((*swapchain).as_raw(), Ordering::Release);
+    SWAPCHAIN_SEEN.store(true, Ordering::Release);
 
     // Destroy an overlay that was detached by the previous swapchain destroy.
     // This is the safe place: the new swapchain is already live and the game
