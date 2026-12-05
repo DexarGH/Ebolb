@@ -232,6 +232,33 @@ pub fn maintain(open: bool) {
     }
 }
 
+/// Every pressed key, as SDL scancodes, read straight from X11.
+///
+/// The menu holds an X11 keyboard grab on X11 sessions, so the game's SDL
+/// state can miss keys that the bind capture needs to see.
+pub fn pressed_scancodes() -> Vec<u16> {
+    let Some(x11) = x11() else {
+        return Vec::new();
+    };
+    let Ok(_guard) = X11_LOCK.lock() else {
+        return Vec::new();
+    };
+    let mut keys = [0 as c_char; 32];
+    unsafe {
+        (x11.query_keymap)(x11.display, &mut keys);
+    }
+    let mut codes = Vec::new();
+    // X11 keycodes are evdev codes, which are SDL scancodes plus 8.
+    for keycode in 8..=255u16 {
+        let index = keycode as usize / 8;
+        let bit = 1u8 << (keycode % 8);
+        if (keys[index] as u8) & bit != 0 {
+            codes.push(keycode - 8);
+        }
+    }
+    codes
+}
+
 /// Physical Insert key.
 ///
 /// X11 is used first because it still sees the key while the menu holds the

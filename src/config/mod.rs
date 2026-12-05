@@ -310,6 +310,7 @@ pub enum AimHotkey {
     None,
     Mouse1,
     Mouse2,
+    Mouse3,
     Mouse4,
     Mouse5,
     Key(u16),
@@ -321,9 +322,11 @@ impl AimHotkey {
     }
 
     pub const fn mouse_button(self) -> Option<u8> {
+        // SDL numbers buttons left, middle, right, X1, X2.
         match self {
             Self::Mouse1 => Some(1),
-            Self::Mouse2 => Some(2),
+            Self::Mouse2 => Some(3),
+            Self::Mouse3 => Some(2),
             Self::Mouse4 => Some(4),
             Self::Mouse5 => Some(5),
             _ => None,
@@ -342,6 +345,7 @@ impl AimHotkey {
             Self::None => "none".to_owned(),
             Self::Mouse1 => "mouse1".to_owned(),
             Self::Mouse2 => "mouse2".to_owned(),
+            Self::Mouse3 => "mouse3".to_owned(),
             Self::Mouse4 => "mouse4".to_owned(),
             Self::Mouse5 => "mouse5".to_owned(),
             Self::Key(code) => format!("key:{code}"),
@@ -354,6 +358,7 @@ impl AimHotkey {
             "none" | "always" | "off" => Some(Self::None),
             "mouse1" | "left" => Some(Self::Mouse1),
             "mouse2" | "right" => Some(Self::Mouse2),
+            "mouse3" | "middle" => Some(Self::Mouse3),
             "mouse4" | "x1" => Some(Self::Mouse4),
             "mouse5" | "x2" => Some(Self::Mouse5),
             "alt" | "lalt" => Some(Self::Key(226)),
@@ -368,6 +373,76 @@ impl AimHotkey {
                 .map(Self::Key),
         }
     }
+
+    /// Human-readable name for the menu's bind button.
+    pub fn label(self) -> String {
+        match self {
+            Self::None => "None".to_owned(),
+            Self::Mouse1 => "Mouse 1".to_owned(),
+            Self::Mouse2 => "Mouse 2".to_owned(),
+            Self::Mouse3 => "Mouse 3".to_owned(),
+            Self::Mouse4 => "Mouse 4".to_owned(),
+            Self::Mouse5 => "Mouse 5".to_owned(),
+            Self::Key(code) => key_label(code),
+        }
+    }
+}
+
+fn key_label(code: u16) -> String {
+    let name = match code {
+        4..=29 => Some(char::from(b'A' + (code - 4) as u8).to_string()),
+        30 => Some("1".to_owned()),
+        31 => Some("2".to_owned()),
+        32 => Some("3".to_owned()),
+        33 => Some("4".to_owned()),
+        34 => Some("5".to_owned()),
+        35 => Some("6".to_owned()),
+        36 => Some("7".to_owned()),
+        37 => Some("8".to_owned()),
+        38 => Some("9".to_owned()),
+        39 => Some("0".to_owned()),
+        40 => Some("Enter".to_owned()),
+        41 => Some("Esc".to_owned()),
+        42 => Some("Backspace".to_owned()),
+        43 => Some("Tab".to_owned()),
+        44 => Some("Space".to_owned()),
+        45 => Some("-".to_owned()),
+        46 => Some("=".to_owned()),
+        47 => Some("[".to_owned()),
+        48 => Some("]".to_owned()),
+        49 => Some("\\".to_owned()),
+        51 => Some(";".to_owned()),
+        52 => Some("'".to_owned()),
+        53 => Some("`".to_owned()),
+        54 => Some(",".to_owned()),
+        55 => Some(".".to_owned()),
+        56 => Some("/".to_owned()),
+        57 => Some("Caps Lock".to_owned()),
+        58..=69 => Some(format!("F{}", code - 57)),
+        70 => Some("Print Screen".to_owned()),
+        71 => Some("Scroll Lock".to_owned()),
+        72 => Some("Pause".to_owned()),
+        73 => Some("Insert".to_owned()),
+        74 => Some("Home".to_owned()),
+        75 => Some("Page Up".to_owned()),
+        76 => Some("Delete".to_owned()),
+        77 => Some("End".to_owned()),
+        78 => Some("Page Down".to_owned()),
+        79 => Some("Right".to_owned()),
+        80 => Some("Left".to_owned()),
+        81 => Some("Down".to_owned()),
+        82 => Some("Up".to_owned()),
+        224 => Some("Left Ctrl".to_owned()),
+        225 => Some("Left Shift".to_owned()),
+        226 => Some("Left Alt".to_owned()),
+        227 => Some("Left Super".to_owned()),
+        228 => Some("Right Ctrl".to_owned()),
+        229 => Some("Right Shift".to_owned()),
+        230 => Some("Right Alt".to_owned()),
+        231 => Some("Right Super".to_owned()),
+        _ => None,
+    };
+    name.unwrap_or_else(|| format!("Key {code}"))
 }
 
 /// Aim settings ported from deadlocked's `AimbotConfig`. Sensitivity and
@@ -1489,6 +1564,7 @@ mod tests {
             AimHotkey::None,
             AimHotkey::Mouse1,
             AimHotkey::Mouse2,
+            AimHotkey::Mouse3,
             AimHotkey::Mouse4,
             AimHotkey::Mouse5,
             AimHotkey::Key(44),

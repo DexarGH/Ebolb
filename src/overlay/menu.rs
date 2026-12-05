@@ -15,7 +15,8 @@ use egui::{
 
 use egui::ecolor::Hsva;
 
-use crate::config::{Config, GlowSettings};
+use crate::config::{AimHotkey, Config, GlowSettings};
+use crate::ingame_ui::PhysicalInput;
 
 const KEY_MODES: &[(&str, &str)] = &[("hold", "Hold"), ("toggle", "Toggle")];
 const ARROW_COLOR_MODES: &[(&str, &str)] = &[("player", "Player"), ("custom", "Custom")];
@@ -35,23 +36,6 @@ const COLOR_MODES: &[(&str, &str)] = &[
     ("health", "Health"),
     ("enemy_ally", "Enemy / Ally"),
 ];
-const HOTKEYS: &[(&str, &str)] = &[
-    ("none", "None"),
-    ("mouse1", "Mouse 1"),
-    ("mouse2", "Mouse 2"),
-    ("mouse4", "Mouse 4"),
-    ("mouse5", "Mouse 5"),
-    ("alt", "Alt"),
-    ("ctrl", "Ctrl"),
-    ("shift", "Shift"),
-    ("space", "Space"),
-    ("key:8", "E"),
-    ("key:20", "Q"),
-    ("key:9", "F"),
-    ("key:7", "D"),
-    ("key:22", "S"),
-];
-
 const PANEL: Color32 = Color32::from_rgba_premultiplied(14, 18, 22, 235);
 const PANEL_TOP: Color32 = Color32::from_rgba_premultiplied(26, 32, 38, 235);
 const PANEL_BOTTOM: Color32 = Color32::from_rgba_premultiplied(10, 13, 16, 235);
@@ -837,6 +821,7 @@ fn setting_key(setting: &Setting) -> &str {
     match setting {
         Setting::Flag { key, .. }
         | Setting::Choice { key, .. }
+        | Setting::Keybind { key, .. }
         | Setting::Number { key, .. }
         | Setting::Color { key, .. } => key,
     }
@@ -852,6 +837,7 @@ fn setting_row(
     let label = match setting {
         Setting::Flag { label, .. }
         | Setting::Choice { label, .. }
+        | Setting::Keybind { label, .. }
         | Setting::Number { label, .. }
         | Setting::Color { label, .. } => *label,
     };
@@ -895,6 +881,9 @@ fn setting_row(
             ..
         } => {
             choice_value(&mut child, key, value, options, config, action, open);
+        }
+        Setting::Keybind { key, value, .. } => {
+            keybind_value(&mut child, key, value, config, action, open);
         }
         Setting::Number {
             key,
@@ -1248,6 +1237,231 @@ fn choice_value(
         });
 }
 
+#[derive(Clone)]
+struct KeybindCapture {
+    key: String,
+    baseline: Vec<PhysicalInput>,
+}
+
+fn capture_id() -> egui::Id {
+    egui::Id::unique("vk_keybind_capture")
+}
+
+fn swallow_click_id() -> egui::Id {
+    egui::Id::unique("vk_keybind_swallow_click")
+}
+
+fn pressed_inputs() -> Option<Vec<PhysicalInput>> {
+    let mut inputs = crate::ingame_ui::pressed_inputs();
+    if !crate::ingame_ui::is_wayland() {
+        let x11 = super::input::pressed_scancodes();
+        if inputs.is_none() && x11.is_empty() {
+            return None;
+        }
+        let list = inputs.get_or_insert_with(Vec::new);
+        for code in x11 {
+            let input = PhysicalInput::Key(code);
+            if !list.contains(&input) {
+                list.push(input);
+            }
+        }
+    }
+    inputs
+}
+
+fn physical_to_hotkey(input: PhysicalInput) -> Option<AimHotkey> {
+    match input {
+        PhysicalInput::Key(code) => Some(AimHotkey::Key(code)),
+        PhysicalInput::Mouse(1) => Some(AimHotkey::Mouse1),
+        PhysicalInput::Mouse(2) => Some(AimHotkey::Mouse3),
+        PhysicalInput::Mouse(3) => Some(AimHotkey::Mouse2),
+        PhysicalInput::Mouse(4) => Some(AimHotkey::Mouse4),
+        PhysicalInput::Mouse(5) => Some(AimHotkey::Mouse5),
+        PhysicalInput::Mouse(_) => None,
+    }
+}
+
+fn keybind_value(
+    ui: &mut Ui,
+    key: &str,
+    value: &str,
+    config: &mut Config,
+    action: &mut Action,
+    open: bool,
+) {
+    let id = capture_id();
+    let mut capture: Option<KeybindCapture> = ui.ctx().data(|data| data.get_temp(id));
+    let capturing = capture.as_ref().is_some_and(|state| state.key == key);
+    let swallow_key: Option<String> = ui.ctx().data_mut(|data| data.get_temp(swallow_click_id()));
+    let swallow_click = swallow_key.as_deref() == Some(key);
+    if swallow_click {
+        // Keep the guard while the bound button is still held; the click that
+        // would otherwise restart capture arrives on release.
+        let mouse_held = pressed_inputs().is_some_and(|inputs| {
+            inputs
+                .iter()
+                .any(|input| matches!(input, PhysicalInput::Mouse(_)))
+        });
+        if !mouse_held {
+            ui.ctx()
+                .data_mut(|data| data.remove::<String>(swallow_click_id()));
+        }
+    }
+
+    let has_bind = AimHotkey::parse(value).map_or(true, |hotkey| !hotkey.is_none());
+    let mut clear_clicked = false;
+
+    // The right-to-left layout places the first widget at the right edge, so
+    // the cross is allocated before the bind to sit to its right. The slot is
+    // reserved while capturing to keep the bind from jumping.
+    if has_bind {
+        let (clear_rect, _) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::hover());
+        if !capturing {
+            let clear_response = ui.interact(
+                clear_rect,
+                egui::Id::unique(("vk_keybind_clear", key)),
+                Sense::click(),
+            );
+            let clear_hover = ui.ctx().animate_bool_with_time(
+                clear_response.id,
+                clear_response.hovered(),
+                0.12,
+            );
+            if clear_hover > 0.0 {
+                ui.painter().rect_filled(
+                    clear_rect,
+                    CornerRadius::from(2.0),
+                    Color32::from_white_alpha((8.0 * clear_hover) as u8),
+                );
+            }
+            let center = clear_rect.center();
+            let arm = 4.0;
+            let stroke = Stroke::new(1.4, if clear_hover > 0.5 { PRIMARY } else { MUTED });
+            ui.painter().line_segment(
+                [center + vec2(-arm, -arm), center + vec2(arm, arm)],
+                stroke,
+            );
+            ui.painter().line_segment(
+                [center + vec2(-arm, arm), center + vec2(arm, -arm)],
+                stroke,
+            );
+            if open && clear_response.clicked() && !swallow_click {
+                clear_clicked = true;
+            }
+        }
+        ui.add_space(6.0);
+    }
+
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(CHOICE_WIDTH, 28.0), Sense::hover());
+    let response = ui.interact(rect, egui::Id::unique(("vk_keybind", key)), Sense::click());
+    let hover = ui
+        .ctx()
+        .animate_bool_with_time(response.id, response.hovered(), 0.12);
+
+    ui.painter().rect(
+        rect,
+        CornerRadius::from(2.0),
+        if capturing {
+            ACCENT_BG
+        } else {
+            Color32::from_white_alpha((6.0 * hover) as u8)
+        },
+        Stroke::new(
+            1.0,
+            if capturing {
+                ACCENT
+            } else {
+                Color32::TRANSPARENT
+            },
+        ),
+        StrokeKind::Inside,
+    );
+
+    let label = if capturing {
+        "Press a key...".to_owned()
+    } else {
+        AimHotkey::parse(value)
+            .map(AimHotkey::label)
+            .unwrap_or_else(|| value.to_owned())
+    };
+    ui.painter().text(
+        pos2(rect.right() - 12.0, rect.center().y),
+        Align2::RIGHT_CENTER,
+        label,
+        body_font(13.0),
+        if capturing { PRIMARY } else { TEXT },
+    );
+
+    if !open {
+        if capture.is_some() {
+            ui.ctx().data_mut(|data| data.remove::<KeybindCapture>(id));
+        }
+        return;
+    }
+
+    if clear_clicked {
+        config_set(config, key, "none", action);
+        capture = None;
+        ui.ctx().data_mut(|data| data.remove::<KeybindCapture>(id));
+    } else if response.clicked() && !swallow_click {
+        capture = if capturing {
+            None
+        } else {
+            Some(KeybindCapture {
+                key: key.to_owned(),
+                baseline: pressed_inputs().unwrap_or_default(),
+            })
+        };
+        ui.ctx().data_mut(|data| {
+            if let Some(state) = &capture {
+                data.insert_temp(id, state.clone());
+            } else {
+                data.remove::<KeybindCapture>(id);
+            }
+        });
+    }
+
+    let Some(state) = capture else {
+        return;
+    };
+    if state.key != key {
+        return;
+    }
+
+    ui.ctx().request_repaint();
+    ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+
+    let Some(inputs) = pressed_inputs() else {
+        return;
+    };
+    let Some(&input) = inputs.iter().find(|input| !state.baseline.contains(input)) else {
+        return;
+    };
+
+    match input {
+        // Escape cancels the capture.
+        PhysicalInput::Key(41) => {}
+        // Backspace and Delete clear the binding instead of capturing them.
+        PhysicalInput::Key(42) | PhysicalInput::Key(76) => {
+            config_set(config, key, "none", action);
+        }
+        PhysicalInput::Mouse(_) => {
+            if let Some(hotkey) = physical_to_hotkey(input) {
+                config_set(config, key, hotkey.as_string(), action);
+            }
+            ui.ctx()
+                .data_mut(|data| data.insert_temp(swallow_click_id(), key.to_owned()));
+        }
+        other => {
+            if let Some(hotkey) = physical_to_hotkey(other) {
+                config_set(config, key, hotkey.as_string(), action);
+            }
+        }
+    }
+
+    ui.ctx().data_mut(|data| data.remove::<KeybindCapture>(id));
+}
+
 fn toggle(ui: &mut Ui, on: &mut bool, open: bool) -> bool {
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
     let hover = ui
@@ -1327,6 +1541,11 @@ enum Setting {
         key: String,
         value: String,
         options: &'static [(&'static str, &'static str)],
+    },
+    Keybind {
+        label: &'static str,
+        key: String,
+        value: String,
     },
     Number {
         label: &'static str,
@@ -1464,11 +1683,10 @@ fn build(config: &Config) -> Vec<Tab> {
                     "aimbot.enabled",
                     config.aimbot_enabled,
                     vec![
-                        choice(
+                        keybind(
                             "Keybind",
                             "aimbot.hotkey",
                             config.aimbot.hotkey.as_string(),
-                            HOTKEYS,
                         ),
                         choice(
                             "Activation",
@@ -1575,11 +1793,10 @@ fn build(config: &Config) -> Vec<Tab> {
                     "triggerbot.enabled",
                     config.triggerbot.enabled,
                     vec![
-                        choice(
+                        keybind(
                             "Keybind",
                             "triggerbot.hotkey",
                             config.triggerbot.hotkey.as_string(),
-                            HOTKEYS,
                         ),
                         choice(
                             "Activation",
@@ -1755,6 +1972,14 @@ fn choice(
     }
 }
 
+fn keybind(label: &'static str, key: impl Into<String>, value: impl Into<String>) -> Setting {
+    Setting::Keybind {
+        label,
+        key: key.into(),
+        value: value.into(),
+    }
+}
+
 fn color(label: &'static str, key: impl Into<String>, value: [u8; 3]) -> Setting {
     Setting::Color {
         label,
@@ -1898,6 +2123,7 @@ mod tests {
                     match setting {
                         Setting::Flag { key, .. }
                         | Setting::Choice { key, .. }
+                        | Setting::Keybind { key, .. }
                         | Setting::Number { key, .. }
                         | Setting::Color { key, .. } => keys.push(key),
                     }
@@ -2125,4 +2351,99 @@ mod tests {
             assert!(labels.contains(&expected), "missing tab {expected}");
         }
     }
+}
+
+#[cfg(test)]
+mod keybind_tests {
+    use super::*;
+
+    #[test]
+    fn clicking_the_bind_button_starts_capture() {
+        let ctx = egui::Context::default();
+        let mut config = Config::default();
+        ctx.data_mut(|data| data.insert_temp(egui::Id::unique("vk_menu_tab"), 3usize));
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1920.0, 1080.0));
+        let mut run = |events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_pass(input, |ctx| {
+                configure(ctx);
+                let mut pos = None;
+                show(ctx, &mut config, true, 1.0, &mut pos);
+            });
+            output.textures_delta.clear();
+        };
+        run(Vec::new());
+        let control = ctx
+            .read_response(egui::Id::unique(("vk_keybind", "aimbot.hotkey")))
+            .expect("keybind control")
+            .rect;
+        let center = control.center();
+        run(vec![egui::Event::PointerMoved(center)]);
+        run(vec![egui::Event::PointerButton {
+            pos: center,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: Default::default(),
+        }]);
+        run(vec![egui::Event::PointerButton {
+            pos: center,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: Default::default(),
+        }]);
+        run(Vec::new());
+        let capture = ctx.data(|data| data.get_temp::<KeybindCapture>(capture_id()));
+        assert_eq!(
+            capture.map(|capture| capture.key),
+            Some("aimbot.hotkey".to_owned()),
+            "capture did not start"
+        );
+    }
+    #[test]
+    fn clicking_the_cross_clears_the_bind() {
+        let ctx = egui::Context::default();
+        let mut config = Config::default();
+        config.aimbot.hotkey = AimHotkey::Mouse5;
+        ctx.data_mut(|data| data.insert_temp(egui::Id::unique("vk_menu_tab"), 3usize));
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1920.0, 1080.0));
+        let mut run = |events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_pass(input, |ctx| {
+                configure(ctx);
+                let mut pos = None;
+                show(ctx, &mut config, true, 1.0, &mut pos);
+            });
+            output.textures_delta.clear();
+        };
+        run(Vec::new());
+        let clear = ctx
+            .read_response(egui::Id::unique(("vk_keybind_clear", "aimbot.hotkey")))
+            .expect("clear button")
+            .rect;
+        let center = clear.center();
+        run(vec![egui::Event::PointerMoved(center)]);
+        run(vec![egui::Event::PointerButton {
+            pos: center,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: Default::default(),
+        }]);
+        run(vec![egui::Event::PointerButton {
+            pos: center,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: Default::default(),
+        }]);
+        run(Vec::new());
+        assert_eq!(config.aimbot.hotkey, AimHotkey::None);
+    }
+
 }

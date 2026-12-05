@@ -13,6 +13,18 @@ use crate::logging;
 /// `SDL_SCANCODE_INSERT`.
 const SDL_SCANCODE_INSERT: usize = 73;
 
+/// Size of the array returned by `SDL_GetKeyboardState`.
+const SDL_NUM_SCANCODES: usize = 512;
+
+/// A currently held physical input, used by the menu's bind capture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PhysicalInput {
+    /// SDL scancode.
+    Key(u16),
+    /// SDL mouse button number (1 = left, 2 = middle, 3 = right, ...).
+    Mouse(u8),
+}
+
 #[link(name = "c")]
 extern "C" {
     fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
@@ -134,6 +146,26 @@ impl Sdl {
         Some(state & (1u32 << (button - 1)) != 0)
     }
 
+    fn pressed_inputs(&self) -> Option<Vec<PhysicalInput>> {
+        let keys = unsafe { (self.get_keyboard_state)(std::ptr::null_mut()) };
+        if keys.is_null() {
+            return None;
+        }
+        let mut inputs = Vec::new();
+        for code in 0..SDL_NUM_SCANCODES {
+            if unsafe { *keys.add(code) } != 0 {
+                inputs.push(PhysicalInput::Key(code as u16));
+            }
+        }
+        let buttons = unsafe { (self.get_mouse_state)(std::ptr::null_mut(), std::ptr::null_mut()) };
+        for button in 1..=32u8 {
+            if buttons & (1u32 << (button - 1)) != 0 {
+                inputs.push(PhysicalInput::Mouse(button));
+            }
+        }
+        Some(inputs)
+    }
+
     fn focus_window(&self) -> Option<*mut c_void> {
         self.get_keyboard_focus
             .and_then(|focus| {
@@ -222,6 +254,11 @@ pub fn insert_key_down() -> Option<bool> {
 /// Reads a mouse button (1 = left, 2 = middle, 3 = right, 4/5 = side buttons).
 pub fn mouse_button_down(button: u8) -> Option<bool> {
     sdl()?.mouse_down(button)
+}
+
+/// Every keyboard key and mouse button currently held down.
+pub fn pressed_inputs() -> Option<Vec<PhysicalInput>> {
+    sdl()?.pressed_inputs()
 }
 
 /// Current game window size, used for world-to-screen projection.
