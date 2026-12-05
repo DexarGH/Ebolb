@@ -9,7 +9,7 @@
 <img src="https://img.shields.io/badge/version-1.0.0-blue?style=for-the-badge" alt="Version 0.0.0">
 <img src="https://img.shields.io/badge/CS2-Source%202-brightgreen?style=for-the-badge" alt="Counter-Strike 2">
 <img src="https://img.shields.io/badge/build-Rust%20stable-orange?style=for-the-badge" alt="Build Rust">
-<img src="https://img.shields.io/badge/loader-LD__PRELOAD-9cf?style=for-the-badge" alt="GDB">
+<img src="https://img.shields.io/badge/loader-GDB-9cf?style=for-the-badge" alt="GDB">
 <img src="https://img.shields.io/badge/Linux-FCC624?style=for-the-badge&logo=linux&logoColor=black" alt="Linux">
 <img src="https://img.shields.io/badge/license-MIT-blue?style=for-the-badge" alt="License MIT">
 <img src="https://img.shields.io/badge/vibecode-100%25-ff69b4?style=for-the-badge" alt="100% vibecode">
