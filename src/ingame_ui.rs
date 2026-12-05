@@ -6,8 +6,8 @@
 
 use std::ffi::c_void;
 use std::os::raw::{c_char, c_int};
-use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 use crate::logging;
 
@@ -52,6 +52,21 @@ type Sdl2SetRelative = unsafe extern "C" fn(c_int) -> c_int;
 type Sdl3GetRelative = unsafe extern "C" fn(*mut c_void) -> bool;
 type Sdl2GetRelative = unsafe extern "C" fn() -> c_int;
 
+/// First field of `SDL_Event` in both SDL2 and SDL3.
+#[repr(C)]
+struct SdlEvent {
+    event_type: u32,
+}
+
+type Sdl3EventFilter = unsafe extern "C" fn(*mut c_void, *mut SdlEvent) -> bool;
+type Sdl2EventFilter = unsafe extern "C" fn(*mut c_void, *mut SdlEvent) -> c_int;
+type Sdl3SetEventFilter = unsafe extern "C" fn(Option<Sdl3EventFilter>, *mut c_void);
+type Sdl3GetEventFilter =
+    unsafe extern "C" fn(*mut Option<Sdl3EventFilter>, *mut *mut c_void) -> bool;
+type Sdl2SetEventFilter = unsafe extern "C" fn(Option<Sdl2EventFilter>, *mut c_void);
+type Sdl2GetEventFilter =
+    unsafe extern "C" fn(*mut Option<Sdl2EventFilter>, *mut *mut c_void) -> c_int;
+
 enum RelativeMode {
     Sdl3 {
         set: Sdl3SetRelative,
@@ -60,6 +75,17 @@ enum RelativeMode {
     Sdl2 {
         set: Sdl2SetRelative,
         get: Option<Sdl2GetRelative>,
+    },
+}
+
+enum EventFilter {
+    Sdl3 {
+        set: Sdl3SetEventFilter,
+        get: Option<Sdl3GetEventFilter>,
+    },
+    Sdl2 {
+        set: Sdl2SetEventFilter,
+        get: Option<Sdl2GetEventFilter>,
     },
 }
 
@@ -75,6 +101,7 @@ struct Sdl {
     get_window_flags: Option<SdlGetWindowFlags>,
     get_video_driver: Option<SdlGetCurrentVideoDriver>,
     relative_mode: Option<RelativeMode>,
+    event_filter: Option<EventFilter>,
 }
 
 impl Sdl {
@@ -105,7 +132,10 @@ impl Sdl {
                     let set_relative2 = dlsym(handle, c"SDL_SetRelativeMouseMode".as_ptr());
                     let get_relative3 = dlsym(handle, c"SDL_GetWindowRelativeMouseMode".as_ptr());
                     let get_relative2 = dlsym(handle, c"SDL_GetRelativeMouseMode".as_ptr());
-                    let relative_mode = if !set_relative3.is_null() {
+                    let set_filter = dlsym(handle, c"SDL_SetEventFilter".as_ptr());
+                    let get_filter = dlsym(handle, c"SDL_GetEventFilter".as_ptr());
+                    let is_sdl3 = !set_relative3.is_null();
+                    let relative_mode = if is_sdl3 {
                         Some(RelativeMode::Sdl3 {
                             set: std::mem::transmute(set_relative3),
                             get: (!get_relative3.is_null())
@@ -119,6 +149,19 @@ impl Sdl {
                         })
                     } else {
                         None
+                    };
+                    let event_filter = if set_filter.is_null() {
+                        None
+                    } else if is_sdl3 {
+                        Some(EventFilter::Sdl3 {
+                            set: std::mem::transmute(set_filter),
+                            get: (!get_filter.is_null()).then(|| std::mem::transmute(get_filter)),
+                        })
+                    } else {
+                        Some(EventFilter::Sdl2 {
+                            set: std::mem::transmute(set_filter),
+                            get: (!get_filter.is_null()).then(|| std::mem::transmute(get_filter)),
+                        })
                     };
                     return Some(Self {
                         get_keyboard_state: std::mem::transmute(kb),
@@ -138,6 +181,7 @@ impl Sdl {
                         get_video_driver: (!video_driver.is_null())
                             .then(|| std::mem::transmute(video_driver)),
                         relative_mode,
+                        event_filter,
                     });
                 }
             }
@@ -271,6 +315,193 @@ impl Sdl {
             None => {}
         }
     }
+
+    /// Installs or removes the event filter that keeps keyboard and mouse
+    /// events from reaching the game while the menu is open.
+    ///
+    /// SDL still updates its internal input state when an event is filtered,
+    /// so the menu keeps reading the keyboard/mouse through
+    /// `SDL_GetKeyboardState`/`SDL_GetMouseState`. Only the queued events are
+    /// dropped, which is what stops CS2's own UI and game input.
+    ///
+    /// Returns true when the SDL filter is active (or was just removed), and
+    /// false when SDL has no filter API so the X11 fallback should be used.
+    fn set_game_input_blocked(&self, blocked: bool) -> bool {
+        // Both the polling tick and the render thread call this.
+        let _guard = FILTER_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        match &self.event_filter {
+            Some(EventFilter::Sdl3 { set, get }) => {
+                if blocked {
+                    FILTER_ACTIVE.store(true, Ordering::SeqCst);
+                    // Re-check every tick: the game may have replaced the
+                    // filter since the menu opened.
+                    let (original, data) = unsafe { current_filter_sdl3(*get) };
+                    if original == sdl3_game_filter as *const () as usize {
+                        return true;
+                    }
+                    ORIGINAL_FILTER.store(original, Ordering::SeqCst);
+                    ORIGINAL_FILTER_DATA.store(data, Ordering::SeqCst);
+                    FILTER_KIND.store(FILTER_KIND_SDL3, Ordering::SeqCst);
+                    unsafe { set(Some(sdl3_game_filter), std::ptr::null_mut()) };
+                } else {
+                    if !FILTER_ACTIVE.swap(false, Ordering::SeqCst) {
+                        return true;
+                    }
+                    if FILTER_KIND.swap(FILTER_KIND_NONE, Ordering::SeqCst) != FILTER_KIND_SDL3 {
+                        return true;
+                    }
+                    let original = ORIGINAL_FILTER.swap(0, Ordering::SeqCst);
+                    let data = ORIGINAL_FILTER_DATA.swap(0, Ordering::SeqCst);
+                    let still_ours = unsafe { current_filter_sdl3(*get).0 }
+                        == sdl3_game_filter as *const () as usize;
+                    if still_ours {
+                        let restore = restore_sdl3_filter(original);
+                        unsafe { set(restore, data as *mut c_void) };
+                    }
+                }
+                true
+            }
+            Some(EventFilter::Sdl2 { set, get }) => {
+                if blocked {
+                    FILTER_ACTIVE.store(true, Ordering::SeqCst);
+                    let (original, data) = unsafe { current_filter_sdl2(*get) };
+                    if original == sdl2_game_filter as *const () as usize {
+                        return true;
+                    }
+                    ORIGINAL_FILTER.store(original, Ordering::SeqCst);
+                    ORIGINAL_FILTER_DATA.store(data, Ordering::SeqCst);
+                    FILTER_KIND.store(FILTER_KIND_SDL2, Ordering::SeqCst);
+                    unsafe { set(Some(sdl2_game_filter), std::ptr::null_mut()) };
+                } else {
+                    if !FILTER_ACTIVE.swap(false, Ordering::SeqCst) {
+                        return true;
+                    }
+                    if FILTER_KIND.swap(FILTER_KIND_NONE, Ordering::SeqCst) != FILTER_KIND_SDL2 {
+                        return true;
+                    }
+                    let original = ORIGINAL_FILTER.swap(0, Ordering::SeqCst);
+                    let data = ORIGINAL_FILTER_DATA.swap(0, Ordering::SeqCst);
+                    let still_ours = unsafe { current_filter_sdl2(*get).0 }
+                        == sdl2_game_filter as *const () as usize;
+                    if still_ours {
+                        let restore = restore_sdl2_filter(original);
+                        unsafe { set(restore, data as *mut c_void) };
+                    }
+                }
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+const FILTER_KIND_NONE: u8 = 0;
+const FILTER_KIND_SDL3: u8 = 1;
+const FILTER_KIND_SDL2: u8 = 2;
+
+static FILTER_LOCK: Mutex<()> = Mutex::new(());
+static FILTER_ACTIVE: AtomicBool = AtomicBool::new(false);
+static FILTER_KIND: AtomicU8 = AtomicU8::new(FILTER_KIND_NONE);
+static ORIGINAL_FILTER: AtomicUsize = AtomicUsize::new(0);
+static ORIGINAL_FILTER_DATA: AtomicUsize = AtomicUsize::new(0);
+
+/// `SDL_EVENT_KEY_DOWN` .. `SDL_EVENT_TEXT_INPUT` (same values in SDL2).
+const SDL_EVENT_KEY_DOWN: u32 = 0x300;
+const SDL_EVENT_TEXT_INPUT: u32 = 0x303;
+/// `SDL_EVENT_MOUSE_MOTION` .. `SDL_EVENT_MOUSE_BUTTON_UP` (same in SDL2).
+/// Mouse wheel is deliberately left alone: the egui overlay reads it through
+/// an event watch that never sees events dropped by the filter.
+const SDL_EVENT_MOUSE_MOTION: u32 = 0x400;
+const SDL_EVENT_MOUSE_BUTTON_UP: u32 = 0x402;
+
+fn blocks_game_input(event_type: u32) -> bool {
+    matches!(
+        event_type,
+        SDL_EVENT_KEY_DOWN..=SDL_EVENT_TEXT_INPUT
+            | SDL_EVENT_MOUSE_MOTION..=SDL_EVENT_MOUSE_BUTTON_UP
+    )
+}
+
+unsafe fn current_filter_sdl3(get: Option<Sdl3GetEventFilter>) -> (usize, usize) {
+    let Some(get) = get else {
+        return (0, 0);
+    };
+    let mut callback: Option<Sdl3EventFilter> = None;
+    let mut data: *mut c_void = std::ptr::null_mut();
+    if get(&mut callback, &mut data) {
+        (
+            callback.map(|function| function as usize).unwrap_or(0),
+            data as usize,
+        )
+    } else {
+        (0, 0)
+    }
+}
+
+unsafe fn current_filter_sdl2(get: Option<Sdl2GetEventFilter>) -> (usize, usize) {
+    let Some(get) = get else {
+        return (0, 0);
+    };
+    let mut callback: Option<Sdl2EventFilter> = None;
+    let mut data: *mut c_void = std::ptr::null_mut();
+    if get(&mut callback, &mut data) != 0 {
+        (
+            callback.map(|function| function as usize).unwrap_or(0),
+            data as usize,
+        )
+    } else {
+        (0, 0)
+    }
+}
+
+fn restore_sdl3_filter(original: usize) -> Option<Sdl3EventFilter> {
+    if original == 0 || original == sdl3_game_filter as *const () as usize {
+        None
+    } else {
+        Some(unsafe { std::mem::transmute(original) })
+    }
+}
+
+fn restore_sdl2_filter(original: usize) -> Option<Sdl2EventFilter> {
+    if original == 0 || original == sdl2_game_filter as *const () as usize {
+        None
+    } else {
+        Some(unsafe { std::mem::transmute(original) })
+    }
+}
+
+unsafe extern "C" fn sdl3_game_filter(_userdata: *mut c_void, event: *mut SdlEvent) -> bool {
+    if event.is_null() {
+        return true;
+    }
+    if FILTER_ACTIVE.load(Ordering::Relaxed) && blocks_game_input((*event).event_type) {
+        return false;
+    }
+    let original = ORIGINAL_FILTER.load(Ordering::Relaxed);
+    if original == 0 || original == sdl3_game_filter as *const () as usize {
+        return true;
+    }
+    let original: Sdl3EventFilter = std::mem::transmute(original);
+    let data = ORIGINAL_FILTER_DATA.load(Ordering::Relaxed) as *mut c_void;
+    original(data, event)
+}
+
+unsafe extern "C" fn sdl2_game_filter(_userdata: *mut c_void, event: *mut SdlEvent) -> c_int {
+    if event.is_null() {
+        return 1;
+    }
+    if FILTER_ACTIVE.load(Ordering::Relaxed) && blocks_game_input((*event).event_type) {
+        return 0;
+    }
+    let original = ORIGINAL_FILTER.load(Ordering::Relaxed);
+    if original == 0 || original == sdl2_game_filter as *const () as usize {
+        return 1;
+    }
+    let original: Sdl2EventFilter = std::mem::transmute(original);
+    let data = ORIGINAL_FILTER_DATA.load(Ordering::Relaxed) as *mut c_void;
+    original(data, event)
 }
 
 /// Resolves SDL lazily, on first use. The library is already loaded by the
@@ -388,5 +619,40 @@ pub fn relative_mouse() -> Option<bool> {
 pub fn set_relative_mouse(enabled: bool) {
     if let Some(sdl) = sdl() {
         sdl.set_relative_mouse(enabled);
+    }
+}
+
+/// Keeps keyboard and mouse events away from the game while `blocked` is true.
+///
+/// This is the in-process equivalent of an input grab and works on Wayland as
+/// well as X11: SDL drops the queued input events, so CS2's menu and camera do
+/// not receive them, while the overlay keeps reading the live device state.
+///
+/// Returns true when SDL's event filter handled the change. When it returns
+/// false the caller must fall back to the X11 grab.
+pub fn set_game_input_blocked(blocked: bool) -> bool {
+    sdl()
+        .map(|sdl| sdl.set_game_input_blocked(blocked))
+        .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filters_keyboard_and_mouse_but_keeps_wheel_and_window_events() {
+        // SDL2 and SDL3 share these values.
+        assert!(blocks_game_input(0x300));
+        assert!(blocks_game_input(0x301));
+        assert!(blocks_game_input(0x302));
+        assert!(blocks_game_input(0x303));
+        assert!(blocks_game_input(0x400));
+        assert!(blocks_game_input(0x401));
+        assert!(blocks_game_input(0x402));
+        // Wheel stays available so the menu can scroll.
+        assert!(!blocks_game_input(0x403));
+        assert!(!blocks_game_input(0x200));
+        assert!(!blocks_game_input(0x30B));
     }
 }

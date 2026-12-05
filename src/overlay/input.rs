@@ -2,11 +2,13 @@
 //!
 //! The overlay crate reads pointer/keyboard state through SDL (with X11 as a
 //! fallback). While the menu is open this module disables SDL's relative-mouse
-//! mode so the cursor can move over the menu, and on X11 it also grabs the
-//! pointer/keyboard so clicks do not fire the weapon. Under native Wayland the
-//! X11 grab is skipped because it only affects XWayland clients and can steal
-//! input from the game. Insert is read from SDL and X11 so the toggle keeps
-//! working in both cases.
+//! mode so the cursor can move over the menu, and filters keyboard/mouse
+//! events out of SDL's queue so CS2 neither clicks its own menu nor moves the
+//! camera. The filter is in-process, so it also works under native Wayland. If
+//! SDL's event filter is unavailable, X11 pointer/keyboard grabs are used as a
+//! fallback (skipped under native Wayland, where they only affect XWayland
+//! clients). Insert is read from SDL and X11 so the toggle keeps working in
+//! both cases.
 
 use std::ffi::{c_char, c_int, c_uint, c_ulong, c_void, CStr};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -197,10 +199,14 @@ static X11_LOCK: Mutex<()> = Mutex::new(());
 /// Called every tick while the menu is open, so a grab the game stole or a
 /// relative-mouse mode it re-enabled is corrected.
 pub fn maintain(open: bool) {
+    // Drop the game's queued input in-process. This covers native Wayland,
+    // where X11 grabs cannot reach the game. X11 remains a fallback for builds
+    // whose SDL has no event filter.
+    let filter_active = crate::ingame_ui::set_game_input_blocked(open);
     // X11 grabs only affect XWayland clients. On a native Wayland game they can
     // steal pointer input from the game and freeze the overlay's SDL mouse
     // state, so they are skipped there; the SDL state is read directly instead.
-    let grab_with_x11 = !crate::ingame_ui::is_wayland();
+    let grab_with_x11 = !filter_active && !crate::ingame_ui::is_wayland();
     if open {
         if !ACTIVE.swap(true, Ordering::SeqCst) {
             if let Ok(mut restore) = RESTORE_RELATIVE.lock() {
@@ -210,10 +216,12 @@ pub fn maintain(open: bool) {
         }
         // CS2 re-asserts relative mode when it regains focus.
         crate::ingame_ui::set_relative_mouse(false);
-        if grab_with_x11 {
-            if let Some(x11) = x11() {
-                if let Ok(_guard) = X11_LOCK.lock() {
+        if let Some(x11) = x11() {
+            if let Ok(_guard) = X11_LOCK.lock() {
+                if grab_with_x11 {
                     x11.grab();
+                } else {
+                    x11.ungrab();
                 }
             }
         }
