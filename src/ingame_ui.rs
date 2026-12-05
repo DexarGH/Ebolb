@@ -27,6 +27,22 @@ type SdlGetMouseState = unsafe extern "C" fn(*mut c_int, *mut c_int) -> u32;
 type SdlGetKeyboardFocus = unsafe extern "C" fn() -> *mut c_void;
 type SdlGetMouseFocus = unsafe extern "C" fn() -> *mut c_void;
 type SdlGetWindowSize = unsafe extern "C" fn(*mut c_void, *mut c_int, *mut c_int);
+type SdlGetCurrentVideoDriver = unsafe extern "C" fn() -> *const c_char;
+type Sdl3SetRelative = unsafe extern "C" fn(*mut c_void, bool) -> bool;
+type Sdl2SetRelative = unsafe extern "C" fn(c_int) -> c_int;
+type Sdl3GetRelative = unsafe extern "C" fn(*mut c_void) -> bool;
+type Sdl2GetRelative = unsafe extern "C" fn() -> c_int;
+
+enum RelativeMode {
+    Sdl3 {
+        set: Sdl3SetRelative,
+        get: Option<Sdl3GetRelative>,
+    },
+    Sdl2 {
+        set: Sdl2SetRelative,
+        get: Option<Sdl2GetRelative>,
+    },
+}
 
 /// SDL keyboard, mouse and window state.
 struct Sdl {
@@ -35,6 +51,8 @@ struct Sdl {
     get_keyboard_focus: Option<SdlGetKeyboardFocus>,
     get_mouse_focus: Option<SdlGetMouseFocus>,
     get_window_size: Option<SdlGetWindowSize>,
+    get_video_driver: Option<SdlGetCurrentVideoDriver>,
+    relative_mode: Option<RelativeMode>,
 }
 
 impl Sdl {
@@ -57,6 +75,26 @@ impl Sdl {
                     let keyboard_focus = dlsym(handle, c"SDL_GetKeyboardFocus".as_ptr());
                     let mouse_focus = dlsym(handle, c"SDL_GetMouseFocus".as_ptr());
                     let window_size = dlsym(handle, c"SDL_GetWindowSize".as_ptr());
+                    let video_driver = dlsym(handle, c"SDL_GetCurrentVideoDriver".as_ptr());
+                    let set_relative3 = dlsym(handle, c"SDL_SetWindowRelativeMouseMode".as_ptr());
+                    let set_relative2 = dlsym(handle, c"SDL_SetRelativeMouseMode".as_ptr());
+                    let get_relative3 = dlsym(handle, c"SDL_GetWindowRelativeMouseMode".as_ptr());
+                    let get_relative2 = dlsym(handle, c"SDL_GetRelativeMouseMode".as_ptr());
+                    let relative_mode = if !set_relative3.is_null() {
+                        Some(RelativeMode::Sdl3 {
+                            set: std::mem::transmute(set_relative3),
+                            get: (!get_relative3.is_null())
+                                .then(|| std::mem::transmute(get_relative3)),
+                        })
+                    } else if !set_relative2.is_null() {
+                        Some(RelativeMode::Sdl2 {
+                            set: std::mem::transmute(set_relative2),
+                            get: (!get_relative2.is_null())
+                                .then(|| std::mem::transmute(get_relative2)),
+                        })
+                    } else {
+                        None
+                    };
                     return Some(Self {
                         get_keyboard_state: std::mem::transmute(kb),
                         get_mouse_state: std::mem::transmute(mouse),
@@ -66,6 +104,9 @@ impl Sdl {
                             .then(|| std::mem::transmute(mouse_focus)),
                         get_window_size: (!window_size.is_null())
                             .then(|| std::mem::transmute(window_size)),
+                        get_video_driver: (!video_driver.is_null())
+                            .then(|| std::mem::transmute(video_driver)),
+                        relative_mode,
                     });
                 }
             }
@@ -93,9 +134,8 @@ impl Sdl {
         Some(state & (1u32 << (button - 1)) != 0)
     }
 
-    fn screen_size(&self) -> Option<(u32, u32)> {
-        let window = self
-            .get_keyboard_focus
+    fn focus_window(&self) -> Option<*mut c_void> {
+        self.get_keyboard_focus
             .and_then(|focus| {
                 let window = unsafe { focus() };
                 (!window.is_null()).then_some(window)
@@ -105,11 +145,53 @@ impl Sdl {
                     let window = unsafe { focus() };
                     (!window.is_null()).then_some(window)
                 })
-            })?;
+            })
+    }
+
+    fn screen_size(&self) -> Option<(u32, u32)> {
+        let window = self.focus_window()?;
         let get_window_size = self.get_window_size?;
         let (mut width, mut height) = (0, 0);
         unsafe { get_window_size(window, &mut width, &mut height) };
         (width > 0 && height > 0).then_some((width as u32, height as u32))
+    }
+
+    fn is_wayland(&self) -> bool {
+        let Some(get_driver) = self.get_video_driver else {
+            return false;
+        };
+        let ptr = unsafe { get_driver() };
+        if ptr.is_null() {
+            return false;
+        }
+        unsafe { std::ffi::CStr::from_ptr(ptr) }
+            .to_bytes()
+            .eq_ignore_ascii_case(b"wayland")
+    }
+
+    fn relative_mouse(&self) -> Option<bool> {
+        match &self.relative_mode {
+            Some(RelativeMode::Sdl3 { get: Some(get), .. }) => {
+                let window = self.focus_window()?;
+                Some(unsafe { get(window) })
+            }
+            Some(RelativeMode::Sdl2 { get: Some(get), .. }) => Some(unsafe { get() } != 0),
+            _ => None,
+        }
+    }
+
+    fn set_relative_mouse(&self, enabled: bool) {
+        match &self.relative_mode {
+            Some(RelativeMode::Sdl3 { set, .. }) => {
+                if let Some(window) = self.focus_window() {
+                    unsafe { set(window, enabled) };
+                }
+            }
+            Some(RelativeMode::Sdl2 { set, .. }) => {
+                unsafe { set(if enabled { 1 } else { 0 }) };
+            }
+            None => {}
+        }
     }
 }
 
@@ -145,4 +227,34 @@ pub fn mouse_button_down(button: u8) -> Option<bool> {
 /// Current game window size, used for world-to-screen projection.
 pub fn screen_size() -> Option<(u32, u32)> {
     sdl()?.screen_size()
+}
+
+/// True when the game's SDL video driver is native Wayland.
+///
+/// X11 pointer/keyboard grabs only affect XWayland clients. Under native
+/// Wayland they can steal input from the game and leave the overlay without
+/// pointer updates, so the menu skips them there and reads SDL state instead.
+pub fn is_wayland() -> bool {
+    sdl().map(|sdl| sdl.is_wayland()).unwrap_or_else(|| {
+        std::env::var_os("WAYLAND_DISPLAY").is_some()
+            && std::env::var("XDG_SESSION_TYPE")
+                .map(|kind| kind == "wayland")
+                .unwrap_or(false)
+    })
+}
+
+/// Current SDL relative-mouse mode, if the getter is available.
+pub fn relative_mouse() -> Option<bool> {
+    sdl()?.relative_mouse()
+}
+
+/// Enables or disables SDL's relative-mouse mode.
+///
+/// The egui menu turns it off so the cursor can move over the menu; the
+/// previous value is restored when the menu closes, so the game's own menu
+/// keeps its cursor and in-game mouse-look still resumes.
+pub fn set_relative_mouse(enabled: bool) {
+    if let Some(sdl) = sdl() {
+        sdl.set_relative_mouse(enabled);
+    }
 }

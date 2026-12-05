@@ -158,7 +158,11 @@ impl Triangle {
         }
 
         let t = f * edge2.dot(q);
-        if t > EPSILON { Some((t, u, v)) } else { None }
+        if t > EPSILON {
+            Some((t, u, v))
+        } else {
+            None
+        }
     }
 }
 
@@ -687,9 +691,7 @@ impl BvhNode {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::geometry::{
-        aabb::Vec3 as GeoVec3, mesh::Mesh, triangle::Triangle as GeoTriangle,
-    };
+    use crate::geometry::{aabb::Vec3 as GeoVec3, mesh::Mesh, triangle::Triangle as GeoTriangle};
 
     #[test]
     fn mesh_conversion_blocks_walls() {

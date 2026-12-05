@@ -18,28 +18,45 @@ impl VpkTree {
         let mut pos = 0usize;
         let mut tree = VpkTree::default();
         loop {
-            if pos >= data.len() { break; }
-            if pos + 1 < data.len() && data[pos] == 0xFF && data[pos + 1] == 0xFF { break; }
+            if pos >= data.len() {
+                break;
+            }
+            if pos + 1 < data.len() && data[pos] == 0xFF && data[pos + 1] == 0xFF {
+                break;
+            }
             let dir = read_cstr(data, &mut pos)?;
-            if dir.is_empty() { break; }
+            if dir.is_empty() {
+                break;
+            }
             loop {
-                if pos >= data.len() { break; }
+                if pos >= data.len() {
+                    break;
+                }
                 if pos + 1 < data.len() && data[pos] == 0xFF && data[pos + 1] == 0xFF {
                     pos += 2;
                     break;
                 }
                 let fname = read_cstr(data, &mut pos)?;
                 if fname.is_empty() {
-                    if pos + 1 < data.len() && data[pos] == 0xFF && data[pos + 1] == 0xFF { pos += 2; }
+                    if pos + 1 < data.len() && data[pos] == 0xFF && data[pos + 1] == 0xFF {
+                        pos += 2;
+                    }
                     break;
                 }
                 if pos + VpkEntry::SIZE > data.len() {
-                    return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "entry truncated"));
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "entry truncated",
+                    ));
                 }
                 let entry = VpkEntry::from_bytes(&data[pos..pos + VpkEntry::SIZE])
                     .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "bad entry"))?;
                 pos += VpkEntry::SIZE;
-                tree.files.push(VpkFile { name: fname, dir: dir.clone(), entry });
+                tree.files.push(VpkFile {
+                    name: fname,
+                    dir: dir.clone(),
+                    entry,
+                });
             }
         }
         let _ = VPK_TERMINATOR;
@@ -47,7 +64,11 @@ impl VpkTree {
     }
     pub fn find(&self, path: &str) -> Option<&VpkFile> {
         self.files.iter().find(|f| {
-            let full = if f.dir.is_empty() || f.dir == "." { f.name.clone() } else { format!("{}/{}", f.dir, f.name) };
+            let full = if f.dir.is_empty() || f.dir == "." {
+                f.name.clone()
+            } else {
+                format!("{}/{}", f.dir, f.name)
+            };
             full == path
         })
     }
@@ -55,8 +76,15 @@ impl VpkTree {
 
 fn read_cstr(data: &[u8], pos: &mut usize) -> io::Result<String> {
     let start = *pos;
-    while *pos < data.len() && data[*pos] != 0 { *pos += 1; }
-    if *pos >= data.len() { return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "unterminated string")); }
+    while *pos < data.len() && data[*pos] != 0 {
+        *pos += 1;
+    }
+    if *pos >= data.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "unterminated string",
+        ));
+    }
     let s = String::from_utf8_lossy(&data[start..*pos]).to_string();
     *pos += 1;
     Ok(s)

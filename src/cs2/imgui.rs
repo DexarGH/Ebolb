@@ -47,8 +47,9 @@ pub const SPECS: &[SpecEntry] = &[
 /// `ImGuiContext* GImGui`.
 ///
 /// Anchored on the load in `ImGui::Render`; resolves the RIP-relative global.
-pub const GIMGUI: PatternSpec =
-    PatternSpec::new("4C 8B 2D ? ? ? ? 41 8B 45 04").add(3).abs(4);
+pub const GIMGUI: PatternSpec = PatternSpec::new("4C 8B 2D ? ? ? ? 41 8B 45 04")
+    .add(3)
+    .abs(4);
 
 /// `ImGui::Render()`, the function the render hook detours.
 pub const RENDER: PatternSpec =
@@ -74,13 +75,11 @@ pub const ADD_RECT: PatternSpec = PatternSpec::new(
 );
 
 /// `ImDrawList::AddText(font, font_size, pos, col, begin, end, wrap, clip)`.
-pub const ADD_TEXT: PatternSpec = PatternSpec::new(
-    "55 48 89 F8 48 89 F7 48 89 D6 48 89 E5 48 83 EC 10 48 8B 55 10 4D 39 C8",
-);
+pub const ADD_TEXT: PatternSpec =
+    PatternSpec::new("55 48 89 F8 48 89 F7 48 89 D6 48 89 E5 48 83 EC 10 48 8B 55 10 4D 39 C8");
 
 /// `ImGui::IsKeyPressed(ImGuiKey, bool repeat)`.
-pub const IS_KEY_PRESSED: PatternSpec =
-    PatternSpec::new("48 8B 0D ? ? ? ? F7 C7 00 F0 00 00 74");
+pub const IS_KEY_PRESSED: PatternSpec = PatternSpec::new("48 8B 0D ? ? ? ? F7 C7 00 F0 00 00 74");
 
 /// A resolved ImGui address embedded at build time, relative to the module
 /// base of [`MODULE`].

@@ -1,7 +1,8 @@
 //! Features and the per-frame data they publish.
 //!
 //! There is deliberately no drawing code here. Every feature writes into
-//! [`Frame`], which [`crate::panorama`] renders with the game's own UI panels.
+//! [`Frame`]: [`crate::overlay`] draws the player ESP with egui, and
+//! [`crate::panorama`] draws the remaining HUD panels with the game's own UI.
 
 pub mod aimbot;
 mod bomb_timer;

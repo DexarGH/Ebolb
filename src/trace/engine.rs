@@ -1,7 +1,7 @@
-use crate::bvh::{traverse, BvhNode, BvhBuilder};
+use crate::bvh::{traverse, BvhBuilder, BvhNode};
+use crate::geometry::aabb::Vec3;
 use crate::geometry::mesh::Mesh;
 use crate::geometry::ray::Ray;
-use crate::geometry::aabb::Vec3;
 use crate::trace::result::{TraceHit, TraceResult, Tracer};
 
 pub struct TraceEngine {
@@ -10,8 +10,13 @@ pub struct TraceEngine {
 }
 
 impl TraceEngine {
-    pub fn new(mesh: Mesh) -> Self { Self { mesh, bvh: None } }
-    pub fn with_bvh(mut self, bvh: BvhNode) -> Self { self.bvh = Some(bvh); self }
+    pub fn new(mesh: Mesh) -> Self {
+        Self { mesh, bvh: None }
+    }
+    pub fn with_bvh(mut self, bvh: BvhNode) -> Self {
+        self.bvh = Some(bvh);
+        self
+    }
     pub fn build_bvh(&mut self) {
         let mut b = BvhBuilder::new(&self.mesh);
         self.bvh = Some(b.build());
@@ -22,7 +27,12 @@ impl TraceEngine {
             match traverse(bvh, &self.mesh, &Ray::new(origin, dir), t_min, t_max) {
                 Some((tri, t)) => {
                     let tri_data = &self.mesh.triangles[tri as usize];
-                    TraceResult::Hit(TraceHit { tri_index: tri, t, position: origin.add(dir.mul(t)), normal: tri_data.normal() })
+                    TraceResult::Hit(TraceHit {
+                        tri_index: tri,
+                        t,
+                        position: origin.add(dir.mul(t)),
+                        normal: tri_data.normal(),
+                    })
                 }
                 None => TraceResult::Miss,
             }
@@ -30,7 +40,12 @@ impl TraceEngine {
             match self.mesh.intersect_brute(origin, dir, t_min, t_max) {
                 Some((i, t)) => {
                     let tri_data = &self.mesh.triangles[i];
-                    TraceResult::Hit(TraceHit { tri_index: i as u32, t, position: origin.add(dir.mul(t)), normal: tri_data.normal() })
+                    TraceResult::Hit(TraceHit {
+                        tri_index: i as u32,
+                        t,
+                        position: origin.add(dir.mul(t)),
+                        normal: tri_data.normal(),
+                    })
                 }
                 None => TraceResult::Miss,
             }
@@ -40,7 +55,9 @@ impl TraceEngine {
     pub fn visible(&self, from: Vec3, to: Vec3) -> bool {
         let dir = to.sub(from);
         let dist = dir.length();
-        if dist < 1e-9 { return true; }
+        if dist < 1e-9 {
+            return true;
+        }
         let dir = dir.mul(1.0 / dist);
         match self.trace(from, dir, 1e-6, dist - 1e-6) {
             TraceResult::Hit(_) => false,
@@ -50,22 +67,28 @@ impl TraceEngine {
 }
 
 impl Tracer for TraceEngine {
-    fn trace(&self, origin: Vec3, dir: Vec3, t_min: f64, t_max: f64) -> TraceResult { self.trace(origin, dir, t_min, t_max) }
+    fn trace(&self, origin: Vec3, dir: Vec3, t_min: f64, t_max: f64) -> TraceResult {
+        self.trace(origin, dir, t_min, t_max)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::geometry::aabb::Vec3;
     use crate::geometry::mesh::Mesh;
     use crate::geometry::triangle::Triangle;
-    use crate::geometry::aabb::Vec3;
     #[test]
     fn wall_blocks() {
         let mut mesh = Mesh::new();
-        mesh.push(Triangle::new(Vec3::new(-1.0,-1.0,5.0), Vec3::new(1.0,-1.0,5.0), Vec3::new(0.0,1.0,5.0)));
+        mesh.push(Triangle::new(
+            Vec3::new(-1.0, -1.0, 5.0),
+            Vec3::new(1.0, -1.0, 5.0),
+            Vec3::new(0.0, 1.0, 5.0),
+        ));
         let mut eng = TraceEngine::new(mesh);
         eng.build_bvh();
-        assert!(!eng.visible(Vec3::ZERO, Vec3::new(0.0,0.0,10.0)));
-        assert!(eng.visible(Vec3::ZERO, Vec3::new(0.0,0.0,4.0)));
+        assert!(!eng.visible(Vec3::ZERO, Vec3::new(0.0, 0.0, 10.0)));
+        assert!(eng.visible(Vec3::ZERO, Vec3::new(0.0, 0.0, 4.0)));
     }
 }

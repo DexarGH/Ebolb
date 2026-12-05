@@ -616,9 +616,18 @@ impl LightingOffsets {
             &mut self.global_light.light_color,
             fallback.global_light.light_color,
         );
-        merge(&mut self.global_light.ambient1, fallback.global_light.ambient1);
-        merge(&mut self.global_light.ambient2, fallback.global_light.ambient2);
-        merge(&mut self.global_light.ambient3, fallback.global_light.ambient3);
+        merge(
+            &mut self.global_light.ambient1,
+            fallback.global_light.ambient1,
+        );
+        merge(
+            &mut self.global_light.ambient2,
+            fallback.global_light.ambient2,
+        );
+        merge(
+            &mut self.global_light.ambient3,
+            fallback.global_light.ambient3,
+        );
         merge(
             &mut self.global_light.ambient_scale1,
             fallback.global_light.ambient_scale1,
@@ -676,10 +685,7 @@ impl LightingOffsets {
             &mut self.cubemap_fog.end_distance,
             fallback.cubemap_fog.end_distance,
         );
-        merge(
-            &mut self.cubemap_fog.falloff,
-            fallback.cubemap_fog.falloff,
-        );
+        merge(&mut self.cubemap_fog.falloff, fallback.cubemap_fog.falloff);
         merge(
             &mut self.cubemap_fog.height_fog_enabled,
             fallback.cubemap_fog.height_fog_enabled,
@@ -692,7 +698,10 @@ impl LightingOffsets {
             &mut self.cubemap_fog.height_exponent,
             fallback.cubemap_fog.height_exponent,
         );
-        merge(&mut self.cubemap_fog.lod_bias, fallback.cubemap_fog.lod_bias);
+        merge(
+            &mut self.cubemap_fog.lod_bias,
+            fallback.cubemap_fog.lod_bias,
+        );
         merge(&mut self.cubemap_fog.active, fallback.cubemap_fog.active);
         merge(
             &mut self.cubemap_fog.max_opacity,
@@ -719,7 +728,10 @@ impl LightingOffsets {
 
         merge(&mut self.probe.color, fallback.probe.color);
         merge(&mut self.probe.brightness, fallback.probe.brightness);
-        merge(&mut self.probe.start_disabled, fallback.probe.start_disabled);
+        merge(
+            &mut self.probe.start_disabled,
+            fallback.probe.start_disabled,
+        );
         merge(&mut self.probe.enabled, fallback.probe.enabled);
     }
 
@@ -1226,7 +1238,10 @@ mod tests {
 
         assert_eq!(offsets.sky.tint, 0x2222);
         assert_eq!(offsets.sky.brightness, fallback.sky.brightness);
-        assert_eq!(offsets.barn_light.brightness, fallback.barn_light.brightness);
+        assert_eq!(
+            offsets.barn_light.brightness,
+            fallback.barn_light.brightness
+        );
         assert_eq!(
             offsets.global_light.light_scale,
             fallback.global_light.light_scale

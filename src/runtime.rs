@@ -83,8 +83,6 @@ struct Shared {
     world_dump_key_down: bool,
     trigger_hook_installed: bool,
     last_tick: Instant,
-    last_status_log: Instant,
-    last_entity_log: Instant,
     /// True once the game-thread hook is responsible for ticking.
     hooked: bool,
     /// When the current hook went in. The stall check needs it: the polling
@@ -97,8 +95,6 @@ struct Shared {
     /// Panorama signatures, resolved off the game thread once both modules load.
     panorama_offsets: Option<PanoramaOffsets>,
     panorama: Option<Panorama>,
-    /// Avoids spamming the log while `libpanorama.so` is still loading.
-    panorama_warned: bool,
 }
 
 impl Shared {
@@ -112,31 +108,13 @@ impl Shared {
             self.config.replace(config);
         }
         self.config.reload_if_changed();
-        let mut settings = self.config.get();
+        let settings = self.config.get();
 
-        // Panorama menu commands arrive through a panel attribute and are
-        // consumed before the features run, so a settings change is visible in
-        // the same frame.
-        if game_thread {
-            if let Some(panorama) = self.panorama.as_mut() {
-                let commands = panorama.poll_commands(&settings);
-                if !commands.is_empty() {
-                    let mut config = settings.clone();
-                    let mut changed = false;
-                    for (key, value) in commands {
-                        if config.set_key(&key, &value) {
-                            changed = true;
-                        } else {
-                            logging::warn(format!("panorama: unknown config key {key}"));
-                        }
-                    }
-                    if changed {
-                        self.config.replace(config);
-                        settings = self.config.get();
-                    }
-                }
-            }
-        }
+        // The egui menu owns Insert now. Sample it before the features run so
+        // opening the menu stops combat in the same tick, and keep the pointer
+        // grab in sync even before the render hook is installed.
+        crate::overlay::maintain_input();
+        let ui_open = crate::overlay::menu_open();
 
         // Collision geometry: prefer the live physics world (real collision,
         // like deadlocked) and fall back to a mesh file. Retry until the live
@@ -226,7 +204,7 @@ impl Shared {
         };
         let dump_pressed = dump_down && !self.world_dump_key_down;
         self.world_dump_key_down = dump_down;
-        if dump_pressed && game_thread {
+        if dump_pressed && game_thread && !ui_open {
             match unsafe { game.dump_world() } {
                 Some(path) => logging::info(format!(
                     "world dump written to {} (bind again on the other map to compare)",
@@ -234,7 +212,7 @@ impl Shared {
                 )),
                 None => logging::warn("world dump failed: no entity list or no dump directory"),
             }
-        } else if dump_pressed {
+        } else if dump_pressed && !ui_open {
             // The entity list walk races with the engine off the game thread;
             // refuse rather than risk a crash in the game.
             logging::warn("world dump needs the game-thread hook, which is not installed");
@@ -256,7 +234,7 @@ impl Shared {
                 })
                 .unwrap_or(true)
         };
-        let aim_active = if !settings.aimbot_enabled {
+        let aim_active = if !settings.aimbot_enabled || ui_open {
             false
         } else if aim.enable_override || aim.hotkey.is_none() {
             true
@@ -300,12 +278,11 @@ impl Shared {
         // flag between game ticks.
         let rcs_wrote = if !game_thread {
             false
-        } else if settings.rcs.enabled {
+        } else if settings.rcs.enabled && !ui_open {
             // Recoil control writes the same angle fields as the aimbot, so it
             // only runs while the aimbot is idle. Do not call into it (and thus
             // write angles) when the aimbot already wrote this tick.
             if aim_wrote && settings.rcs.only_when_aimbot_inactive {
-                logging::debug("rcs: skipped (aimbot wrote this tick)");
                 false
             } else {
                 unsafe { game.rcs(&settings.rcs, &snapshot, aim_wrote, &mut self.rcs) }
@@ -335,7 +312,7 @@ impl Shared {
                     })
                     .unwrap_or(true)
             };
-            let trigger_active = if !trigger.enabled {
+            let trigger_active = if !trigger.enabled || ui_open {
                 false
             } else if trigger.hotkey.is_none() {
                 true
@@ -465,7 +442,7 @@ impl Shared {
             ));
         }
 
-        ui::publish_status(UiStatus {
+        let status = UiStatus {
             hooked: self.hooked,
             in_game: snapshot.in_game,
             players: snapshot.players.len(),
@@ -483,51 +460,21 @@ impl Shared {
                 .as_ref()
                 .map(|alert| alert.seconds_to_arming_end),
             ticks: self.ticks,
-        });
-
-        if snapshot.players.is_empty()
-            && logging::enabled(logging::Level::Debug)
-            && self.last_entity_log.elapsed() >= Duration::from_secs(5)
-        {
-            self.last_entity_log = Instant::now();
-            logging::debug(format!("entity walk: {}", unsafe {
-                game.entity_walk_report()
-            }));
-        }
-
-        if self.last_status_log.elapsed() >= Duration::from_secs(10) {
-            let first_box = self
-                .frame
-                .player_boxes
-                .first()
-                .map(|b| format!("{:.0},{:.0} {:.0}x{:.0}", b.x, b.y, b.width, b.height))
-                .unwrap_or_default();
-            let hud_diag = self
-                .panorama
-                .as_mut()
-                .and_then(Panorama::hud_diag)
-                .unwrap_or_default();
-            logging::debug(format!(
-                "in_game={} players={} boxes={} matrix={} first='{}' bomb={} model_glow={} outline_glow={} hud='{}'",
-                snapshot.in_game,
-                snapshot.players.len(),
-                self.frame.player_boxes.len(),
-                snapshot.view_matrix.is_some(),
-                first_box,
-                self.frame.bomb_timer.is_some(),
-                self.frame.model_glow.len(),
-                self.frame.outline_glow.len(),
-                hud_diag
-            ));
-            self.last_status_log = Instant::now();
-        }
+        };
+        crate::overlay::publish_frame(
+            &settings,
+            &self.frame,
+            snapshot.in_game,
+            &debug_text,
+            status.clone(),
+        );
+        ui::publish_status(status);
     }
 }
 
 /// Starts the runtime once. Subsequent calls are ignored.
 pub fn start() {
     if STARTED.swap(true, Ordering::SeqCst) {
-        logging::debug("runtime already started");
         return;
     }
     STOP.store(false, Ordering::SeqCst);
@@ -646,9 +593,6 @@ fn log_diagnostics(client: &Module) {
         diagnostics.resolved_count(),
         diagnostics.reports.len()
     ));
-    if logging::enabled(logging::Level::Debug) {
-        logging::debug(format!("\n{}", diagnostics.table()));
-    }
 }
 
 fn shutdown(message: &str) {
@@ -658,6 +602,7 @@ fn shutdown(message: &str) {
 
 fn run() {
     logging::init();
+    crate::overlay::start();
     logging::info(format!(
         "VibeKill {} starting ({})",
         build::VERSION,
@@ -866,21 +811,17 @@ fn run() {
         world_dump_key_down: false,
         trigger_hook_installed: false,
         last_tick: Instant::now(),
-        last_status_log: Instant::now(),
-        last_entity_log: Instant::now(),
         hooked: false,
         hook_installed_at: Instant::now(),
         ticks: 0,
         logged_game_tick: false,
         panorama_offsets: None,
         panorama: None,
-        panorama_warned: false,
     };
 
     *SHARED.lock().unwrap_or_else(|error| error.into_inner()) = Some(shared);
 
     let tick = Duration::from_millis(1000 / build::TICK_HZ);
-    let mut last_status_log = Instant::now();
     let mut last_module_check = Instant::now();
     // Try the game-thread hook right away: the polling tick must not call
     // game code, so in-game positions only appear once the hook is in.
@@ -968,20 +909,10 @@ fn run() {
             let mut resolved = None;
             with_shared(|shared| {
                 if shared.panorama.is_none() {
-                    match PanoramaOffsets::resolve() {
-                        Ok(offsets) => {
-                            shared.panorama_offsets = Some(offsets);
-                            shared.panorama = Some(Panorama::new(offsets));
-                            resolved = Some(offsets);
-                        }
-                        Err(error) => {
-                            if !shared.panorama_warned {
-                                shared.panorama_warned = true;
-                                logging::debug(format!(
-                                    "panorama: waiting for signatures: {error}"
-                                ));
-                            }
-                        }
+                    if let Ok(offsets) = PanoramaOffsets::resolve() {
+                        shared.panorama_offsets = Some(offsets);
+                        shared.panorama = Some(Panorama::new(offsets));
+                        resolved = Some(offsets);
                     }
                 }
             });
@@ -993,7 +924,6 @@ fn run() {
             }
         }
 
-        let mut hooked = false;
         let mut stalled = false;
         {
             let mut guard = SHARED.lock().unwrap_or_else(|error| error.into_inner());
@@ -1007,7 +937,6 @@ fn run() {
                     shared.hooked = false;
                     stalled = true;
                 }
-                hooked = shared.hooked;
                 // Tick on every iteration even while the hook is installed:
                 // the polling tick only reads memory now, and a hook that never
                 // fires must not freeze the features for the stall window
@@ -1018,18 +947,6 @@ fn run() {
         if stalled {
             hook_instance = 0;
             logging::warn("render hook stalled; falling back to polling");
-        }
-
-        if last_status_log.elapsed() >= Duration::from_secs(10) {
-            logging::debug(format!(
-                "runtime mode: {}",
-                if hooked {
-                    "game thread"
-                } else {
-                    "polling thread"
-                }
-            ));
-            last_status_log = Instant::now();
         }
 
         if !sleep(tick) {

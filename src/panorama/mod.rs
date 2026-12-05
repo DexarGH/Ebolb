@@ -1,17 +1,17 @@
-//! Minimal Panorama bridge for the HUD, ESP and settings menu.
+//! Minimal Panorama bridge for the in-game HUD.
 //!
 //! The game already owns a complete UI engine. This module only needs to run
 //! JavaScript inside it and exchange a few strings through panel attributes.
 //! Everything visual is built from Panorama panels in the injected scripts;
 //! the Rust side only decides what the scripts should contain.
 
-mod hud;
+pub(crate) mod hud;
 mod menu;
 mod patterns;
 
 pub use patterns::PanoramaOffsets;
 
-use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::mem::{size_of, transmute};
 
 use crate::config::Config;
@@ -217,7 +217,7 @@ impl Panorama {
             .is_some_and(|value| value == "1")
     }
 
-    /// Updates the Panorama HUD and ESP from the latest frame.
+    /// Updates the Panorama HUD from the latest frame.
     pub fn update(&mut self, config: &Config, frame: &Frame, in_game: bool, debug_text: &str) {
         let Some(engine) = self.engine() else {
             return;

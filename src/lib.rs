@@ -2,8 +2,8 @@
 //!
 //! The crate builds as a Linux shared library that is injected into the game
 //! process (LD_PRELOAD). Features publish plain data through
-//! [`features::Frame`]; [`panorama`] renders the HUD, ESP and menu with the
-//! game's own Panorama UI.
+//! [`features::Frame`]; [`overlay`] draws the settings menu and the player ESP
+//! with egui, while [`panorama`] keeps the bomb/plant/FOV/debug HUD.
 //!
 //! See `README.md` for usage and `.ai.readme` for the architecture map.
 
@@ -20,22 +20,23 @@ pub mod config;
 pub mod parser;
 
 pub use parser::bvh::*;
-pub mod geometry;
-pub mod map;
-pub mod trace;
-pub mod vpk;
 pub mod cs2;
 pub mod features;
 pub mod game;
+pub mod geometry;
 pub mod hooks;
 pub mod ingame_ui;
 pub mod logging;
+pub mod map;
+pub mod overlay;
 pub mod panorama;
 pub mod paths;
 pub mod pattern;
 pub mod platform;
 pub mod render_hook;
 pub mod runtime;
+pub mod trace;
 pub mod ui;
+pub mod vpk;
 
 mod entry;

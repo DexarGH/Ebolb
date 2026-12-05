@@ -1,9 +1,9 @@
 use std::fs;
 use std::path::Path;
 
+use crate::geometry::aabb::Vec3;
 use crate::geometry::mesh::Mesh;
 use crate::geometry::triangle::Triangle;
-use crate::geometry::aabb::Vec3;
 use crate::map::bsp::*;
 
 /// Load a collision mesh from a file path. Supports Source 1 BSP (visual faces
@@ -13,7 +13,11 @@ pub fn load_mesh(path: &str) -> Option<Mesh> {
         return None;
     }
     let p = Path::new(path);
-    let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+    let ext = p
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_lowercase();
     match ext.as_str() {
         "bsp" => load_bsp(path),
         "obj" => load_obj(path),
@@ -99,9 +103,11 @@ fn load_obj(path: &str) -> Option<Mesh> {
         if line.starts_with('v') && !line.starts_with("vn") && !line.starts_with("vt") {
             let parts: Vec<&str> = line.split_whitespace().collect();
             if parts.len() >= 4 {
-                if let (Ok(x), Ok(y), Ok(z)) =
-                    (parts[1].parse::<f64>(), parts[2].parse::<f64>(), parts[3].parse::<f64>())
-                {
+                if let (Ok(x), Ok(y), Ok(z)) = (
+                    parts[1].parse::<f64>(),
+                    parts[2].parse::<f64>(),
+                    parts[3].parse::<f64>(),
+                ) {
                     verts.push(Vec3::new(x, y, z));
                 }
             }
@@ -118,7 +124,11 @@ fn load_obj(path: &str) -> Option<Mesh> {
             }
             if idxs.len() >= 3 {
                 for i in 1..idxs.len() - 1 {
-                    mesh.push(Triangle::new(verts[idxs[0]], verts[idxs[i]], verts[idxs[i + 1]]));
+                    mesh.push(Triangle::new(
+                        verts[idxs[0]],
+                        verts[idxs[i]],
+                        verts[idxs[i + 1]],
+                    ));
                 }
             }
         }

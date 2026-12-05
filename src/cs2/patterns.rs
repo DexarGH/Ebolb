@@ -91,7 +91,9 @@ mod linux {
             .read();
     /// `CRenderComponent::sceneObjectUpdaters` (`mov rax, [rdi+disp8]`).
     pub const SCENE_OBJECT_UPDATERS: PatternSpec =
-        PatternSpec::new("? ? ? 48 8B 47 ? 48 63 F6 48 8B 34").add(6).read_i8();
+        PatternSpec::new("? ? ? 48 8B 47 ? 48 63 F6 48 8B 34")
+            .add(6)
+            .read_i8();
     /// `SceneObjectUpdaterHandle_t::sceneObject` (`mov rax, [rsi+disp8]`).
     pub const SCENE_OBJECT_UPDATER: PatternSpec =
         PatternSpec::new("74 ? 48 8B 46 ? C3").add(5).read_i8();

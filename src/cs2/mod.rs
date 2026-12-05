@@ -687,8 +687,7 @@ impl Offsets {
 
     /// Current map name from `GlobalVars`, empty while the map is loading.
     pub fn current_map(&self) -> Option<String> {
-        let global_vars =
-            unsafe { crate::platform::read_ptr(self.global_vars) }?;
+        let global_vars = unsafe { crate::platform::read_ptr(self.global_vars) }?;
         let name_address = global_vars.checked_add(GLOBAL_VARS_MAP_NAME)?;
         let name = unsafe { crate::platform::read_ptr(name_address) }?;
         crate::platform::read_cstring(name, 128)

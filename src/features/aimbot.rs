@@ -65,7 +65,11 @@ pub struct AccelTuning {
 impl AccelTuning {
     /// Multiplies the limits by `scale`, keeping the history weighting as is.
     pub fn scaled(self, scale: f32) -> Self {
-        let scale = if scale.is_finite() { scale.max(0.0) } else { 1.0 };
+        let scale = if scale.is_finite() {
+            scale.max(0.0)
+        } else {
+            1.0
+        };
         Self {
             min: self.min * scale,
             max: self.max * scale,
@@ -85,16 +89,14 @@ pub fn weighted_average_component(
         return 0.0;
     }
 
-    let (sum, weight_sum) = history
-        .iter()
-        .enumerate()
-        .fold((0.0, 0.0), |(sum, weight_sum), (index, value)| {
-            let weight = 1.0 + index as f32 * 0.15;
-            (
-                sum + component(value) * weight,
-                weight_sum + weight,
-            )
-        });
+    let (sum, weight_sum) =
+        history
+            .iter()
+            .enumerate()
+            .fold((0.0, 0.0), |(sum, weight_sum), (index, value)| {
+                let weight = 1.0 + index as f32 * 0.15;
+                (sum + component(value) * weight, weight_sum + weight)
+            });
     sum / weight_sum
 }
 

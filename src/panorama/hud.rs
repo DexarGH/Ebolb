@@ -1,4 +1,4 @@
-//! Panorama HUD and ESP panels.
+//! Panorama HUD panels.
 //!
 //! The panels are created once under the game's HUD layout root. Every update is
 //! a compact JavaScript program that writes the current frame into those fixed
@@ -7,7 +7,7 @@
 
 use crate::features::Frame;
 
-/// One-shot script that creates the HUD root, the HUD panels and the ESP pool.
+/// One-shot script that creates the HUD root and its fixed panels.
 pub const CREATE_SCRIPT: &str = r##"(function(){
   var hud = $.GetContextPanel();
   var host = hud;
@@ -21,7 +21,7 @@ pub const CREATE_SCRIPT: &str = r##"(function(){
     return panel;
   };
   var root = find(host, 'VK_HUD_ROOT');
-  if (root && find(root, 'VK_ESP')) {
+  if (root && find(root, 'VK_FovCircle') && !find(root, 'VK_ESP')) {
     hud.SetAttributeString('vk_hud_ready', '1');
     return;
   }
@@ -99,74 +99,6 @@ pub const CREATE_SCRIPT: &str = r##"(function(){
   });
   fov.visible = false;
 
-  var esp = $.CreatePanel('Panel', root, 'VK_ESP', {
-    hittest: false,
-    style: 'width:100%; height:100%; position:0px 0px 0px; flow-children:none; z-index:20; overflow:noclip;'
-  });
-  if (!esp) {
-    root.DeleteAsync(0);
-    hud.SetAttributeString('vk_hud_ready', '0');
-    return;
-  }
-
-  for (var i = 0; i < 32; ++i) {
-    var row = $.CreatePanel('Panel', esp, 'vk_player_' + i, {
-      hittest: false,
-      style: 'position:0px 0px 0px; width:256px; height:256px; flow-children:down; transform-origin:50% 0%; overflow:noclip;'
-    });
-    row.visible = false;
-    $.CreatePanel('Image', row, 'VK_PlayerArrow', {
-      hittest: false,
-      src: 's2r://panorama/images/hud/reticle/playerid_arrow.vsvg',
-      textureheight: '24',
-      style: 'width:24px; height:24px; horizontal-align:center; vertical-align:top; transform:scale3d(1, -1, 1);'
-    });
-    var health = $.CreatePanel('Panel', row, 'VK_PlayerHealth', {
-      hittest: false,
-      style: 'horizontal-align:center; vertical-align:top; margin-top:1px; flow-children:right;'
-    });
-    $.CreatePanel('Image', health, 'VK_HealthIcon', {
-      hittest: false,
-      src: 's2r://panorama/images/hud/health_cross.vsvg',
-      textureheight: '24',
-      style: 'width:24px; height:24px; vertical-align:center; margin-right:5px;'
-    });
-    $.CreatePanel('Label', health, 'VK_HealthText', {
-      hittest: false,
-      text: '100',
-      style: 'font-family:Stratum2, "Arial Unicode MS"; font-size:24px; font-weight:black; color:#ffffffff; vertical-align:center; text-shadow:0px 0px 3px 3 #000000ff;'
-    });
-    var weapon = $.CreatePanel('Panel', row, 'VK_PlayerWeapon', {
-      hittest: false,
-      style: 'horizontal-align:center; vertical-align:top; margin-top:3px; flow-children:right;'
-    });
-    $.CreatePanel('Image', weapon, 'VK_WeaponIcon', {
-      hittest: false,
-      textureheight: '24',
-      style: 'width:24px; height:24px; vertical-align:center; margin-left:2.5px; margin-right:2.5px;'
-    });
-    $.CreatePanel('Label', weapon, 'VK_AmmoText', {
-      hittest: false,
-      text: '',
-      style: 'font-family:Stratum2, "Arial Unicode MS"; font-size:24px; font-weight:black; color:#ffffffff; vertical-align:center; text-shadow:0px 0px 3px 3 #000000ff;'
-    });
-    $.CreatePanel('Image', weapon, 'VK_AmmoIcon', {
-      hittest: false,
-      src: 's2r://panorama/images/hud/bullet_single.vsvg',
-      textureheight: '20',
-      style: 'width:20px; height:20px; vertical-align:center; margin-left:5px;'
-    });
-    var state = $.CreatePanel('Panel', row, 'VK_PlayerState', {
-      hittest: false,
-      style: 'horizontal-align:center; vertical-align:top; margin-top:3px; flow-children:right;'
-    });
-    $.CreatePanel('Image', state, 'VK_BlindIcon', {
-      hittest: false,
-      src: 's2r://panorama/images/hud/deathnotice/blind_kill.svg',
-      textureheight: '26',
-      style: 'width:26px; height:26px; vertical-align:center;'
-    });
-  }
   hud.SetAttributeString('vk_hud_ready', '1');
 })();"##;
 
@@ -174,8 +106,8 @@ pub const CREATE_SCRIPT: &str = r##"(function(){
 pub fn update_script(
     frame: &Frame,
     in_game: bool,
-    screen_width: u32,
-    screen_height: u32,
+    _screen_width: u32,
+    _screen_height: u32,
     debug_text: &str,
     debug_enabled: bool,
 ) -> String {
@@ -251,37 +183,6 @@ pub fn update_script(
         script.push_str("var f=root.FindChildTraverse('VK_FovCircle');if(f)f.visible=false;");
     }
 
-    script.push_str("var esp=find(root,'VK_ESP');if(!esp){hud.SetAttributeString('vk_hud_ready','0');return;}var rows=esp.Children();var i;for(i=0;i<rows.length;++i)rows[i].visible=false;");
-
-    let _ = (screen_width, screen_height);
-    let mut players = Vec::with_capacity(frame.player_boxes.len());
-    for player in &frame.player_boxes {
-        if player.width <= 0.0 || player.height <= 0.0 {
-            continue;
-        }
-        let x = player.x.clamp(-16384.0, 16384.0);
-        let y = player.y.clamp(-16384.0, 16384.0);
-        let box_width = player.width.clamp(1.0, 16384.0);
-        let box_height = player.height.clamp(1.0, 16384.0);
-        let weapon = player.weapon_id.and_then(weapon_icon).unwrap_or("");
-        let ammo = player.ammo.unwrap_or(-1);
-        let flash = player
-            .flash_seconds
-            .filter(|seconds| seconds.is_finite() && *seconds > 0.0)
-            .unwrap_or(0.0);
-        players.push(format!(
-            "[{x:.1},{y:.1},{box_width:.1},{box_height:.1},'{}','{}','{}','{}',{},{}]",
-            player.health.clamp(0, 100),
-            color(arrow_color(player.team, player.player_color)),
-            color(health_color(player.health)),
-            weapon,
-            ammo,
-            flash
-        ));
-    }
-    script.push_str("var p=[");
-    script.push_str(&players.join(","));
-    script.push_str(r##"];var err='';try{for(i=0;i<p.length&&i<rows.length;++i){var r=rows[i];var v=p[i];r.visible=true;var cx=v[0]+v[2]*0.5;var feet=v[1]+v[3];var scale=Math.max(0.4,Math.min(1.0,v[3]/150.0));r.style.position=(cx-128).toFixed(0)+'px '+feet.toFixed(0)+'px 0px';r.style.transform='scale3d('+scale.toFixed(2)+','+scale.toFixed(2)+',1)';var arrow=r.FindChildTraverse('VK_PlayerArrow');if(arrow)arrow.style.washColor=v[5];var ht=r.FindChildTraverse('VK_HealthText');if(ht){ht.text=v[4];ht.style.color=v[6];}var wp=r.FindChildTraverse('VK_PlayerWeapon');var wi=r.FindChildTraverse('VK_WeaponIcon');var at=r.FindChildTraverse('VK_AmmoText');var ai=r.FindChildTraverse('VK_AmmoIcon');if(wp&&wi){if(v[7]){wp.visible=true;wi.src='s2r://panorama/images/icons/equipment/'+v[7]+'.svg';wi.style.washColor=v[7]==='c4'?'#ffff4dff':'#ffffffff';}else{wp.visible=false;}}if(at&&ai){if(v[8]>=0){at.visible=true;at.text=String(v[8]);ai.visible=true;}else{at.visible=false;ai.visible=false;}}var blind=r.FindChildTraverse('VK_BlindIcon');if(blind){if(v[9]>1.0){blind.visible=true;var opacity=v[9]>=3.0?1.0:Math.max(0.0,Math.min(1.0,(v[9]-1.0)/2.0));blind.style.opacity=opacity.toFixed(2);}else{blind.visible=false;}}}}catch(e){err=String(e);}try{hud.SetAttributeString('vk_hud_diag',root.actuallayoutwidth+'x'+root.actuallayoutheight+';parent='+(root.GetParent()?root.GetParent().id:'?')+';visible='+root.visible+';boxes='+p.length+';err='+err);}catch(e){}"##);
     script.push_str("})();");
     script
 }
@@ -294,7 +195,7 @@ fn bombsite_icon(site: i32) -> &'static str {
     }
 }
 
-fn weapon_icon(id: u16) -> Option<&'static str> {
+pub(crate) fn weapon_icon(id: u16) -> Option<&'static str> {
     Some(match id {
         1 => "deagle",
         2 => "elite",
@@ -343,7 +244,7 @@ fn weapon_icon(id: u16) -> Option<&'static str> {
     })
 }
 
-fn arrow_color(team: u8, player_color: Option<u8>) -> [u8; 4] {
+pub(crate) fn arrow_color(team: u8, player_color: Option<u8>) -> [u8; 4] {
     let player = match player_color {
         Some(0) => Some([136, 206, 245, 255]),
         Some(1) => Some([29, 162, 132, 255]),
@@ -359,17 +260,10 @@ fn arrow_color(team: u8, player_color: Option<u8>) -> [u8; 4] {
     })
 }
 
-fn health_color(health: i32) -> [u8; 4] {
+pub(crate) fn health_color(health: i32) -> [u8; 4] {
     let fraction = health.clamp(0, 100) as f32 / 100.0;
     let color = crate::features::hsb_to_rgb(120.0 * fraction / 360.0, 0.7, 1.0, 255);
     [color.r, color.g, color.b, 255]
-}
-
-fn color(color: [u8; 4]) -> String {
-    format!(
-        "#{:02x}{:02x}{:02x}{:02x}",
-        color[0], color[1], color[2], color[3]
-    )
 }
 
 fn js_str(value: &str) -> String {
@@ -399,7 +293,7 @@ mod tests {
         let script = update_script(&Frame::default(), true, 1920, 1080, "", false);
         assert!(script.contains("root.visible=true"));
         assert!(script.contains("FindChildTraverse('VK_BombTimer')"));
-        assert!(script.contains("var p=[]"));
+        assert!(!script.contains("VK_ESP"));
     }
 
     #[test]
@@ -447,10 +341,7 @@ mod tests {
         assert!(script.contains("12.3"));
         assert!(script.contains("4.5"));
         assert!(script.contains("2.1"));
-        assert!(script.contains("42"));
-        assert!(script.contains("ak47"));
         assert!(script.contains("tick: 1"));
-        assert!(script.contains("var p=[["));
     }
 
     #[test]

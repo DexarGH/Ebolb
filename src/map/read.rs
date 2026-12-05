@@ -13,7 +13,6 @@ use glam::Vec3;
 
 use crate::build::CLIENT_MODULE;
 use crate::cs2::schema::{self, PhysicsOffsets};
-use crate::logging;
 use crate::parser::bvh::{Bvh, SurfaceMaterial, Triangle};
 use crate::pattern::{self, PatternSpec, Resolved};
 use crate::platform;
@@ -23,11 +22,10 @@ const MAX_NODES: i32 = 0x100000;
 const BODY_STRIDE: usize = 88;
 
 /// `vphys_world` global: `lea r14, [rip+disp]; mov rdi, [r14]` (scan_ptr).
-const VPHYS_WORLD: PatternSpec =
-    PatternSpec::new("4C 8D 35 ? ? ? ? 49 8B 3E E8 ? ? ? ? 48 89 C2")
-        .add(3)
-        .abs(4)
-        .get();
+const VPHYS_WORLD: PatternSpec = PatternSpec::new("4C 8D 35 ? ? ? ? 49 8B 3E E8 ? ? ? ? 48 89 C2")
+    .add(3)
+    .abs(4)
+    .get();
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -67,40 +65,17 @@ struct Tri {
 /// loaded, when a signature no longer matches, or when the schema moved.
 pub fn read_bvh() -> Option<Bvh> {
     let offsets = schema::resolve_physics_offsets();
-    let Some(client) = platform::find_module(CLIENT_MODULE) else {
-        logging::debug("bvh: libclient.so is not loaded");
-        return None;
-    };
+    let client = platform::find_module(CLIENT_MODULE)?;
     let world = match pattern::resolve(&client, &VPHYS_WORLD) {
         Ok(Resolved::Address(address)) if address != 0 => address,
-        Ok(_) => {
-            logging::debug("bvh: vphys_world global is null");
-            return None;
-        }
-        Err(error) => {
-            logging::debug(format!("bvh: vphys_world signature failed: {error}"));
-            return None;
-        }
+        _ => return None,
     };
 
     let reader = Reader::new();
-    let Some(inner) = reader.pointer(world + 0x30) else {
-        logging::debug("bvh: VPhysWorld inner is null");
-        return None;
-    };
-    let Some(bodies) = reader.pointer(inner + 0x118) else {
-        logging::debug("bvh: physics body array is null");
-        return None;
-    };
-    let body_count: i32 = match reader.read(bodies + 0x268) {
-        Some(count) => count,
-        None => {
-            logging::debug("bvh: physics body count is unreadable");
-            return None;
-        }
-    };
+    let inner = reader.pointer(world + 0x30)?;
+    let bodies = reader.pointer(inner + 0x118)?;
+    let body_count: i32 = reader.read(bodies + 0x268)?;
     if body_count <= 0 {
-        logging::debug(format!("bvh: no physics bodies yet (count {body_count})"));
         return None;
     }
 
@@ -158,9 +133,6 @@ pub fn read_bvh() -> Option<Bvh> {
     }
 
     if triangles.is_empty() {
-        logging::debug(format!(
-            "bvh: walked {body_count} physics bodies but found no mesh/hull triangles"
-        ));
         return None;
     }
 
@@ -177,10 +149,7 @@ fn process_shape(
     triangles: &mut Vec<Triangle>,
 ) {
     let interacts_as: u64 = reader.read(shape + 0x50).unwrap_or(0);
-    if interacts_as & 0xffff == 0
-        || interacts_as == 0x40000008
-        || interacts_as == 0x40000030
-    {
+    if interacts_as & 0xffff == 0 || interacts_as == 0x40000008 || interacts_as == 0x40000030 {
         return;
     }
 
@@ -203,12 +172,14 @@ fn process_mesh(
         return;
     };
     let Some(vertices) = reader.vector::<Vec3>(
-        mesh.checked_add(offsets.mesh_vertices as usize).unwrap_or(0),
+        mesh.checked_add(offsets.mesh_vertices as usize)
+            .unwrap_or(0),
     ) else {
         return;
     };
     let Some(indices) = reader.vector::<Tri>(
-        mesh.checked_add(offsets.mesh_triangles as usize).unwrap_or(0),
+        mesh.checked_add(offsets.mesh_triangles as usize)
+            .unwrap_or(0),
     ) else {
         return;
     };
@@ -250,18 +221,19 @@ fn process_hull(
     };
 
     let Some(vertices) = reader.vector::<Vec3>(
-        hull.checked_add(offsets.hull_vertices as usize).unwrap_or(0),
+        hull.checked_add(offsets.hull_vertices as usize)
+            .unwrap_or(0),
     ) else {
         return;
     };
-    let Some(edges) = reader.vector::<HalfEdge>(
-        hull.checked_add(offsets.hull_edges as usize).unwrap_or(0),
-    ) else {
+    let Some(edges) =
+        reader.vector::<HalfEdge>(hull.checked_add(offsets.hull_edges as usize).unwrap_or(0))
+    else {
         return;
     };
-    let Some(faces) = reader.vector::<u8>(
-        hull.checked_add(offsets.hull_faces as usize).unwrap_or(0),
-    ) else {
+    let Some(faces) =
+        reader.vector::<u8>(hull.checked_add(offsets.hull_faces as usize).unwrap_or(0))
+    else {
         return;
     };
 
@@ -329,9 +301,7 @@ impl Reader {
     }
 
     fn read<T: Copy>(&self, address: usize) -> Option<T> {
-        if address == 0
-            || !platform::contains_readable(&self.ranges, address, size_of::<T>())
-        {
+        if address == 0 || !platform::contains_readable(&self.ranges, address, size_of::<T>()) {
             return None;
         }
         unsafe { platform::read::<T>(address) }

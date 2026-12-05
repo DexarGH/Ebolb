@@ -512,10 +512,7 @@ mod tests {
             start: 0x1000,
             bytes: &bytes,
         }];
-        let spec = PatternSpec::new("48 8B 05 ? ? ? ? C3")
-            .add(3)
-            .abs(4)
-            .get();
+        let spec = PatternSpec::new("48 8B 05 ? ? ? ? C3").add(3).abs(4).get();
 
         let scan = scan_segments(&segments, &spec, |address| {
             (address == 0x1018).then_some(0xBEEF)

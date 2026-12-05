@@ -8,7 +8,7 @@
 
 use super::{Feature, FovCircleView, Frame, PlayerBox};
 use crate::config::Config;
-use crate::game::{Matrix, Snapshot, Vec3, w2s};
+use crate::game::{w2s, Matrix, Snapshot, Vec3};
 
 /// Approximate standing player height in world units.
 const PLAYER_HEIGHT: f32 = 72.0;

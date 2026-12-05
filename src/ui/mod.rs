@@ -1,7 +1,7 @@
 //! Runtime status and config hand-off.
 //!
-//! The settings UI now lives in Panorama ([`crate::panorama`]); this module
-//! only keeps the status snapshot and the pending-config channel used by the
+//! The settings UI now lives in the egui overlay ([`crate::overlay`]); this
+//! module keeps the status snapshot and the pending-config channel used by the
 //! runtime.
 
 use std::path::{Path, PathBuf};

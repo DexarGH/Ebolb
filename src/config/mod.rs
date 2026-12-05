@@ -152,9 +152,7 @@ impl NightModeSettings {
     fn parse(&mut self, name: &str, value: &str) -> bool {
         match name {
             "enabled" => self.enabled = parse_bool(value),
-            "brightness" => {
-                self.brightness = parse_f32(value, self.brightness).clamp(0.01, 1.0)
-            }
+            "brightness" => self.brightness = parse_f32(value, self.brightness).clamp(0.01, 1.0),
             "compensation" => {
                 self.compensation = parse_f32(value, self.compensation).clamp(-2.0, 2.0)
             }
@@ -460,7 +458,11 @@ impl AimSettings {
         );
         let _ = writeln!(output, "aimbot.bones = {}", serialize_bones(&self.bones));
         let _ = writeln!(output, "aimbot.fov_circle = {}", self.fov_circle);
-        let _ = writeln!(output, "aimbot.collision_mesh_path = {}", self.collision_mesh_path);
+        let _ = writeln!(
+            output,
+            "aimbot.collision_mesh_path = {}",
+            self.collision_mesh_path
+        );
     }
 
     fn parse(&mut self, name: &str, value: &str) -> bool {
@@ -487,9 +489,7 @@ impl AimSettings {
             "fov" => self.fov = parse_f32(value, self.fov).clamp(0.0, 180.0),
             "smooth" => self.smooth = parse_f32(value, self.smooth).clamp(0.0, 19.0),
             "inertia" => self.inertia = parse_f32(value, self.inertia).clamp(0.0, 1.0),
-            "pitch_scale" => {
-                self.pitch_scale = parse_f32(value, self.pitch_scale).clamp(0.0, 2.0)
-            }
+            "pitch_scale" => self.pitch_scale = parse_f32(value, self.pitch_scale).clamp(0.0, 2.0),
             "yaw_scale" => self.yaw_scale = parse_f32(value, self.yaw_scale).clamp(0.0, 2.0),
             "prediction_time" => {
                 self.prediction_time = parse_f32(value, self.prediction_time).clamp(0.0, 0.25)
@@ -606,7 +606,11 @@ impl TriggerbotSettings {
         );
         let _ = writeln!(output, "triggerbot.flash_check = {}", self.flash_check);
         let _ = writeln!(output, "triggerbot.scope_check = {}", self.scope_check);
-        let _ = writeln!(output, "triggerbot.velocity_check = {}", self.velocity_check);
+        let _ = writeln!(
+            output,
+            "triggerbot.velocity_check = {}",
+            self.velocity_check
+        );
         let _ = writeln!(
             output,
             "triggerbot.velocity_threshold = {}",
@@ -732,13 +736,9 @@ impl RcsSettings {
             "acceleration" => {
                 self.acceleration = parse_f32(value, self.acceleration).clamp(0.0, 2.0)
             }
-            "accel_pitch" => {
-                self.accel_pitch = parse_f32(value, self.accel_pitch).clamp(0.05, 4.0)
-            }
+            "accel_pitch" => self.accel_pitch = parse_f32(value, self.accel_pitch).clamp(0.05, 4.0),
             "accel_yaw" => self.accel_yaw = parse_f32(value, self.accel_yaw).clamp(0.05, 4.0),
-            "only_when_aimbot_inactive" => {
-                self.only_when_aimbot_inactive = parse_bool(value)
-            }
+            "only_when_aimbot_inactive" => self.only_when_aimbot_inactive = parse_bool(value),
             _ => return false,
         }
         true
@@ -1156,7 +1156,6 @@ impl ConfigStore {
             match self.config.save(path) {
                 Ok(()) => {
                     self.modified = mtime(path);
-                    crate::logging::info("menu settings saved");
                 }
                 Err(error) => {
                     crate::logging::warn(format!("cannot save menu settings: {error}"));
@@ -1185,7 +1184,6 @@ impl ConfigStore {
                 }
                 self.config = config;
                 self.modified = current;
-                crate::logging::info("config reloaded");
                 true
             }
             Err(error) => {

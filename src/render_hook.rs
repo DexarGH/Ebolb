@@ -139,7 +139,10 @@ mod tests {
             assert!(install(global));
             // The object keeps its original table; only one entry changed.
             assert_eq!(object.vtable, entries);
-            assert_ne!(*entries.add(ON_RENDER_START_INDEX), original as *const () as usize);
+            assert_ne!(
+                *entries.add(ON_RENDER_START_INDEX),
+                original as *const () as usize
+            );
 
             let hook: unsafe extern "system" fn(*mut c_void) =
                 std::mem::transmute(*entries.add(ON_RENDER_START_INDEX));

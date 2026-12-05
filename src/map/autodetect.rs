@@ -10,7 +10,10 @@ pub fn current_map_path() -> Option<PathBuf> {
     for line in maps.lines() {
         // format: address perms offset dev inode pathname
         let parts = line.split_whitespace();
-        let path = match parts.last() { Some(p) => p, None => continue };
+        let path = match parts.last() {
+            Some(p) => p,
+            None => continue,
+        };
         if path.ends_with(".bsp") || path.ends_with(".vpk") {
             let p = PathBuf::from(path);
             if p.exists() {
@@ -19,7 +22,6 @@ pub fn current_map_path() -> Option<PathBuf> {
             }
         }
     }
-    crate::logging::debug("no .bsp/.vpk found in /proc/self/maps");
     None
 }
 
@@ -40,7 +42,11 @@ pub fn game_install_from_self() -> Option<PathBuf> {
 
 fn map_name_from_cmdline() -> Option<String> {
     let raw = std::fs::read("/proc/self/cmdline").ok()?;
-    let args: Vec<String> = raw.split(|b| *b == 0).filter(|s| !s.is_empty()).map(|s| String::from_utf8_lossy(s).to_string()).collect();
+    let args: Vec<String> = raw
+        .split(|b| *b == 0)
+        .filter(|s| !s.is_empty())
+        .map(|s| String::from_utf8_lossy(s).to_string())
+        .collect();
     for i in 0..args.len() {
         if args[i] == "+map" && i + 1 < args.len() {
             return Some(args[i + 1].clone());
@@ -83,7 +89,10 @@ pub fn auto_load_mesh() -> Option<Mesh> {
                     let p = maps_dir.join(format!("{}.{}", name, ext));
                     if p.exists() {
                         if let Some(m) = load::load_mesh(p.to_str()?) {
-                            crate::logging::info(format!("loaded map from cmdline hint: {}", p.display()));
+                            crate::logging::info(format!(
+                                "loaded map from cmdline hint: {}",
+                                p.display()
+                            ));
                             return Some(m);
                         }
                     }
@@ -98,7 +107,11 @@ pub fn auto_load_mesh() -> Option<Mesh> {
             if let Ok(entries) = fs::read_dir(&maps_dir) {
                 for e in entries.flatten() {
                     let p = e.path();
-                    let ext = p.extension().and_then(|x| x.to_str()).unwrap_or("").to_lowercase();
+                    let ext = p
+                        .extension()
+                        .and_then(|x| x.to_str())
+                        .unwrap_or("")
+                        .to_lowercase();
                     if ext != "bsp" && ext != "vpk" {
                         continue;
                     }
