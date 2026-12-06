@@ -14,7 +14,7 @@
 //! Startup is always done from the injected thread: wait for the client
 //! module, resolve signatures, then hand the state to the hook.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -37,6 +37,47 @@ use crate::ui::{self, UiStatus};
 
 static STARTED: AtomicBool = AtomicBool::new(false);
 static STOP: AtomicBool = AtomicBool::new(false);
+/// Set by the menu's "Disable cheat" action. The next game-thread tick restores
+/// the game state, removes every hook and deletes the injected UI.
+static DISABLE: AtomicBool = AtomicBool::new(false);
+/// Set while the library is being unloaded. Our helper threads check it and
+/// exit, so the unload thread can wait for them before calling `dlclose`.
+static UNLOADING: AtomicBool = AtomicBool::new(false);
+static UNLOAD_SPAWNED: AtomicBool = AtomicBool::new(false);
+/// Number of our own threads still executing library code.
+static LIVE_THREADS: AtomicUsize = AtomicUsize::new(0);
+/// Number of `on_game_frame` calls currently on the stack.
+static IN_HOOK: AtomicUsize = AtomicUsize::new(0);
+
+struct LiveThread;
+
+impl LiveThread {
+    fn new() -> Self {
+        LIVE_THREADS.fetch_add(1, Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for LiveThread {
+    fn drop(&mut self) {
+        LIVE_THREADS.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+pub(crate) struct HookCall;
+
+impl HookCall {
+    pub(crate) fn new() -> Self {
+        IN_HOOK.fetch_add(1, Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for HookCall {
+    fn drop(&mut self) {
+        IN_HOOK.fetch_sub(1, Ordering::SeqCst);
+    }
+}
 
 /// State shared between the startup/polling thread and the render hook.
 /// `None` before startup completes and after shutdown, so a hook that fires
@@ -87,6 +128,8 @@ struct Shared {
     ticks: u64,
     /// One-shot: logs the first tick that ran on the game thread.
     logged_game_tick: bool,
+    /// Set after the disable cleanup ran; the tick then does nothing.
+    disable_done: bool,
     /// Panorama signatures, resolved off the game thread once both modules load.
     panorama_offsets: Option<PanoramaOffsets>,
     panorama: Option<Panorama>,
@@ -99,6 +142,12 @@ impl Shared {
     /// call game functions (see [`Game::game_thread`]); positions are read
     /// straight from memory there.
     fn tick(&mut self, game_thread: bool) {
+        if DISABLE.load(Ordering::SeqCst) {
+            if !self.disable_done && (game_thread || !self.hooked) {
+                self.disable(game_thread);
+            }
+            return;
+        }
         if let Some(config) = ui::take_pending_config() {
             self.config.replace(config);
         }
@@ -469,6 +518,64 @@ impl Shared {
         );
         ui::publish_status(status);
     }
+
+    /// Panic path: undo every game-side change, remove the renderer hooks and
+    /// schedule the library unload.
+    ///
+    /// The actual `dlclose` runs on a dedicated raw thread after every other
+    /// library thread has exited and the current hook has returned. If the
+    /// overlay used its `dlsym` interception path (unsafe to unload) the
+    /// library stays mapped but inert.
+    fn disable(&mut self, game_thread: bool) {
+        logging::info("runtime: disabling cheat");
+        // Night mode only ever ran on the game thread (see `tick`), so the
+        // restore has to happen there too. In the polling fallback nothing was
+        // written and there is nothing to undo.
+        if game_thread {
+            unsafe {
+                let game = Game {
+                    offsets: &self.offsets,
+                    game_thread,
+                    collision_bvh: None,
+                };
+                game.apply_night_mode(None, &mut self.night_mode);
+            }
+        }
+
+        triggerbot::set_fire(false);
+        self.triggerbot.reset();
+
+        crate::game::chams::update_targets(
+            &[],
+            &[],
+            crate::config::ChamsStyle::Flat,
+            &self.offsets,
+            game_thread,
+        );
+        crate::game::chams::uninstall();
+        triggerbot::uninstall();
+        render_hook::uninstall();
+
+        // Panorama calls engine/UI functions, so they are only safe on the game
+        // thread. In the polling fallback the HUD was never created.
+        if game_thread {
+            if let Some(panorama) = self.panorama.as_mut() {
+                panorama.remove();
+            }
+        }
+
+        crate::overlay::shutdown();
+        restore_termination_handlers();
+
+        let removable = hao_egui_overlay::uninstall();
+        self.disable_done = true;
+        if removable {
+            logging::info("runtime: cheat disabled; unloading library");
+            spawn_unload();
+        } else {
+            logging::warn("runtime: cheat disabled; renderer hooks cannot be removed");
+        }
+    }
 }
 
 /// Starts the runtime once. Subsequent calls are ignored.
@@ -478,21 +585,168 @@ pub fn start() {
     }
     STOP.store(false, Ordering::SeqCst);
 
-    let spawned = std::thread::Builder::new()
-        .name("ebolb".to_owned())
-        .stack_size(1 << 20)
-        .spawn(run);
-
-    if let Err(error) = spawned {
+    // Spawn with a raw pthread, not `std::thread`: the constructor runs on the
+    // game's main thread, and Rust's thread spawn registers a TLS destructor
+    // on the caller. That thread never exits, which makes `dlclose` refuse to
+    // unmap us later. A raw thread also keeps our own TLS off the game thread.
+    let mut thread: libc::pthread_t = 0;
+    let result = unsafe {
+        libc::pthread_create(
+            &mut thread,
+            std::ptr::null(),
+            runtime_thread,
+            std::ptr::null_mut(),
+        )
+    };
+    if result != 0 {
         STARTED.store(false, Ordering::SeqCst);
-        logging::error(format!("cannot spawn runtime thread: {error}"));
+        logging::error(format!("cannot spawn runtime thread ({result})"));
     }
 }
 
-/// Signals the runtime thread to stop. It is **not** joined; there is no clean
-/// unload, the game process restarts.
+extern "C" fn runtime_thread(_: *mut libc::c_void) -> *mut libc::c_void {
+    run();
+    std::ptr::null_mut()
+}
+
+/// Signals the runtime thread to stop. It is **not** joined; the unload path
+/// waits for the library's own thread counters before calling `dlclose`.
 pub fn stop() {
     STOP.store(true, Ordering::SeqCst);
+}
+
+/// Asks the runtime to remove the cheat from the game.
+///
+/// This is the menu's panic path: the next game-thread tick restores the
+/// lighting, clears chams targets, uninstalls the render/CreateMove/DrawArray
+/// hooks, deletes the Panorama panels, hides the egui overlay, removes the
+/// Vulkan hooks and then unloads the `.so`. If the overlay used its `dlsym`
+/// interception path the unload is unsafe, so the library stays mapped but
+/// inert instead.
+pub fn request_disable() {
+    DISABLE.store(true, Ordering::SeqCst);
+    logging::info("disable requested from menu");
+}
+
+pub fn is_disabled() -> bool {
+    DISABLE.load(Ordering::SeqCst)
+}
+
+/// Stops the runtime threads and spawns the thread that unloads the library.
+///
+/// The thread is a raw `pthread` on purpose: a Rust thread registers a TLS
+/// destructor for its thread info, and `dlclose` refuses to unmap a library
+/// with pending TLS destructors when the thread is terminated with `SYS_exit`.
+fn spawn_unload() {
+    if UNLOAD_SPAWNED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    UNLOADING.store(true, Ordering::SeqCst);
+    stop();
+
+    let mut thread: libc::pthread_t = 0;
+    let result = unsafe {
+        libc::pthread_create(
+            &mut thread,
+            std::ptr::null(),
+            unload_thread,
+            std::ptr::null_mut(),
+        )
+    };
+    if result != 0 {
+        logging::warn(format!(
+            "runtime: cannot spawn unload thread ({result}); library stays mapped"
+        ));
+    }
+}
+
+fn sleep_ms(milliseconds: u64) {
+    let request = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: (milliseconds * 1_000_000) as libc::c_long,
+    };
+    unsafe {
+        libc::nanosleep(&request, std::ptr::null_mut());
+    }
+}
+
+extern "C" fn unload_thread(_: *mut libc::c_void) -> *mut libc::c_void {
+    while LIVE_THREADS.load(Ordering::SeqCst) != 0
+        || IN_HOOK.load(Ordering::SeqCst) != 0
+        || hao_egui_overlay::detours_in_flight() != 0
+    {
+        sleep_ms(20);
+    }
+    // Give a detour that just decremented its counter time to return, and let
+    // the runtime thread's normal exit run its TLS destructors.
+    sleep_ms(300);
+    unload_self()
+}
+
+/// `dlclose` our own library without returning into the unmapped mapping.
+///
+/// `RTLD_NOLOAD` adds one reference (the injector's original `dlopen` holds
+/// the other), so two `dlclose` calls remove the library. They are executed
+/// from a tiny anonymous-code stub that then ends the thread with `SYS_exit`,
+/// so the CPU never fetches an instruction from the unmapped file.
+fn unload_self() -> ! {
+    let mut info: libc::Dl_info = unsafe { std::mem::zeroed() };
+    let address = unload_self as *const () as *mut libc::c_void;
+    let resolved = unsafe { libc::dladdr(address, &mut info) } != 0 && !info.dli_fname.is_null();
+    if !resolved {
+        logging::warn("runtime: cannot resolve own path; library stays mapped");
+        loop {
+            sleep_ms(1000);
+        }
+    }
+
+    let handle = unsafe { libc::dlopen(info.dli_fname, libc::RTLD_NOLOAD | libc::RTLD_NOW) };
+    if handle.is_null() {
+        logging::warn("runtime: cannot get own handle; library stays mapped");
+        loop {
+            sleep_ms(1000);
+        }
+    }
+
+    let page = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            4096,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+            -1,
+            0,
+        )
+    };
+    if page == libc::MAP_FAILED {
+        logging::warn("runtime: cannot allocate unload stub; library stays mapped");
+        loop {
+            sleep_ms(1000);
+        }
+    }
+
+    let dlclose = libc::dlclose as *const () as usize;
+    let mut code = Vec::with_capacity(64);
+    code.extend_from_slice(&[0x48, 0x83, 0xEC, 0x08]); // sub rsp, 8
+    for _ in 0..2 {
+        code.extend_from_slice(&[0x48, 0xBF]); // mov rdi, imm64
+        code.extend_from_slice(&(handle as usize as u64).to_le_bytes());
+        code.extend_from_slice(&[0x48, 0xB8]); // mov rax, imm64
+        code.extend_from_slice(&(dlclose as u64).to_le_bytes());
+        code.extend_from_slice(&[0xFF, 0xD0]); // call rax
+    }
+    code.extend_from_slice(&[0xB8, 60, 0, 0, 0]); // mov eax, SYS_exit
+    code.extend_from_slice(&[0x31, 0xFF]); // xor edi, edi
+    code.extend_from_slice(&[0x0F, 0x05]); // syscall
+    code.push(0xCC); // int3, never reached
+
+    unsafe {
+        std::ptr::copy_nonoverlapping(code.as_ptr(), page as *mut u8, code.len());
+        let _ = libc::mprotect(page, 4096, libc::PROT_READ | libc::PROT_EXEC);
+    }
+
+    let stub: extern "C" fn() -> ! = unsafe { std::mem::transmute(page) };
+    stub()
 }
 
 /// Disables core dumps for the host process.
@@ -536,13 +790,35 @@ extern "C" fn on_termination_signal(_signal: libc::c_int) {
     unsafe { libc::_exit(0) }
 }
 
+/// Previous handlers, restored before the library is unloaded so the kernel
+/// never calls back into unmapped code.
+static OLD_SIGNALS: Mutex<Vec<(libc::c_int, libc::sighandler_t)>> = Mutex::new(Vec::new());
+
 fn install_termination_handlers() {
+    let mut saved = OLD_SIGNALS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    saved.clear();
     for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGQUIT, libc::SIGHUP] {
-        unsafe {
+        let previous = unsafe {
             libc::signal(
                 signal,
                 on_termination_signal as *const () as libc::sighandler_t,
-            );
+            )
+        };
+        if previous != libc::SIG_ERR {
+            saved.push((signal, previous));
+        }
+    }
+}
+
+fn restore_termination_handlers() {
+    let mut saved = OLD_SIGNALS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    for (signal, previous) in saved.drain(..) {
+        unsafe {
+            libc::signal(signal, previous);
         }
     }
 }
@@ -560,8 +836,12 @@ fn spawn_exit_watchdog() {
     let spawned = std::thread::Builder::new()
         .name("ebolb-exit".to_owned())
         .spawn(|| {
+            let _live = LiveThread::new();
             let mut window_gone_since: Option<Instant> = None;
             loop {
+                if UNLOADING.load(Ordering::SeqCst) {
+                    break;
+                }
                 if WINDOW_WATCH_READY.load(Ordering::SeqCst) {
                     // SDL is refreshed from the game thread so the watchdog can
                     // never block in SDL while the game tears down.
@@ -603,10 +883,14 @@ fn spawn_swapchain_watchdog() {
     let spawned = std::thread::Builder::new()
         .name("ebolb-sc-exit".to_owned())
         .spawn(|| {
+            let _live = LiveThread::new();
             let mut swapchain_seen = false;
             let mut gone_since: Option<Instant> = None;
             let mut grace: Option<Duration> = None;
             loop {
+                if UNLOADING.load(Ordering::SeqCst) {
+                    break;
+                }
                 if WINDOW_WATCH_READY.load(Ordering::SeqCst) {
                     match hao_egui_overlay::swapchain_alive() {
                         Some(true) => {
@@ -653,6 +937,7 @@ fn spawn_swapchain_watchdog() {
 /// rendered frame so the Panorama HUD/ESP follow the game instead of a fixed
 /// timer; the polling fallback still uses [`build::TICK_HZ`].
 pub fn on_game_frame() {
+    let _hook = HookCall::new();
     crate::ingame_ui::refresh_window_state();
     let Ok(mut guard) = SHARED.try_lock() else {
         return;
@@ -755,6 +1040,7 @@ fn shutdown(message: &str) {
 }
 
 fn run() {
+    let _live = LiveThread::new();
     disable_core_dumps();
     logging::init();
     install_termination_handlers();
@@ -768,10 +1054,14 @@ fn run() {
     ));
 
     let Some(client) = wait_for_module(build::CLIENT_MODULE, Duration::from_secs(120)) else {
-        logging::error(format!(
-            "{} not found after 120s; giving up",
-            build::CLIENT_MODULE
-        ));
+        if stopping() {
+            logging::info("runtime stopped before the client module was found");
+        } else {
+            logging::error(format!(
+                "{} not found after 120s; giving up",
+                build::CLIENT_MODULE
+            ));
+        }
         return;
     };
     logging::info(format!(
@@ -988,6 +1278,7 @@ fn run() {
         hook_installed_at: Instant::now(),
         ticks: 0,
         logged_game_tick: false,
+        disable_done: false,
         panorama_offsets: None,
         panorama: None,
     };
@@ -1045,7 +1336,7 @@ fn run() {
 
         // Install the game-thread hook, or re-install it when the
         // `CViewRender` instance changed (new map / reconnect).
-        if last_hook_attempt.elapsed() >= Duration::from_secs(2) {
+        if !is_disabled() && last_hook_attempt.elapsed() >= Duration::from_secs(2) {
             if let Some(instance) = render_hook::instance(offsets.view_render) {
                 if instance != hook_instance && unsafe { render_hook::install(offsets.view_render) }
                 {
@@ -1090,7 +1381,7 @@ fn run() {
         // `libpanorama.so` may load after `libclient.so`; retry until both are
         // mapped. Resolution walks module segments, so keep it off the game
         // thread.
-        if last_panorama_check.elapsed() >= Duration::from_secs(2) {
+        if !is_disabled() && last_panorama_check.elapsed() >= Duration::from_secs(2) {
             last_panorama_check = Instant::now();
             let mut resolved = None;
             with_shared(|shared| {

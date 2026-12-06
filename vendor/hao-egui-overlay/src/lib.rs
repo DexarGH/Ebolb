@@ -150,6 +150,43 @@ pub fn init() {
     vk_backend::install();
 }
 
+/// Remove the renderer hooks so the host can unload this library.
+///
+/// Only the attach-time Vulkan path is safe to unload: the load-time `dlsym`
+/// path returns detour pointers to the game, which would dangle. Returns
+/// `false` in that case, and the caller must keep the library mapped.
+pub fn uninstall() -> bool {
+    #[cfg(all(feature = "vulkan", feature = "hooking"))]
+    {
+        if hook::installed() {
+            tracing::warn!("hao-egui-overlay: dlsym path in use; refusing to unload");
+            return false;
+        }
+        if vk_backend::attach::is_active() {
+            // Drop the draw callback first so no frame can run while the
+            // hooks are being restored.
+            *BRIDGE.lock().unwrap() = None;
+            input::uninstall();
+            vk_backend::attach::uninstall();
+            return true;
+        }
+    }
+    tracing::warn!("hao-egui-overlay: no removable hook path; refusing to unload");
+    false
+}
+
+/// Number of renderer detours currently executing.
+pub fn detours_in_flight() -> usize {
+    #[cfg(all(feature = "vulkan", feature = "hooking"))]
+    {
+        vk_backend::attach::in_flight()
+    }
+    #[cfg(not(all(feature = "vulkan", feature = "hooking")))]
+    {
+        0
+    }
+}
+
 pub(crate) fn get_draw() -> Option<Arc<DrawFn>> {
     let guard = BRIDGE.lock().unwrap();
     let bridge = guard.as_ref()?;

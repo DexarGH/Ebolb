@@ -38,6 +38,23 @@ const FAIL_ATTRIBUTE: &CStr = c"vk_menu_failed";
 const HUD_READY_ATTRIBUTE: &CStr = c"vk_hud_ready";
 const HUD_DIAG_ATTRIBUTE: &CStr = c"vk_hud_diag";
 
+/// Deletes every panel this cheat created. Runs against both the HUD and the
+/// main-menu context so it works no matter which one is alive.
+const REMOVE_SCRIPT: &str = r##"(function(){
+  var find=function(p,n){if(!p)return null;var v=p.FindChildTraverse(n);if(!v&&p.FindChildInLayoutFile)v=p.FindChildInLayoutFile(n);return v;};
+  var ids=['VK_HUD_ROOT','VK_MENU_ROOT'];
+  var ctx=$.GetContextPanel();
+  var hosts=[ctx, ctx&&ctx.GetParent?ctx.GetParent():null];
+  for(var i=0;i<hosts.length;i++){
+    var host=hosts[i];
+    if(!host)continue;
+    for(var j=0;j<ids.length;j++){
+      var el=find(host,ids[j]);
+      if(el)el.DeleteAsync(0);
+    }
+  }
+})();"##;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum MenuSlot {
     Hud,
@@ -285,6 +302,30 @@ impl Panorama {
         }
         let _ = engine;
         true
+    }
+
+    /// Deletes the injected HUD and menu roots from the game UI.
+    ///
+    /// Called from the disable path. The bridge keeps no panel handles of its
+    /// own, so the script finds the roots by id under both contexts.
+    pub fn remove(&mut self) {
+        let Some(engine) = self.engine() else {
+            return;
+        };
+        if !self.ensure_symbols(engine) {
+            return;
+        }
+        let mut ran = false;
+        for panel in [self.hud_panel(), self.main_menu()].into_iter().flatten() {
+            self.run_script(engine, panel, REMOVE_SCRIPT);
+            ran = true;
+        }
+        if ran {
+            logging::info("panorama: removed injected panels");
+        }
+        self.hud_menu_ready = false;
+        self.main_menu_ready = false;
+        self.hud_was_ready = false;
     }
 
     /// Returns the latest HUD layout diagnostic emitted by the update script.

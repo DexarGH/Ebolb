@@ -27,6 +27,12 @@ pub(crate) unsafe fn real_dlsym(handle: *mut c_void, symbol: *const c_char) -> *
     }
 }
 
+/// Whether the load-time `dlsym` hook path was used. That path hands detour
+/// pointers to the game, so the library cannot be unloaded safely.
+pub(crate) fn installed() -> bool {
+    INSTALLED.load(Ordering::SeqCst)
+}
+
 pub(crate) fn install() {
     if INSTALLED.swap(true, Ordering::SeqCst) {
         return;

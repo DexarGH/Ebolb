@@ -16,6 +16,31 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+/// Menu language.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum UiLanguage {
+    #[default]
+    English,
+    Russian,
+}
+
+impl UiLanguage {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::English => "en",
+            Self::Russian => "ru",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "en" | "english" | "eng" => Some(Self::English),
+            "ru" | "russian" | "rus" => Some(Self::Russian),
+            _ => None,
+        }
+    }
+}
+
 /// Chams colour selection.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ChamsColorMode {
@@ -917,6 +942,10 @@ pub struct Config {
     /// ImGui display size.
     pub screen_width: u32,
     pub screen_height: u32,
+    /// Language used by the egui menu.
+    pub ui_language: UiLanguage,
+    /// Scale of the egui menu (`0.75..=1.5`).
+    pub ui_scale: f32,
     pub chams: ChamsSettings,
     pub night_mode: NightModeSettings,
     pub world_dump: WorldDumpSettings,
@@ -941,6 +970,8 @@ impl Default for Config {
             debug_enabled: false,
             screen_width: 1920,
             screen_height: 1080,
+            ui_language: UiLanguage::English,
+            ui_scale: 1.0,
             chams: ChamsSettings::default(),
             night_mode: NightModeSettings::default(),
             world_dump: WorldDumpSettings::default(),
@@ -989,6 +1020,8 @@ impl Config {
         let _ = writeln!(output, "debug.enabled = {}", self.debug_enabled);
         let _ = writeln!(output, "esp.screen_width = {}", self.screen_width);
         let _ = writeln!(output, "esp.screen_height = {}", self.screen_height);
+        let _ = writeln!(output, "ui.language = {}", self.ui_language.as_str());
+        let _ = writeln!(output, "ui.scale = {:.2}", self.ui_scale);
         let _ = writeln!(output, "aimbot.enabled = {}", self.aimbot_enabled);
         self.aimbot.serialize_into(&mut output);
         self.triggerbot.serialize_into(&mut output);
@@ -1092,6 +1125,16 @@ impl Config {
                         config.screen_height = height.max(1);
                     }
                 }
+                "ui.language" => {
+                    if let Some(language) = UiLanguage::parse(value) {
+                        config.ui_language = language;
+                    }
+                }
+                "ui.scale" => {
+                    if let Ok(scale) = value.parse::<f32>() {
+                        config.ui_scale = scale.clamp(0.75, 1.5);
+                    }
+                }
                 "aimbot.enabled" => config.aimbot_enabled = parse_bool(value),
                 _ => {
                     if let Some(name) = key.strip_prefix("aimbot.") {
@@ -1163,6 +1206,16 @@ impl Config {
             "esp.screen_height" => {
                 if let Ok(height) = value.parse::<u32>() {
                     self.screen_height = height.max(1);
+                }
+            }
+            "ui.language" => {
+                if let Some(language) = UiLanguage::parse(value) {
+                    self.ui_language = language;
+                }
+            }
+            "ui.scale" => {
+                if let Ok(scale) = value.parse::<f32>() {
+                    self.ui_scale = scale.clamp(0.75, 1.5);
                 }
             }
             "aimbot.enabled" => self.aimbot_enabled = parse_bool(value),
@@ -1383,6 +1436,8 @@ mod tests {
             debug_enabled: true,
             screen_width: 2560,
             screen_height: 1440,
+            ui_language: UiLanguage::Russian,
+            ui_scale: 1.25,
             aimbot_enabled: true,
             aimbot: AimSettings {
                 enable_override: true,

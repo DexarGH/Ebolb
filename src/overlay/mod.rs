@@ -7,6 +7,7 @@
 //! runtime keeps owning persistence and the feature tick.
 
 mod esp;
+mod i18n;
 mod input;
 mod menu;
 mod weapons;
@@ -156,6 +157,7 @@ pub fn publish_frame(
     if !state.menu_open {
         state.config = config.clone();
     }
+    hao_egui_overlay::set_scale(config.ui_scale);
     state.frame = frame.clone();
     state.in_game = in_game;
     state.debug_text = debug_text.to_owned();
@@ -182,6 +184,23 @@ pub fn toggle_menu() {
     let open = state.menu_open;
     drop(guard);
     input::maintain(open);
+}
+
+/// Hides the overlay and releases the menu input grab.
+///
+/// Used by the panic/unload path: after this the draw callback is never run,
+/// so no menu or ESP is rendered and the swapchain stays untouched.
+pub fn shutdown() {
+    hao_egui_overlay::set_backdrop_enabled(false);
+    hao_egui_overlay::set_visible(false);
+    if let Ok(mut guard) = STATE.lock() {
+        if let Some(state) = guard.as_mut() {
+            state.menu_open = false;
+            state.menu_anim = 0.0;
+        }
+    }
+    input::maintain(false);
+    logging::info("egui overlay: hidden");
 }
 
 /// Samples Insert and keeps the pointer grab / relative-mouse mode in sync.
@@ -222,11 +241,13 @@ fn draw(ctx: &egui::Context) {
     menu::configure(ctx);
 
     let mut submitted = None;
+    let mut disable = false;
     {
         let Ok(mut guard) = STATE.lock() else {
             return;
         };
         let state = guard.get_or_insert_with(State::new);
+        hao_egui_overlay::set_scale(state.config.ui_scale);
 
         esp::draw(ctx, &state.frame, &state.config);
 
@@ -256,6 +277,10 @@ fn draw(ctx: &egui::Context) {
                 state.menu_open = false;
                 input::maintain(false);
             }
+            if action.disable {
+                disable = true;
+                state.menu_open = false;
+            }
             if action.changed {
                 submitted = Some(state.config.clone());
             }
@@ -264,5 +289,9 @@ fn draw(ctx: &egui::Context) {
 
     if let Some(config) = submitted {
         ui::submit_config(&config);
+    }
+    if disable {
+        crate::runtime::request_disable();
+        shutdown();
     }
 }

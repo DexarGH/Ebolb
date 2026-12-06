@@ -40,6 +40,8 @@ type GetCurrentSequence = unsafe extern "C" fn(usize) -> i32;
 type GetCUserCmd = unsafe extern "C" fn(usize, i32) -> usize;
 
 static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+/// Vtable slot that `install` patched, kept so `uninstall` can restore it.
+static ENTRY: AtomicUsize = AtomicUsize::new(0);
 static GET_CURRENT_SEQUENCE: AtomicUsize = AtomicUsize::new(0);
 static GET_CUSER_CMD: AtomicUsize = AtomicUsize::new(0);
 static CONTROLLER_GLOBAL: AtomicUsize = AtomicUsize::new(0);
@@ -140,6 +142,7 @@ pub unsafe fn install(input: InputOffsets, controller_global: usize) -> bool {
     if original == replacement {
         // Another call already patched this table; the original pointer and
         // helper addresses are still in the atomics from that install.
+        ENTRY.store(entry, Ordering::SeqCst);
         INSTALLED.store(true, Ordering::SeqCst);
         return true;
     }
@@ -158,11 +161,44 @@ pub unsafe fn install(input: InputOffsets, controller_global: usize) -> bool {
     );
 
     ORIGINAL.store(original, Ordering::SeqCst);
+    ENTRY.store(entry, Ordering::SeqCst);
     GET_CURRENT_SEQUENCE.store(get_sequence, Ordering::SeqCst);
     GET_CUSER_CMD.store(get_cmd, Ordering::SeqCst);
     CONTROLLER_GLOBAL.store(controller_global, Ordering::SeqCst);
     INSTALLED.store(true, Ordering::SeqCst);
     true
+}
+
+/// Restores the `CreateMove` vtable slot. `ORIGINAL` is left intact because a
+/// hook that is already running still calls through it.
+pub fn uninstall() {
+    if !INSTALLED.swap(false, Ordering::SeqCst) {
+        return;
+    }
+    FIRE.store(false, Ordering::SeqCst);
+    let entry = ENTRY.swap(0, Ordering::SeqCst);
+    let original = ORIGINAL.load(Ordering::SeqCst);
+    if entry == 0 || original == 0 {
+        return;
+    }
+    if !unsafe {
+        platform::protect(
+            entry,
+            std::mem::size_of::<usize>(),
+            platform::Protection::ReadWrite,
+        )
+    } {
+        return;
+    }
+    unsafe { std::ptr::write(entry as *mut usize, original) };
+    let _ = unsafe {
+        platform::protect(
+            entry,
+            std::mem::size_of::<usize>(),
+            platform::Protection::ReadOnly,
+        )
+    };
+    crate::logging::info(format!("triggerbot: restored CreateMove entry {entry:#x}"));
 }
 
 fn vtable_index(vtable: usize, function: usize) -> Option<usize> {
@@ -180,6 +216,7 @@ fn vtable_index(vtable: usize, function: usize) -> Option<usize> {
 }
 
 unsafe extern "C" fn create_move_hook(this: *mut c_void, slot: i32, active: bool) -> bool {
+    let _hook = crate::runtime::HookCall::new();
     let original = ORIGINAL.load(Ordering::SeqCst);
     if original == 0 {
         return false;

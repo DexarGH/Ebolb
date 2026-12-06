@@ -28,6 +28,8 @@ const VTABLE_ENTRIES: usize = 16;
 type OnRenderStart = unsafe extern "system" fn(*mut c_void);
 
 static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+/// Vtable slot that `install` patched, kept so `uninstall` can restore it.
+static ENTRY: AtomicUsize = AtomicUsize::new(0);
 
 /// Reads the current `CViewRender*` from the resolved global variable.
 pub fn instance(view_render_address: usize) -> Option<usize> {
@@ -70,6 +72,7 @@ pub unsafe fn install(view_render_address: usize) -> bool {
     let replacement = on_render_start as *mut c_void as usize;
     if original == replacement {
         // A new `CViewRender` instance reuses the table we already patched.
+        ENTRY.store(entry as usize, Ordering::SeqCst);
         return true;
     }
 
@@ -88,10 +91,42 @@ pub unsafe fn install(view_render_address: usize) -> bool {
     );
 
     ORIGINAL.store(original, Ordering::SeqCst);
+    ENTRY.store(entry as usize, Ordering::SeqCst);
     true
 }
 
+/// Restores the `OnRenderStart` vtable slot. `ORIGINAL` stays valid because a
+/// hook that is already in flight still calls through it.
+pub fn uninstall() {
+    let entry = ENTRY.swap(0, Ordering::SeqCst);
+    let original = ORIGINAL.load(Ordering::SeqCst);
+    if entry == 0 || original == 0 {
+        return;
+    }
+    if !unsafe {
+        platform::protect(
+            entry,
+            std::mem::size_of::<usize>(),
+            platform::Protection::ReadWrite,
+        )
+    } {
+        return;
+    }
+    unsafe { std::ptr::write(entry as *mut usize, original) };
+    let _ = unsafe {
+        platform::protect(
+            entry,
+            std::mem::size_of::<usize>(),
+            platform::Protection::ReadOnly,
+        )
+    };
+    crate::logging::info(format!(
+        "render hook: restored OnRenderStart entry {entry:#x}"
+    ));
+}
+
 unsafe extern "system" fn on_render_start(this: *mut c_void) {
+    let _hook = crate::runtime::HookCall::new();
     // Run the original first, like upstream: the game refreshes scene objects
     // and glow state inside this call, so applying chams afterwards keeps the
     // model attributes from being overwritten between frames.

@@ -33,6 +33,59 @@ static REAL_CREATE_SWAPCHAIN: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_
 static REAL_DESTROY_SWAPCHAIN: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 static REAL_ACQUIRE: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 
+/// Set once the attach-time inline hooks are live. Only this path can be
+/// removed again: the load-time `dlsym` path hands out detour pointers that
+/// the game may keep, so it must never be unloaded.
+static ATTACH_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Number of detours currently executing. The unload path waits for this to
+/// hit zero before restoring the patched bytes.
+static INFLIGHT: AtomicUsize = AtomicUsize::new(0);
+
+/// Owned hook handles, kept so [`uninstall`] can restore the original bytes.
+/// The `hooking` arena is leaked (the trampolines stay mapped) but the
+/// functions themselves are no longer patched.
+struct HookSlot(hooking::Hook<'static>);
+// The hook data is immutable after creation; the arena is process-global.
+unsafe impl Send for HookSlot {}
+static HOOKS: Mutex<Vec<HookSlot>> = Mutex::new(Vec::new());
+
+pub(crate) fn is_active() -> bool {
+    ATTACH_ACTIVE.load(Ordering::Acquire)
+}
+
+pub(crate) fn in_flight() -> usize {
+    INFLIGHT.load(Ordering::Acquire)
+}
+
+/// Restore the patched Vulkan functions. Safe to call from the render thread
+/// while no detour is running (the caller waits for [`in_flight`]).
+pub(crate) fn uninstall() {
+    ATTACH_ACTIVE.store(false, Ordering::Release);
+    let mut hooks = HOOKS.lock().unwrap();
+    for mut slot in hooks.drain(..) {
+        // SAFETY: the target functions were patched by this hook and nothing
+        // else patched them in between; the game is still running.
+        unsafe {
+            let _ = slot.0.remove_hook();
+        }
+    }
+}
+
+struct InFlight;
+
+impl InFlight {
+    fn new() -> Self {
+        INFLIGHT.fetch_add(1, Ordering::AcqRel);
+        Self
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        INFLIGHT.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// The swapchain currently backing [`STATE`]. The game may create the new
 /// swapchain before destroying the old one; without this check the destroy hook
 /// would tear down the freshly-created overlay.
@@ -104,6 +157,7 @@ pub(crate) fn try_init() -> bool {
             install_hooks(own);
         }
     }
+    ATTACH_ACTIVE.store(true, Ordering::Release);
     tracing::info!("hao-egui-overlay: Vulkan already loaded — inline attach hooks installed");
     true
 }
@@ -236,8 +290,9 @@ unsafe fn hook(label: &str, addr: *mut u8, detour: *mut u8) -> Option<*mut c_voi
                 return None;
             }
             let original = h.original_function().as_ptr();
-            // Keep the trampoline + relocated original alive for the process.
-            std::mem::forget(h);
+            // Keep the hook handle (and its trampoline) alive so `uninstall`
+            // can restore the target bytes.
+            HOOKS.lock().unwrap().push(HookSlot(h));
             Some(original)
         }
         Err(e) => {
@@ -298,6 +353,7 @@ unsafe extern "C" fn attach_create_swapchain(
     allocator: *const vk::AllocationCallbacks,
     swapchain: *mut vk::SwapchainKHR,
 ) -> vk::Result {
+    let _inflight = InFlight::new();
     let original: vk::PFN_vkCreateSwapchainKHR =
         std::mem::transmute(REAL_CREATE_SWAPCHAIN.load(Ordering::Acquire));
     // The backdrop pass copies the presented image into our own texture, so
@@ -362,6 +418,7 @@ unsafe extern "C" fn attach_destroy_swapchain(
     swapchain: vk::SwapchainKHR,
     allocator: *const vk::AllocationCallbacks,
 ) {
+    let _inflight = InFlight::new();
     let original: vk::PFN_vkDestroySwapchainKHR =
         std::mem::transmute(REAL_DESTROY_SWAPCHAIN.load(Ordering::Acquire));
     let raw = swapchain.as_raw();
@@ -385,6 +442,7 @@ unsafe extern "C" fn attach_present(
     queue: vk::Queue,
     present_info: *const vk::PresentInfoKHR,
 ) -> vk::Result {
+    let _inflight = InFlight::new();
     let original: vk::PFN_vkQueuePresentKHR =
         std::mem::transmute(REAL_PRESENT.load(Ordering::Acquire));
 
@@ -446,6 +504,7 @@ unsafe extern "C" fn attach_acquire(
     fence: vk::Fence,
     image_index: *mut u32,
 ) -> vk::Result {
+    let _inflight = InFlight::new();
     let original: vk::PFN_vkAcquireNextImageKHR =
         std::mem::transmute(REAL_ACQUIRE.load(Ordering::Acquire));
     if DEVICE_MAP.lock().unwrap().is_none() {

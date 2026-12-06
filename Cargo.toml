@@ -22,3 +22,9 @@ lto = true
 codegen-units = 1
 panic = "abort"
 strip = true
+
+[patch.crates-io]
+# Vendored only to drop `ThreadData`'s `Drop`: its `thread_local!` registers a
+# TLS destructor on the render thread, which makes `dlclose` refuse to unmap
+# the cheat after "Disable cheat". See `vendor/parking_lot_core`.
+parking_lot_core = { path = "vendor/parking_lot_core" }

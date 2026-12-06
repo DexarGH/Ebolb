@@ -232,6 +232,8 @@ static ORIGINAL_DRAW: AtomicUsize = AtomicUsize::new(0);
 static ORIGINAL_ANIMATABLE: AtomicUsize = AtomicUsize::new(0);
 static INSTALLED: AtomicBool = AtomicBool::new(false);
 static INSTALL_LOCK: Mutex<()> = Mutex::new(());
+/// `(vtable entry, original function)` for every slot `install` patched.
+static PATCHED: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
 static DRAW_HOOK_CALLED: AtomicBool = AtomicBool::new(false);
 static ANIMATABLE_HOOK_CALLED: AtomicBool = AtomicBool::new(false);
 static TARGETS_LOGGED: AtomicBool = AtomicBool::new(false);
@@ -316,6 +318,10 @@ pub fn install() -> bool {
             } else {
                 ORIGINAL_DRAW.store(original, Ordering::Release);
             }
+            PATCHED
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .push((entry, original));
             patched += 1;
             logging::info(format!(
                 "chams: patched {} vtable entry {entry:#x} (slot {slot}) func={original:#x}",
@@ -333,6 +339,28 @@ pub fn install() -> bool {
         "chams: DrawArray hooked at {draw_array:#x}, {patched} vtable entry(s)"
     ));
     true
+}
+
+/// Restores every vtable slot `install` patched and stops the hooks from
+/// drawing. The original pointers stay in the atomics on purpose: a hook that
+/// is already in flight still needs them.
+pub fn uninstall() {
+    let _guard = INSTALL_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let mut patched = PATCHED.lock().unwrap_or_else(|error| error.into_inner());
+    for (entry, original) in patched.drain(..) {
+        if original != 0 && patch_vtable_entry(entry, original) {
+            logging::info(format!("chams: restored vtable entry {entry:#x}"));
+        }
+    }
+    drop(patched);
+    INSTALLED.store(false, Ordering::Release);
+    if let Some(state) = STATE.get() {
+        if let Ok(mut targets) = state.targets.lock() {
+            *targets = Targets::default();
+        }
+    }
 }
 
 pub fn update_targets(
@@ -1201,6 +1229,7 @@ unsafe extern "C" fn draw_array_hook(
     draw_context: *mut c_void,
     frame_stats: *mut c_void,
 ) {
+    let _hook = crate::runtime::HookCall::new();
     if !DRAW_HOOK_CALLED.swap(true, Ordering::Relaxed) {
         logging::info(format!(
             "chams: draw hook fired mesh_array={:#x} count={count}",

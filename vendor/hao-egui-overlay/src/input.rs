@@ -276,6 +276,19 @@ type Sdl3EventFilter = unsafe extern "C" fn(*mut libc::c_void, *mut SdlEventHead
 type Sdl2EventFilter = unsafe extern "C" fn(*mut libc::c_void, *mut SdlEventHeader) -> libc::c_int;
 type Sdl3AddEventWatch = unsafe extern "C" fn(Sdl3EventFilter, *mut libc::c_void) -> bool;
 type Sdl2AddEventWatch = unsafe extern "C" fn(Sdl2EventFilter, *mut libc::c_void);
+type Sdl3DelEventWatch = unsafe extern "C" fn(Sdl3EventFilter, *mut libc::c_void);
+type Sdl2DelEventWatch = unsafe extern "C" fn(Sdl2EventFilter, *mut libc::c_void);
+
+/// The SDL event watch registered by [`Sdl::get`], with the matching remover.
+///
+/// SDL keeps the callback pointer in its global event-watch list, so it must
+/// be removed before the library is unloaded; otherwise SDL's event pump
+/// jumps into unmapped code on the next event.
+#[derive(Clone, Copy)]
+enum EventWatch {
+    Sdl3(Sdl3DelEventWatch),
+    Sdl2(Sdl2DelEventWatch),
+}
 
 #[repr(C)]
 struct SdlEventHeader {
@@ -360,6 +373,7 @@ struct Sdl {
     get_mod_state: Option<SdlGetModState>,
     get_mouse_focus: Option<SdlGetMouseFocus>,
     get_window_size: Option<SdlGetWindowSize>,
+    watch: Option<EventWatch>,
 }
 
 unsafe impl Send for Sdl {}
@@ -385,21 +399,40 @@ impl Sdl {
                     let mouse_focus = libc::dlsym(lib, c"SDL_GetMouseFocus".as_ptr() as _);
                     let window_size = libc::dlsym(lib, c"SDL_GetWindowSize".as_ptr() as _);
                     let add_watch = libc::dlsym(lib, c"SDL_AddEventWatch".as_ptr() as _);
+                    let del_watch = if is_sdl3 {
+                        let remove = libc::dlsym(lib, c"SDL_RemoveEventWatch".as_ptr() as _);
+                        if remove.is_null() {
+                            libc::dlsym(lib, c"SDL_DelEventWatch".as_ptr() as _)
+                        } else {
+                            remove
+                        }
+                    } else {
+                        libc::dlsym(lib, c"SDL_DelEventWatch".as_ptr() as _)
+                    };
                     tracing::info!("hao-egui-overlay: SDL input ready");
                     let mouse_state = if is_sdl3 {
                         MouseState::Sdl3(std::mem::transmute(mouse))
                     } else {
                         MouseState::Sdl2(std::mem::transmute(mouse))
                     };
-                    if !add_watch.is_null() {
+                    let mut watch = None;
+                    if !add_watch.is_null() && !del_watch.is_null() {
                         if is_sdl3 {
                             let add: Sdl3AddEventWatch = std::mem::transmute(add_watch);
                             let _ = add(watch_sdl3, std::ptr::null_mut());
+                            watch = Some(EventWatch::Sdl3(std::mem::transmute(del_watch)));
                         } else {
                             let add: Sdl2AddEventWatch = std::mem::transmute(add_watch);
                             add(watch_sdl2, std::ptr::null_mut());
+                            watch = Some(EventWatch::Sdl2(std::mem::transmute(del_watch)));
                         }
                         tracing::info!("hao-egui-overlay: SDL wheel watch registered");
+                    } else if !add_watch.is_null() {
+                        // Without a remover the callback would dangle after
+                        // unload, so leave wheel scrolling on the X11 path.
+                        tracing::warn!(
+                            "hao-egui-overlay: SDL has no event-watch remover; wheel watch skipped"
+                        );
                     }
                     return Some(Sdl {
                         get_keyboard_state: std::mem::transmute(kb),
@@ -410,6 +443,7 @@ impl Sdl {
                             .then(|| std::mem::transmute(mouse_focus)),
                         get_window_size: (!window_size.is_null())
                             .then(|| std::mem::transmute(window_size)),
+                        watch,
                     });
                 }
             }
@@ -456,6 +490,23 @@ impl Sdl {
             !state.is_null() && *state.add(scancode as usize) != 0
         }
     }
+}
+
+/// Remove the SDL event watch so SDL cannot call into an unloaded library.
+pub(crate) fn uninstall() {
+    let Some(Some(sdl)) = SDL.get() else {
+        return;
+    };
+    let Some(watch) = sdl.watch else {
+        return;
+    };
+    unsafe {
+        match watch {
+            EventWatch::Sdl3(del) => del(watch_sdl3, std::ptr::null_mut()),
+            EventWatch::Sdl2(del) => del(watch_sdl2, std::ptr::null_mut()),
+        }
+    }
+    tracing::info!("hao-egui-overlay: SDL wheel watch removed");
 }
 
 fn gather_sdl(
@@ -732,5 +783,69 @@ mod tests {
     #[test]
     fn sdl_key_table_matches_x11_count() {
         assert_eq!(SDL_KEYS.len(), KEY_COUNT);
+    }
+
+    #[test]
+    fn sdl_watch_is_removed() {
+        type InitSubSystem = unsafe extern "C" fn(u32) -> bool;
+        type PushEvent = unsafe extern "C" fn(*mut libc::c_void) -> bool;
+
+        unsafe {
+            // Skip on hosts without SDL3 instead of failing the suite.
+            let lib = libc::dlopen(c"libSDL3.so.0".as_ptr(), libc::RTLD_NOW);
+            if lib.is_null() {
+                return;
+            }
+            let init = libc::dlsym(lib, c"SDL_InitSubSystem".as_ptr());
+            let push = libc::dlsym(lib, c"SDL_PushEvent".as_ptr());
+            if init.is_null() || push.is_null() {
+                libc::dlclose(lib);
+                return;
+            }
+            let init: InitSubSystem = std::mem::transmute(init);
+            let push: PushEvent = std::mem::transmute(push);
+            if !init(0x4000) {
+                libc::dlclose(lib);
+                return;
+            }
+
+            let Some(sdl) = Sdl::get() else {
+                libc::dlclose(lib);
+                return;
+            };
+            assert!(
+                sdl.watch.is_some(),
+                "SDL3 must expose SDL_RemoveEventWatch"
+            );
+
+            let mut event = Sdl3MouseWheelEvent {
+                event_type: SDL_EVENT_MOUSE_WHEEL,
+                _reserved: 0,
+                _timestamp: 0,
+                _window_id: 0,
+                _which: 0,
+                x: 1.0,
+                y: 2.0,
+                _direction: 0,
+                _mouse_x: 0.0,
+                _mouse_y: 0.0,
+                _integer_x: 0,
+                _integer_y: 0,
+            };
+            let event_ptr = &mut event as *mut Sdl3MouseWheelEvent as *mut libc::c_void;
+            let _ = take_wheel();
+            let _ = push(event_ptr);
+            // Some headless setups drop pushed events; only assert removal
+            // when the watch demonstrably saw the first one.
+            if take_wheel() != (1.0, 2.0) {
+                libc::dlclose(lib);
+                return;
+            }
+
+            uninstall();
+            let _ = push(event_ptr);
+            assert_eq!(take_wheel(), (0.0, 0.0));
+            libc::dlclose(lib);
+        }
     }
 }

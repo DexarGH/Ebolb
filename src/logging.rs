@@ -114,7 +114,11 @@ pub fn log(level: Level, message: impl AsRef<str>) {
     }
 
     if cfg!(debug_assertions) {
-        eprint!("{line}");
+        // Avoid `eprint!`: stdio's output capture uses a thread-local with a
+        // destructor, which would block `dlclose` on a long-lived game thread.
+        unsafe {
+            libc::write(2, line.as_ptr() as *const libc::c_void, line.len());
+        }
     }
 }
 

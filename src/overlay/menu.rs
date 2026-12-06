@@ -15,8 +15,10 @@ use egui::{
 
 use egui::ecolor::Hsva;
 
-use crate::config::{AimHotkey, ChamsColorMode, Config};
+use crate::config::{AimHotkey, ChamsColorMode, Config, UiLanguage};
 use crate::ingame_ui::PhysicalInput;
+
+use super::i18n::{self, tr, tr_owned};
 
 const KEY_MODES: &[(&str, &str)] = &[("hold", "Hold"), ("toggle", "Toggle")];
 const ARROW_COLOR_MODES: &[(&str, &str)] = &[("player", "Player"), ("custom", "Custom")];
@@ -61,6 +63,7 @@ const TABS_WIDTH: f32 = 210.0;
 pub struct Action {
     pub changed: bool,
     pub close: bool,
+    pub disable: bool,
     drag: Vec2,
 }
 
@@ -264,6 +267,8 @@ pub fn show(
     anim: f32,
     pos: &mut Option<Pos2>,
 ) -> Action {
+    i18n::set_language(config.ui_language);
+
     if config.esp_arrow_color_mode != crate::config::ArrowColorMode::Custom {
         ctx.data_mut(|data| {
             data.remove::<bool>(egui::Id::unique("vk_color_popup"));
@@ -274,6 +279,7 @@ pub fn show(
     let mut action = Action {
         changed: false,
         close: false,
+        disable: false,
         drag: Vec2::ZERO,
     };
     let progress = smoothstep(anim);
@@ -324,7 +330,257 @@ pub fn show(
         *pos = Some(new_pos);
     }
 
+    settings_window(ctx, config, &mut action, open);
+
     action
+}
+
+fn settings_id() -> egui::Id {
+    egui::Id::unique("vk_settings_open")
+}
+
+/// Gear button in the header. Clicking it toggles the separate settings window.
+fn gear_button(ui: &mut Ui, open: bool) {
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(34.0), Sense::click());
+    let hover = ui
+        .ctx()
+        .animate_bool_with_time(response.id, response.hovered(), 0.12);
+    let shown = ui
+        .ctx()
+        .data(|data| data.get_temp::<bool>(settings_id()).unwrap_or(false));
+    let fill = if shown {
+        ACCENT_BG
+    } else if hover > 0.5 {
+        Color32::from_rgba_premultiplied(45, 58, 68, 220)
+    } else {
+        Color32::from_rgba_premultiplied(30, 38, 46, 200)
+    };
+    let border = if shown || hover > 0.5 { ACCENT } else { BORDER };
+    ui.painter().rect(
+        rect,
+        CornerRadius::from(2.0),
+        fill,
+        Stroke::new(1.0, border),
+        StrokeKind::Inside,
+    );
+
+    let color = if shown { PRIMARY } else { TEXT };
+    let center = rect.center();
+    let outer = 9.0;
+    ui.painter()
+        .circle_stroke(center, outer * 0.55, Stroke::new(1.5, color));
+    for tooth in 0..8 {
+        let angle = tooth as f32 * std::f32::consts::TAU / 8.0;
+        let dir = vec2(angle.cos(), angle.sin());
+        ui.painter().line_segment(
+            [center + dir * (outer * 0.72), center + dir * outer],
+            Stroke::new(2.4, color),
+        );
+    }
+
+    if open && response.clicked() {
+        let shown = !shown;
+        ui.ctx()
+            .data_mut(|data| data.insert_temp(settings_id(), shown));
+    }
+    if response.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+}
+
+/// The separate settings window opened by the header gear.
+fn settings_window(ctx: &egui::Context, config: &mut Config, action: &mut Action, open: bool) {
+    let id = settings_id();
+    let armed_id = id.with("armed");
+    let mut shown = ctx.data(|data| data.get_temp::<bool>(id).unwrap_or(false));
+    if !open {
+        if shown {
+            ctx.data_mut(|data| data.insert_temp(id, false));
+        }
+        ctx.data_mut(|data| data.insert_temp(armed_id, false));
+        return;
+    }
+    if !shown {
+        ctx.data_mut(|data| data.insert_temp(armed_id, false));
+        return;
+    }
+
+    let viewport = ctx.input(|input| input.viewport_rect());
+    let default_pos = pos2(
+        (viewport.right() - 344.0 - 24.0).max(viewport.left() + 24.0),
+        viewport.top() + 24.0,
+    );
+    let pos_id = id.with("pos");
+    let pos = ctx
+        .data(|data| data.get_temp::<Pos2>(pos_id))
+        .unwrap_or(default_pos);
+
+    let frame = Frame::default()
+        .fill(PANEL)
+        .stroke(Stroke::new(1.0, BORDER))
+        .corner_radius(CornerRadius::from(2.0))
+        .inner_margin(Margin::symmetric(16, 12))
+        .shadow(Shadow {
+            offset: [0, 8],
+            blur: 18,
+            spread: 0,
+            color: Color32::from_black_alpha(150),
+        });
+
+    let response = egui::Window::new(tr("Settings"))
+        .id(id.with("window"))
+        .order(Order::Tooltip)
+        .open(&mut shown)
+        .title_bar(true)
+        .collapsible(false)
+        .resizable(false)
+        .default_pos(default_pos)
+        .current_pos(pos)
+        .frame(frame)
+        .show(ctx, |ui| {
+            ui.set_width(312.0);
+
+            ui.label(
+                RichText::new(tr("Language"))
+                    .font(medium_font(14.0))
+                    .color(TEXT),
+            );
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if language_button(ui, config.ui_language == UiLanguage::English, tr("English")) {
+                    config_set(config, "ui.language", "en", action);
+                }
+                if language_button(ui, config.ui_language == UiLanguage::Russian, tr("Russian")) {
+                    config_set(config, "ui.language", "ru", action);
+                }
+            });
+
+            ui.add_space(10.0);
+            separator(ui);
+            ui.add_space(10.0);
+
+            ui.label(
+                RichText::new(tr("Menu scale"))
+                    .font(medium_font(14.0))
+                    .color(TEXT),
+            );
+            ui.add_space(4.0);
+            let mut scale = config.ui_scale;
+            let slider = egui::Slider::new(&mut scale, 0.75..=1.5)
+                .step_by(0.05)
+                .fixed_decimals(2)
+                .suffix("x");
+            if ui.add_sized([ui.available_width(), 24.0], slider).changed() {
+                config_set(config, "ui.scale", format!("{scale:.2}"), action);
+            }
+
+            ui.add_space(10.0);
+            separator(ui);
+            ui.add_space(10.0);
+
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(tr("Version"))
+                        .font(body_font(13.0))
+                        .color(MUTED),
+                );
+                ui.label(
+                    RichText::new(crate::build::VERSION)
+                        .font(medium_font(13.0))
+                        .color(ACCENT),
+                );
+            });
+
+            ui.add_space(10.0);
+            separator(ui);
+            ui.add_space(10.0);
+
+            let armed = ctx.data(|data| data.get_temp::<bool>(armed_id).unwrap_or(false));
+            if !armed {
+                let button = egui::Button::new(
+                    RichText::new(tr("Disable cheat"))
+                        .font(medium_font(13.0))
+                        .color(Color32::from_rgb(255, 138, 138)),
+                )
+                .fill(Color32::from_rgb(58, 22, 26))
+                .stroke(Stroke::new(1.0, Color32::from_rgb(120, 48, 54)));
+                if ui.add_sized([ui.available_width(), 30.0], button).clicked() {
+                    ctx.data_mut(|data| data.insert_temp(armed_id, true));
+                }
+            } else {
+                ui.label(
+                    RichText::new(tr("This removes the menu, HUD and hooks."))
+                        .font(body_font(11.0))
+                        .color(MUTED),
+                );
+                ui.add_space(6.0);
+                let confirm = egui::Button::new(
+                    RichText::new(tr("Click again to confirm"))
+                        .font(medium_font(13.0))
+                        .color(Color32::WHITE),
+                )
+                .fill(Color32::from_rgb(150, 40, 45))
+                .stroke(Stroke::new(1.0, Color32::from_rgb(220, 90, 96)));
+                if ui
+                    .add_sized([ui.available_width(), 30.0], confirm)
+                    .clicked()
+                {
+                    action.disable = true;
+                }
+                ui.add_space(4.0);
+                if ui
+                    .add_sized(
+                        [ui.available_width(), 26.0],
+                        egui::Button::new(
+                            RichText::new(tr("Cancel"))
+                                .font(body_font(12.0))
+                                .color(MUTED),
+                        )
+                        .fill(Color32::TRANSPARENT)
+                        .stroke(Stroke::new(1.0, BORDER)),
+                    )
+                    .clicked()
+                {
+                    ctx.data_mut(|data| data.insert_temp(armed_id, false));
+                }
+            }
+        });
+
+    if let Some(inner) = response {
+        ctx.data_mut(|data| data.insert_temp(pos_id, inner.response.rect.min));
+    }
+    if !shown {
+        ctx.data_mut(|data| data.insert_temp(id, false));
+    }
+}
+
+fn language_button(ui: &mut Ui, selected: bool, label: &str) -> bool {
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(148.0, 28.0), Sense::click());
+    let hover = ui
+        .ctx()
+        .animate_bool_with_time(response.id, response.hovered(), 0.12);
+    let fill = if selected {
+        ACCENT_BG
+    } else if hover > 0.5 {
+        Color32::from_rgba_premultiplied(45, 58, 68, 220)
+    } else {
+        Color32::from_white_alpha(6)
+    };
+    ui.painter().rect(
+        rect,
+        CornerRadius::from(2.0),
+        fill,
+        Stroke::new(1.0, if selected { ACCENT } else { BORDER }),
+        StrokeKind::Inside,
+    );
+    ui.painter().text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        label,
+        body_font(13.0),
+        if selected { PRIMARY } else { TEXT },
+    );
+    response.clicked()
 }
 
 fn smoothstep(t: f32) -> f32 {
@@ -475,6 +731,10 @@ fn header(ui: &mut Ui, action: &mut Action, open: bool) {
                             .extra_letter_spacing(1.8)
                             .color(MUTED),
                     );
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.add_space(18.0);
+                    gear_button(ui, open);
                 });
             });
         },
@@ -672,7 +932,7 @@ fn tabs_column(ui: &mut Ui, tabs: &[Tab], active: &mut usize, open: bool) {
         ui.vertical(|ui| {
             ui.set_width(178.0);
             ui.label(
-                RichText::new("SECTIONS")
+                RichText::new(tr("SECTIONS"))
                     .font(body_font(10.0))
                     .extra_letter_spacing(1.5)
                     .color(MUTED),
@@ -686,7 +946,13 @@ fn tabs_column(ui: &mut Ui, tabs: &[Tab], active: &mut usize, open: bool) {
     });
 }
 
-fn tab_button(ui: &mut Ui, label: &str, active: bool, open: bool, mut activate: impl FnMut()) {
+fn tab_button(
+    ui: &mut Ui,
+    label: &'static str,
+    active: bool,
+    open: bool,
+    mut activate: impl FnMut(),
+) {
     let (rect, response) =
         ui.allocate_exact_size(Vec2::new(ui.available_width(), 44.0), Sense::click());
     let hover = ui
@@ -714,7 +980,7 @@ fn tab_button(ui: &mut Ui, label: &str, active: bool, open: bool, mut activate: 
     ui.painter().text(
         pos2(rect.left() + 18.0, rect.center().y),
         Align2::LEFT_CENTER,
-        label.to_uppercase(),
+        tr(label).to_uppercase(),
         head_font(15.0),
         color,
     );
@@ -743,7 +1009,7 @@ fn content_column(
                     ui.multiply_opacity(progress);
                     ui.add_space((1.0 - progress) * 10.0);
                     ui.label(
-                        RichText::new(tab.label.to_uppercase())
+                        RichText::new(tr(tab.label).to_uppercase())
                             .font(head_font(30.0))
                             .extra_letter_spacing(1.0)
                             .color(PRIMARY),
@@ -770,14 +1036,14 @@ fn module_card(ui: &mut Ui, module: &Module, config: &mut Config, action: &mut A
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
                     ui.label(
-                        RichText::new(module.name.to_uppercase())
+                        RichText::new(tr(module.name).to_uppercase())
                             .font(medium_font(16.0))
                             .extra_letter_spacing(0.6)
                             .color(TEXT),
                     );
                     ui.add_space(2.0);
                     ui.label(
-                        RichText::new(module.desc)
+                        RichText::new(tr(module.desc))
                             .font(body_font(11.0))
                             .color(MUTED),
                     );
@@ -862,7 +1128,7 @@ fn setting_row(
     ui.painter().text(
         pos2(rect.left() + 4.0 + 2.0 * hover, rect.center().y),
         Align2::LEFT_CENTER,
-        label,
+        tr(label),
         body_font(14.0),
         TEXT,
     );
@@ -1186,7 +1452,7 @@ fn choice_value(
     ui.painter().text(
         pos2(rect.right() - 22.0, rect.center().y),
         Align2::RIGHT_CENTER,
-        current,
+        tr_owned(current),
         body_font(13.0),
         TEXT,
     );
@@ -1234,7 +1500,7 @@ fn choice_value(
                 ui.painter().text(
                     item.center(),
                     Align2::CENTER_CENTER,
-                    *label,
+                    tr(*label),
                     body_font(13.0),
                     if selected { ACCENT } else { TEXT },
                 );
@@ -1381,10 +1647,11 @@ fn keybind_value(
     );
 
     let label = if capturing {
-        "Press a key...".to_owned()
+        tr("Press a key...").to_owned()
     } else {
         AimHotkey::parse(value)
             .map(AimHotkey::label)
+            .map(|label| tr_owned(&label))
             .unwrap_or_else(|| value.to_owned())
     };
     ui.painter().text(
