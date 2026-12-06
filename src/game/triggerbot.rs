@@ -20,7 +20,7 @@ use crate::config::TriggerbotSettings;
 use crate::cs2::input::InputOffsets;
 use crate::cs2::{patterns, schema::AimOffsets};
 use crate::features::aimbot::angles_to_fov;
-use crate::game::{add, Game, Snapshot, Vec2, Vec3};
+use crate::game::{add, Game, Snapshot, Vec2, Vec3, MAX_HEALTH};
 use crate::pattern::{self, Resolved};
 use crate::platform;
 
@@ -466,7 +466,7 @@ impl Game<'_> {
         let Some(life) = self.read_field::<u8>(target, self.offsets.life_state) else {
             return false;
         };
-        if !(1..=100).contains(&health) || life != 0 || !(2..=3).contains(&team) {
+        if !(1..=MAX_HEALTH).contains(&health) || life != 0 || !(2..=3).contains(&team) {
             return false;
         }
         settings.target_friendlies || team != local_team

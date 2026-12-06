@@ -24,6 +24,13 @@ use crate::{logging, platform};
 
 pub type Matrix = [[f32; 4]; 4];
 
+/// Upper bound for a "sane" pawn health value. Public servers (and health
+/// boosts) routinely push a player well past the vanilla 100 HP, so the old
+/// `1..=100` filter dropped every such player as if it were not a pawn. Source
+/// keeps health in a 16-bit range, so anything above this is a stale/garbage
+/// read rather than a real player.
+pub const MAX_HEALTH: i32 = 65_535;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Vec3 {
     pub x: f32,
@@ -889,7 +896,7 @@ impl<'offsets> Game<'offsets> {
                 let team = platform::read::<u8>(entity + self.offsets.team as usize);
                 let life = platform::read::<u8>(entity + self.offsets.life_state as usize);
                 if let (Some(health), Some(team), Some(life)) = (health, team, life) {
-                    if (1..=100).contains(&health) && life == 0 && (2..=3).contains(&team) {
+                    if (1..=MAX_HEALTH).contains(&health) && life == 0 && (2..=3).contains(&team) {
                         player_like += 1;
                     }
                     if samples.len() < 6 {
@@ -970,7 +977,7 @@ impl<'offsets> Game<'offsets> {
                 };
 
                 // Heuristic player filter: alive, on T/CT, with sane health.
-                if !(1..=100).contains(&health) || life_state != 0 || !(2..=3).contains(&team) {
+                if !(1..=MAX_HEALTH).contains(&health) || life_state != 0 || !(2..=3).contains(&team) {
                     continue;
                 }
 
