@@ -4,15 +4,21 @@
 //! The injected script only draws; commands travel back through the `vk_cmd`
 //! attribute on the host panel, which the game thread polls.
 
-use crate::config::{Config, GlowSettings};
+use crate::config::Config;
 
 const KEY_MODES: &[(&str, &str)] = &[("hold", "Hold"), ("toggle", "Toggle")];
 const TARGETING_MODES: &[(&str, &str)] = &[("fov", "FOV"), ("distance", "Distance")];
 const COLOR_MODES: &[(&str, &str)] = &[
-    ("player_or_team", "Player / Team"),
+    ("player", "Player"),
     ("team", "Team"),
-    ("health", "Health"),
-    ("enemy_ally", "Enemy / Ally"),
+    ("custom", "Custom"),
+    ("visibility", "Visible / Invisible"),
+];
+const CHAMS_STYLES: &[(&str, &str)] = &[
+    ("flat", "Flat"),
+    ("metallic", "Metallic"),
+    ("glow", "Glow"),
+    ("texture", "Texture"),
 ];
 const HOTKEYS: &[(&str, &str)] = &[
     ("none", "None"),
@@ -450,7 +456,7 @@ fn menu_data(config: &Config) -> String {
         module_js(
             "bomb_timer",
             "Bomb Timer",
-            "Обратный отсчёт до взрыва",
+            "Bomb explosion countdown",
             "bomb_timer.enabled",
             config.bomb_timer_enabled,
             vec![flag_js(
@@ -462,49 +468,36 @@ fn menu_data(config: &Config) -> String {
         module_js(
             "plant_alert",
             "Plant Alert",
-            "Таймер постановки бомбы",
+            "Bomb plant timer",
             "bomb_plant_alert.enabled",
             config.bomb_plant_alert_enabled,
             Vec::new(),
         ),
     ];
-    tabs.push(tab_js("bomb", "Бомба", bomb));
+    tabs.push(tab_js("bomb", "Bomb", bomb));
 
     let esp = vec![
         module_js(
             "esp",
             "Player ESP",
-            "Метка и здоровье игроков",
+            "Player boxes and health",
             "esp.enabled",
             config.esp_enabled,
             Vec::new(),
         ),
-        glow_module(
-            "model_glow",
-            "Model Glow",
-            "Подсветка моделей игроков",
-            "glow.model",
-            &config.model_glow,
-        ),
-        glow_module(
-            "outline_glow",
-            "Outline Glow",
-            "Контур игроков через стены",
-            "glow.outline",
-            &config.outline_glow,
-        ),
+        chams_module(config),
     ];
     tabs.push(tab_js("esp", "ESP", esp));
 
     let world = vec![module_js(
         "night_mode",
         "Night Mode",
-        "Ночное небо, солнце, туман и источники света карты",
+        "Night sky, sun, fog and map lights",
         "night_mode.enabled",
         config.night_mode.enabled,
         vec![
             number_js(
-                "Яркость",
+                "Brightness",
                 "night_mode.brightness",
                 config.night_mode.brightness,
                 0.01,
@@ -514,7 +507,7 @@ fn menu_data(config: &Config) -> String {
                 "",
             ),
             number_js(
-                "Компенсация",
+                "Compensation",
                 "night_mode.compensation",
                 config.night_mode.compensation,
                 -2.0,
@@ -524,18 +517,18 @@ fn menu_data(config: &Config) -> String {
                 "",
             ),
             flag_js(
-                "Post-processing (экспозиция)",
+                "Post-processing (exposure)",
                 "night_mode.post_processing",
                 config.night_mode.post_processing,
             ),
-            flag_js("Ночное небо", "night_mode.sky", config.night_mode.sky),
+            flag_js("Night sky", "night_mode.sky", config.night_mode.sky),
             flag_js(
-                "Приглушить источники света",
+                "Dim map lights",
                 "night_mode.lights",
                 config.night_mode.lights,
             ),
             flag_js(
-                "Приглушить освещение мира",
+                "Dim world lighting",
                 "night_mode.world_light",
                 config.night_mode.world_light,
             ),
@@ -547,7 +540,7 @@ fn menu_data(config: &Config) -> String {
         module_js(
             "fov_circle",
             "FOV Circle",
-            "Круг FOV аимбота на экране",
+            "Aimbot FOV circle",
             "aimbot.fov_circle",
             config.aimbot.fov_circle,
             Vec::new(),
@@ -555,7 +548,7 @@ fn menu_data(config: &Config) -> String {
         module_js(
             "debug",
             "Debug",
-            "Отладочная информация на экране",
+            "On-screen debug info",
             "debug.enabled",
             config.debug_enabled,
             Vec::new(),
@@ -566,7 +559,7 @@ fn menu_data(config: &Config) -> String {
     let aimbot = module_js(
         "aimbot",
         "Aimbot",
-        "Автонаведение по прямой записи углов",
+        "Aim by writing view angles directly",
         "aimbot.enabled",
         config.aimbot_enabled,
         vec![
@@ -679,7 +672,7 @@ fn menu_data(config: &Config) -> String {
     let triggerbot = module_js(
         "triggerbot",
         "Triggerbot",
-        "Стрельба по цели под прицелом",
+        "Shoot the target under the crosshair",
         "triggerbot.enabled",
         config.triggerbot.enabled,
         vec![
@@ -756,7 +749,7 @@ fn menu_data(config: &Config) -> String {
     let rcs = module_js(
         "rcs",
         "RCS",
-        "Компенсация отдачи записью углов",
+        "Recoil compensation by writing view angles",
         "rcs.enabled",
         config.rcs.enabled,
         vec![
@@ -904,80 +897,6 @@ fn number_js(
     )
 }
 
-fn glow_module(
-    id: &str,
-    name: &str,
-    description: &str,
-    prefix: &str,
-    settings: &GlowSettings,
-) -> String {
-    let mut rows = Vec::new();
-    rows.push(flag_js(
-        "Только враги",
-        &format!("{prefix}.only_enemies"),
-        settings.only_enemies,
-    ));
-    rows.push(choice_js(
-        "Режим цвета",
-        &format!("{prefix}.player_color_mode"),
-        settings.color_mode.as_str(),
-        COLOR_MODES,
-    ));
-    for (label, key, value) in [
-        (
-            "Свой цвет: синий",
-            "player_blue_hue",
-            settings.player_blue_hue,
-        ),
-        (
-            "Свой цвет: зелёный",
-            "player_green_hue",
-            settings.player_green_hue,
-        ),
-        (
-            "Свой цвет: жёлтый",
-            "player_yellow_hue",
-            settings.player_yellow_hue,
-        ),
-        (
-            "Свой цвет: оранжевый",
-            "player_orange_hue",
-            settings.player_orange_hue,
-        ),
-        (
-            "Свой цвет: фиолетовый",
-            "player_purple_hue",
-            settings.player_purple_hue,
-        ),
-        ("T (террористы)", "team_t_hue", settings.team_t_hue),
-        ("CT (спецназ)", "team_ct_hue", settings.team_ct_hue),
-        ("Ниже 50 HP", "low_health_hue", settings.low_health_hue),
-        ("Выше 50 HP", "high_health_hue", settings.high_health_hue),
-        ("Свой", "ally_hue", settings.ally_hue),
-        ("Враг", "enemy_hue", settings.enemy_hue),
-    ] {
-        rows.push(number_js(
-            label,
-            &format!("{prefix}.{key}"),
-            value as f32,
-            0.0,
-            359.0,
-            1.0,
-            0,
-            "°",
-        ));
-    }
-
-    module_js(
-        id,
-        name,
-        description,
-        &format!("{prefix}.enabled"),
-        settings.enabled,
-        rows,
-    )
-}
-
 fn number(value: f32) -> String {
     if value.is_finite() {
         format!("{value}")
@@ -1003,6 +922,38 @@ fn js_str(value: &str) -> String {
     output
 }
 
+fn chams_module(config: &Config) -> String {
+    let settings = &config.chams;
+    module_js(
+        "chams",
+        "Chams",
+        "Player model tint and outline through walls",
+        "chams.enabled",
+        settings.enabled,
+        vec![
+            flag_js("Only enemies", "chams.only_enemies", settings.only_enemies),
+            flag_js("Visible model", "chams.visible", settings.visible),
+            flag_js(
+                "Invisible (through walls)",
+                "chams.invisible",
+                settings.invisible,
+            ),
+            choice_js(
+                "Color mode",
+                "chams.color_mode",
+                settings.color_mode.as_str(),
+                COLOR_MODES,
+            ),
+            choice_js(
+                "Style",
+                "chams.style",
+                settings.style.as_str(),
+                CHAMS_STYLES,
+            ),
+        ],
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1010,7 +961,7 @@ mod tests {
     #[test]
     fn script_contains_every_tab_and_escapes_quotes() {
         let script = create_script(&Config::default(), "Hud");
-        for tab in ["Бомба", "ESP", "World", "HUD", "Combat"] {
+        for tab in ["Bomb", "ESP", "World", "HUD", "Combat"] {
             assert!(script.contains(tab), "missing tab {tab}");
         }
         assert!(script.contains("VK_MENU_ROOT"));

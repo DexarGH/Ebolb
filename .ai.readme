@@ -38,11 +38,12 @@ src/cs2/schema.rs   runtime schema reader; resolves aimbot and night-mode offset
 src/cs2/input.rs    RTTI lookup of the live CCSGOInput (m_angViewAngles)
 src/game/mod.rs     Game<'offsets>, entity list/handles, players, bomb, C4
 src/game/aimbot.rs  internal aimbot: target selection + direct angle write
+src/game/chams.rs   DrawArray vtable hook + native chams material creation
 src/game/w2s.rs     clip_space + world_to_screen (pure math)
 src/features/aimbot.rs  angle math ported from deadlocked (pure, tested)
-src/config/mod.rs   Config, GlowSettings, GlowColorMode, ConfigStore
+src/config/mod.rs   Config, ChamsSettings, ChamsStyle, ChamsColorMode, ConfigStore
 src/features/mod.rs Frame + Feature trait + default_features()
-src/features/glow.rs ModelGlow/OutlineGlow decision + color layer
+src/features/chams.rs Chams decision + colour layer (visible/invisible passes)
 src/features/night_mode.rs NightMode: publishes exposure values in Frame
 src/hooks.rs        VmtHook (copy table; hook/install/uninstall)
 src/panorama/       Panorama HUD/ESP/menu; RunScript bridge + panel attributes
@@ -180,53 +181,80 @@ counts matches and resolves the first. `SpecScan { matches, resolved, error }`.
 - Entry point is suppressed for this binary; keep that guard if the binary is
   renamed (it also checks `EBOLB_DIAG`).
 
-## Glow (ModelGlow / OutlineGlow)
+## Chams (native material hook)
 
-Ported from upstream `Features/Visuals/ModelGlow` + `OutlineGlow`:
+Merged from the upstream `Features/Visuals/ModelGlow` + `OutlineGlow` into one
+feature, `Chams`, with one settings block, one style selector and two
+independent passes:
 
-- `GlowSettings` per pass: enabled, players, only_enemies, color_mode, T/CT/
-  low-health/high-health/ally/enemy hues (defaults match upstream).
-- Color modes: `player_or_team`, `team`, `health`, `enemy_ally`.
-  `player_or_team` reads `CCSPlayerController::m_iCompTeammateColor` through the
-  pawn's controller handle (indices 0..4) and falls back to the team hue when
-  the index is missing or the optional signatures do not resolve.
-- HSB→RGB ported 1:1 from `Utils/ColorUtils.h` (6 hue segments).
-- Model: saturation 1.0, alpha 255, fallback white.
-  Outline: saturation 0.5, alpha 102, fallback (191,191,191,102).
+- `ChamsSettings`: enabled, players, only_enemies, visible, invisible, style,
+  color_mode, competitive player palette (`0..5`), T/CT colours, one custom
+  colour, and separate visible/through-wall colours. All colours are RGB.
+- Disabled by default; `visible` is on and `invisible` (through walls) is off.
+- Styles: `flat`, `metallic`, `glow`, `texture`. `style` is parsed as
+  `flat|float`, `metallic|metalic|metal`, `glow|glowing`, and
+  `texture|textured|glass`.
+- Colour modes: `player` (competitive colour via
+  `CCSPlayerController::m_iCompTeammateColor`, falling back to team, no colour
+  pickers), `team`, `custom`, `visibility`.
+- Visible pass uses alpha 255; through-wall pass uses alpha 102. `player`,
+  `team` and `custom` use one RGB for both passes; `visibility` has a visible
+  colour and a through-wall colour.
 - Filters: not local, health > 0, team 2/3, and `only_enemies` treats an
   unknown enemy relation as enemy (`value_or(true)` upstream).
-- `health_hue` mirrors `healthFraction` (1..100) and the low/high direction.
-- Player entities now carry `entity` (address) and `is_enemy`;
-  `Snapshot` carries `local_team`.
+- Player entities carry `entity` (address) and `is_enemy`; `Snapshot` carries
+  `local_team`.
 
-**Two different game effects, like upstream.**
+`src/features/chams.rs` only decides which players get which final RGBA in each
+pass. `runtime::Shared` turns `Frame.chams` into `(entity, colour)` lists and
+calls `game::chams::update_targets` every tick. That module resolves the entity
+handle (`entity + 0x10` -> identity, `identity + IDENTITY_HANDLE`) and keeps
+two `HashMap<u32, [u8; 4]>` maps keyed by the full `CBaseHandle`.
 
-- **Outline** (`Game::apply_outline_glow`) writes the player's `CGlowProperty`
-  (`ENTITY_GLOW = 0xd68` from the client schema dump): `m_iGlowType = 3`,
-  `m_glowColorOverride`, `m_fGlowColor`, `m_bGlowing = 1`. This is a glow shell
-  around the model — the upstream `OutlineGlow`.
-- **Model** (`Game::apply_model_glow`) does what the upstream `ModelGlow` does and
-  what the game does for spawn protection: it sets the scene-object attributes
-  `SpawnInvulnerability = 1` and `InvulnerabilityColor = <rgba>` (murmur2 hashes
-  `0x244EC9B0` / `0xB2CAF4DF`) through the scanned
-  `SetSceneObjectAttributeFloat4` (Linux ABI: the four floats arrive as two
-  `double`s, see `pack_attribute`). Clearing writes `SpawnInvulnerability = 0`.
+**What the hook patches.** `game::chams::install` scans `libscenesystem.so`
+for `SCENE_DRAW_ARRAY`, finds the pointer to `DrawArray` in the module image,
+and validates the surrounding Itanium vtable: `offset-to-top == 0`, RTTI
+pointer at `vtable - 8`, and a typeinfo name containing
+`CAggregateSceneObjectDesc`. In the current build this is the
+`CAggregateSceneObjectDesc` vtable at `0xa1fd40`, with `DrawArray` in slot
+index `1` at `0xa1fd48`. The older `CAggregateSceneObject` vtable is a
+different vtable and does not contain `DrawArray`. The slot is checked rather
+than hard-coded so a layout shift does not patch unrelated data.
 
-`C_BaseEntity::m_pRenderComponent`, `SceneObjectUpdaterHandle_t::sceneObject`
-and `CSceneObject::attributes` come from the corresponding upstream patterns. The
-vector offset inside `CRenderComponent` is *not* trustworthy from the upstream
-pattern (it is read as one byte at the start of a wildcard run), so
-`Game::scene_layout` discovers it once by walking `0..0x80` in steps of 8 and
-validating the whole chain (vector pointer/size/capacity, handle, scene object,
-non-null readable attribute list). The validated layout is cached in
-`SCENE_LAYOUT`; nothing is called until one candidate passes.
+**What the hook does.** `DrawArray(descriptor, render_context, mesh_array,
+count, ...)` walks `mesh_array` as `count` records of stride `0x70`:
 
-`runtime::Shared` calls both every tick and keeps one `applied` list per pass,
-so turning a feature off clears its own effect. `Frame.model_glow` /
-`outline_glow` hold `GlowTarget { entity, team, color, style }` with final RGBA.
+- `+0x18`: `sceneAnimatable`; the hook scans its owner-handle slots
+  `+0x98..+0xE0` in 8-byte steps and matches the low `u32` against the target
+  maps.
+- `+0x20`: original material pointer.
+- `+0x40`: RGBA mesh colour used by the materials' `F_PAINT_VERTEX_COLORS`.
 
-Only players are supported. Weapons, bombs, grenades, defuse kits and hostages
-need entity-class classification, which is not ported.
+For matched meshes it backs up material/colour, applies the through-wall
+material and colour and calls the original, then applies the visible material
+and colour and calls the original again, then restores the backup. If only one
+pass is enabled it calls the original once. A `try_lock` failure or any invalid
+read falls back to the original draw.
+
+**Materials.** `create_materials` uses
+`VMaterialSystem2_001` from `libmaterialsystem2.so` (vfunc 28 returns a
+resource binding; the material is its first pointer) and `LoadKV3` from
+`libtier0.so` (export
+`_Z7LoadKV3P10KeyValues3P10CUtlStringPKcRK7KV3ID_tS4_j`, fallback base +
+`0x206ac0`). KV3 objects live at offset `+0x100` in a `0x200`-byte aligned
+buffer. The KV3 ID uses `"generic"` first, then the material name. Styles are
+built once at install; `texture` keeps the original visible material and uses
+a flat through-wall material. The flat pair is required; other styles fall
+back to flat if their KV3 material fails.
+
+Limitations: the vtable patch is global, so it affects every
+`CAggregateSceneObjectDesc::DrawArray` call, but the hook only rewrites meshes
+whose owner handle matches a chams target. Only players are supported; weapons,
+bombs, grenades, defuse kits and hostages need entity-class classification,
+which is not ported. Native material creation and the vtable patch are not yet
+verified in-game.
+
+`glow.*` config keys are no longer read; the current keys are `chams.*`.
 
 ## Night mode
 
@@ -626,15 +654,18 @@ night_mode.compensation (0, -2..=2),
 night_mode.post_processing (true), night_mode.tonemap_controller (true),
 night_mode.sky (true), night_mode.lights (true), night_mode.world_light (true)
 world_dump.enabled (true), world_dump.bind (key:66 = F9)
-glow.model.* / glow.outline.*:
+chams.*:
   enabled (false), players (true), only_enemies (true),
-  player_color_mode (player_or_team), player_blue_hue (215),
-  player_green_hue (125), player_yellow_hue (53), player_orange_hue (15),
-  player_purple_hue (265), team_t_hue (35), team_ct_hue (220),
-  low_health_hue (0), high_health_hue (120), ally_hue (120), enemy_hue (0)
+  visible (true), invisible (false),
+  style (flat|metallic|glow|texture, default flat),
+  color_mode (player|team|custom|visibility, default player),
+  player_blue (#409cff), player_green (#40dc40), player_yellow (#ffdc40),
+  player_orange (#ff9140), player_purple (#b464ff),
+  team_t (#ffa500), team_ct (#5aaaff), custom_color (#ff5050),
+  visible_color (#50ff78), invisible_color (#50ff78)
 ```
 
-Hues accept `0..=359`; invalid values keep the previous value. Unknown keys are
+Colours accept `#rrggbb` or `rrggbb`; invalid values keep the previous value. Unknown keys are
 reported once. Reload is mtime-based (no watcher). Save is temp file + rename.
 `ConfigStore::open(None)` keeps the config in memory.
 
@@ -679,20 +710,20 @@ reported once. Reload is mtime-based (no watcher). Save is temp file + rename.
 
 - `pattern`: parse, invalid bytes, first match, end-of-buffer, count,
   `scan_segments` counts/offset/missing, `ScanResult` abs/offset/address.
-- `config`: round-trip incl. glow settings, comments/unknown keys, hue clamp,
-  color-mode names, atomic save.
+- `config`: round-trip incl. chams settings/style, comments/unknown keys, hue
+  clamp, color-mode names, atomic save.
 - `cs2`: diagnostics classification and JSON escaping.
 - `game`: offset add, w2s center/behind/NDC corners.
 - `hooks`: VMT swap/restore and range check.
 - `render_hook`: installs a replacement on a fake vtable and chains the original.
-- `features`: bomb timer, plant alert, ESP gating, glow filters/colors,
+- `features`: bomb timer, plant alert, ESP gating, chams filters/colors,
   HSB primaries, health interpolation, player hue with team fallback,
   fallback for unknown enemy.
 - `panorama`: menu tabs/keys/role toggles, HUD empty frame, player info in
   world, weapon/bombsite mapping, timer/alert text, shared attribute names.
 - `platform::linux`: attaches to self, reads its own ELF magic.
 
-Nothing tests real game memory or the glow property writes.
+Nothing tests real game memory, material creation, or the `DrawArray` vtable patch.
 
 ## Gotchas
 
@@ -715,7 +746,7 @@ Nothing tests real game memory or the glow property writes.
 
 ## Remaining upstream features (not ported)
 
-Model/outline glow for non-player entities, ImGui rendering, entity class
+Chams for non-player entities, ImGui rendering, entity class
 lookup/names, ConVars, client mode hooks,
 inline hooks, SDL PeepEvents, DefusingAlert, PostRoundTimer, KillfeedPreserver,
 PlayerInfoInWorld, SniperRifles, custom allocator.

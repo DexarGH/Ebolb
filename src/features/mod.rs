@@ -6,15 +6,15 @@
 
 pub mod aimbot;
 mod bomb_timer;
+mod chams;
 mod esp;
-mod glow;
 mod night_mode;
 mod plant_alert;
 
 pub use aimbot::{angle_delta, angles_from_vector, angles_to_fov, distance_scale, vec2_clamp};
 pub use bomb_timer::BombTimer;
+pub use chams::{hsb_to_rgb, Chams, ChamsColor, ChamsPass, ChamsTarget};
 pub use esp::{Esp, FovCircle};
-pub use glow::{hsb_to_rgb, GlowColor, GlowStyle, GlowTarget, ModelGlow, OutlineGlow};
 pub use night_mode::NightMode;
 pub use plant_alert::BombPlantAlert;
 
@@ -81,8 +81,7 @@ pub struct Frame {
     pub bomb_timer: Option<BombTimerView>,
     pub plant_alert: Option<PlantAlertView>,
     pub player_boxes: Vec<PlayerBox>,
-    pub model_glow: Vec<GlowTarget>,
-    pub outline_glow: Vec<GlowTarget>,
+    pub chams: Vec<ChamsTarget>,
     pub night_mode: Option<NightModeView>,
     pub fov_circle: Option<FovCircleView>,
 }
@@ -92,8 +91,7 @@ impl Frame {
         self.bomb_timer = None;
         self.plant_alert = None;
         self.player_boxes.clear();
-        self.model_glow.clear();
-        self.outline_glow.clear();
+        self.chams.clear();
         self.night_mode = None;
         self.fov_circle = None;
     }
@@ -110,8 +108,7 @@ pub fn default_features() -> Vec<Box<dyn Feature>> {
         Box::new(BombTimer::default()),
         Box::new(BombPlantAlert::default()),
         Box::new(Esp::default()),
-        Box::new(ModelGlow::default()),
-        Box::new(OutlineGlow::default()),
+        Box::new(Chams::default()),
         Box::new(NightMode::default()),
         Box::new(FovCircle::default()),
     ]

@@ -92,14 +92,16 @@ pub unsafe fn install(view_render_address: usize) -> bool {
 }
 
 unsafe extern "system" fn on_render_start(this: *mut c_void) {
-    // Update features before the game renders so glow/ESP see this frame.
-    crate::runtime::on_game_frame();
-
+    // Run the original first, like upstream: the game refreshes scene objects
+    // and glow state inside this call, so applying chams afterwards keeps the
+    // model attributes from being overwritten between frames.
     let original = ORIGINAL.load(Ordering::SeqCst);
     if original != 0 {
         let original: OnRenderStart = std::mem::transmute(original);
         original(this);
     }
+
+    crate::runtime::on_game_frame();
 }
 
 #[cfg(test)]

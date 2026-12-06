@@ -151,7 +151,7 @@ libebolb.so / ebolb.dll
           │               ├─ game thread: on_game_frame() → Shared::tick()
           │               └─ fallback: 60 Hz polling thread
           ├─ game         entity list, players, C4, view matrix → Snapshot
-          ├─ features     BombTimer / PlantAlert / Esp / Glow → Frame
+          ├─ features     BombTimer / PlantAlert / Esp / Chams → Frame
           ├─ config       mtime reload, atomic save
           ├─ panorama     Frame → HUD/ESP panels + menu
           └─ ingame_ui    SDL input (INSERT, mouse, keyboard, window size)
@@ -173,8 +173,8 @@ ebolb
 │   ├── pattern/            # pattern parser/scanner, PatternSpec, Diagnostics
 │   ├── cs2/                # constants, Offsets, signatures
 │   ├── game/               # world reading, world-to-screen
-│   ├── features/           # BombTimer, PlantAlert, Esp, ModelGlow, OutlineGlow
-│   ├── config/             # Config, GlowSettings, ConfigStore
+│   ├── features/           # BombTimer, PlantAlert, Esp, Chams
+│   ├── config/             # Config, ChamsSettings, ConfigStore
 │   ├── panorama/           # Panorama HUD/ESP/menu bridge
 │   ├── logging.rs          # file log with EBOLB_LOG
 │   ├── paths.rs            # ~/ebolb
@@ -223,7 +223,7 @@ Run `ebolb-diag --pid <pid>` and compare with the startup warning; update `src/c
 <details>
 <summary>Why is ESP not drawn / glow not visible?</summary>
 
-ESP is drawn by Panorama panels; if missing, check `ebolb.log` for the `panorama:` lines. Outline glow writes to `CGlowProperty` every tick; if missing, `m_Glow` offset may be stale (rerun `ebolb-dumper`). Model glow retries until the scene-object chain resolves.
+ESP is drawn by Panorama panels; if missing, check `ebolb.log` for the `panorama:` lines. Chams patches the `DrawArray` entry in `libscenesystem.so` and creates native materials through `libmaterialsystem2.so`; a healthy start logs `chams: DrawArray hooked at ...` and `chams: patched DrawArray vtable entry ...`. If it logs `LoadKV3 failed` or `CreateMaterial failed`, the style material could not be built. `texture` keeps the original visible material; `Invisible (through walls)` still uses the through-wall material.
 
 </details>
 
@@ -257,7 +257,7 @@ Panorama UI work and translations of this README.
 
 ### Parts of the code are taken from:
 
-- **Osiris** (original C++ project) — base architecture, signatures, offsets, glow logic, HSB colors
+- **Osiris** (original C++ project) — base architecture, signatures, offsets, glow logic, RGB colours
 - **deadlocked** (`rust` branch) — live `VPhysWorld` BVH, map/BVH pipeline, per-bone visibility
 
 ## License

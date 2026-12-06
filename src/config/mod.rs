@@ -16,84 +16,120 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-/// Player glow color selection, ported from `PlayerModelGlowColorType` and
-/// `PlayerOutlineGlowColorType`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum GlowColorMode {
-    /// Player's own color, falling back to the team color. The CS2 player
-    /// color index is not read yet, so this currently equals [`Self::TeamColor`].
-    PlayerOrTeamColor,
-    TeamColor,
-    HealthBased,
-    EnemyAlly,
+/// Chams colour selection.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ChamsColorMode {
+    /// The player's own competitive colour, falling back to the team colour.
+    #[default]
+    Player,
+    /// Team colour only.
+    Team,
+    /// One custom colour for both passes.
+    Custom,
+    /// Separate colours for the visible model and the through-wall outline.
+    Visibility,
 }
 
-impl GlowColorMode {
+impl ChamsColorMode {
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::PlayerOrTeamColor => "player_or_team",
-            Self::TeamColor => "team",
-            Self::HealthBased => "health",
-            Self::EnemyAlly => "enemy_ally",
+            Self::Player => "player",
+            Self::Team => "team",
+            Self::Custom => "custom",
+            Self::Visibility => "visibility",
         }
     }
 
     pub fn parse(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
-            "player_or_team" | "player" | "player_or_team_color" => Some(Self::PlayerOrTeamColor),
-            "team" | "team_color" => Some(Self::TeamColor),
-            "health" | "health_based" => Some(Self::HealthBased),
-            "enemy_ally" | "enemy" | "enemyally" => Some(Self::EnemyAlly),
+            "player" | "player_color" | "player_or_team" | "player_or_team_color" => {
+                Some(Self::Player)
+            }
+            "team" | "team_color" => Some(Self::Team),
+            "visibility" | "visible" | "visible_invisible" => Some(Self::Visibility),
+            "custom" | "color" | "colour" => Some(Self::Custom),
             _ => None,
         }
     }
 }
 
-impl Default for GlowColorMode {
-    fn default() -> Self {
-        Self::PlayerOrTeamColor
+/// Chams material style.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ChamsStyle {
+    #[default]
+    Flat,
+    Metallic,
+    Glow,
+    Texture,
+}
+
+impl ChamsStyle {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Flat => "flat",
+            Self::Metallic => "metallic",
+            Self::Glow => "glow",
+            Self::Texture => "texture",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "flat" | "float" => Some(Self::Flat),
+            "metallic" | "metalic" | "metal" => Some(Self::Metallic),
+            "glow" | "glowing" => Some(Self::Glow),
+            "texture" | "textured" | "glass" => Some(Self::Texture),
+            _ => None,
+        }
     }
 }
 
-/// Settings shared by model glow and outline glow. Hues are in degrees
-/// (`0..=359`), matching the upstream `HueInteger` config variables.
+/// Settings shared by the visible (model) and invisible (outline) chams passes.
 #[derive(Clone, Debug, PartialEq)]
-pub struct GlowSettings {
+pub struct ChamsSettings {
     pub enabled: bool,
     pub players: bool,
     pub only_enemies: bool,
-    pub color_mode: GlowColorMode,
-    pub player_blue_hue: u16,
-    pub player_green_hue: u16,
-    pub player_yellow_hue: u16,
-    pub player_orange_hue: u16,
-    pub player_purple_hue: u16,
-    pub team_t_hue: u16,
-    pub team_ct_hue: u16,
-    pub low_health_hue: u16,
-    pub high_health_hue: u16,
-    pub ally_hue: u16,
-    pub enemy_hue: u16,
+    /// Tint the model only where the player is actually visible.
+    pub visible: bool,
+    /// Draw the through-wall pass.
+    pub invisible: bool,
+    pub style: ChamsStyle,
+    pub color_mode: ChamsColorMode,
+    /// Competitive player-colour palette (`0..5`).
+    pub player_colors: [[u8; 3]; 5],
+    pub team_t_color: [u8; 3],
+    pub team_ct_color: [u8; 3],
+    /// Used in [`ChamsColorMode::Custom`] for both passes.
+    pub custom_color: [u8; 3],
+    /// Used in [`ChamsColorMode::Visibility`] for the visible model.
+    pub visible_color: [u8; 3],
+    /// Used in [`ChamsColorMode::Visibility`] for the through-wall outline.
+    pub invisible_color: [u8; 3],
 }
 
-impl Default for GlowSettings {
+impl Default for ChamsSettings {
     fn default() -> Self {
         Self {
             enabled: false,
             players: true,
             only_enemies: true,
-            color_mode: GlowColorMode::PlayerOrTeamColor,
-            player_blue_hue: 215,
-            player_green_hue: 125,
-            player_yellow_hue: 53,
-            player_orange_hue: 15,
-            player_purple_hue: 265,
-            team_t_hue: 35,
-            team_ct_hue: 220,
-            low_health_hue: 0,
-            high_health_hue: 120,
-            ally_hue: 120,
-            enemy_hue: 0,
+            visible: true,
+            invisible: false,
+            style: ChamsStyle::Flat,
+            color_mode: ChamsColorMode::Player,
+            player_colors: [
+                [64, 156, 255],
+                [64, 220, 64],
+                [255, 220, 64],
+                [255, 145, 64],
+                [180, 100, 255],
+            ],
+            team_t_color: [255, 165, 0],
+            team_ct_color: [90, 170, 255],
+            custom_color: [255, 80, 80],
+            visible_color: [80, 255, 120],
+            invisible_color: [80, 255, 120],
         }
     }
 }
@@ -881,8 +917,7 @@ pub struct Config {
     /// ImGui display size.
     pub screen_width: u32,
     pub screen_height: u32,
-    pub model_glow: GlowSettings,
-    pub outline_glow: GlowSettings,
+    pub chams: ChamsSettings,
     pub night_mode: NightModeSettings,
     pub world_dump: WorldDumpSettings,
     /// Combat: aimbot master switch.
@@ -906,8 +941,7 @@ impl Default for Config {
             debug_enabled: false,
             screen_width: 1920,
             screen_height: 1080,
-            model_glow: GlowSettings::default(),
-            outline_glow: GlowSettings::default(),
+            chams: ChamsSettings::default(),
             night_mode: NightModeSettings::default(),
             world_dump: WorldDumpSettings::default(),
             aimbot_enabled: true,
@@ -941,11 +975,7 @@ impl Config {
         );
         let _ = writeln!(output, "esp.enabled = {}", self.esp_enabled);
         let _ = writeln!(output, "esp.size = {:.2}", self.esp_size);
-        let _ = writeln!(
-            output,
-            "esp.hide_teammates = {}",
-            self.esp_hide_teammates
-        );
+        let _ = writeln!(output, "esp.hide_teammates = {}", self.esp_hide_teammates);
         let _ = writeln!(
             output,
             "esp.arrow_color_mode = {}",
@@ -966,54 +996,27 @@ impl Config {
         self.night_mode.serialize_into(&mut output);
         self.world_dump.serialize_into(&mut output);
 
-        for (prefix, glow) in [("model", &self.model_glow), ("outline", &self.outline_glow)] {
-            let _ = writeln!(output, "glow.{prefix}.enabled = {}", glow.enabled);
-            let _ = writeln!(output, "glow.{prefix}.players = {}", glow.players);
-            let _ = writeln!(output, "glow.{prefix}.only_enemies = {}", glow.only_enemies);
-            let _ = writeln!(
-                output,
-                "glow.{prefix}.player_color_mode = {}",
-                glow.color_mode.as_str()
-            );
-            let _ = writeln!(
-                output,
-                "glow.{prefix}.player_blue_hue = {}",
-                glow.player_blue_hue
-            );
-            let _ = writeln!(
-                output,
-                "glow.{prefix}.player_green_hue = {}",
-                glow.player_green_hue
-            );
-            let _ = writeln!(
-                output,
-                "glow.{prefix}.player_yellow_hue = {}",
-                glow.player_yellow_hue
-            );
-            let _ = writeln!(
-                output,
-                "glow.{prefix}.player_orange_hue = {}",
-                glow.player_orange_hue
-            );
-            let _ = writeln!(
-                output,
-                "glow.{prefix}.player_purple_hue = {}",
-                glow.player_purple_hue
-            );
-            let _ = writeln!(output, "glow.{prefix}.team_t_hue = {}", glow.team_t_hue);
-            let _ = writeln!(output, "glow.{prefix}.team_ct_hue = {}", glow.team_ct_hue);
-            let _ = writeln!(
-                output,
-                "glow.{prefix}.low_health_hue = {}",
-                glow.low_health_hue
-            );
-            let _ = writeln!(
-                output,
-                "glow.{prefix}.high_health_hue = {}",
-                glow.high_health_hue
-            );
-            let _ = writeln!(output, "glow.{prefix}.ally_hue = {}", glow.ally_hue);
-            let _ = writeln!(output, "glow.{prefix}.enemy_hue = {}", glow.enemy_hue);
+        let chams = &self.chams;
+        let _ = writeln!(output, "chams.enabled = {}", chams.enabled);
+        let _ = writeln!(output, "chams.players = {}", chams.players);
+        let _ = writeln!(output, "chams.only_enemies = {}", chams.only_enemies);
+        let _ = writeln!(output, "chams.visible = {}", chams.visible);
+        let _ = writeln!(output, "chams.invisible = {}", chams.invisible);
+        let _ = writeln!(output, "chams.style = {}", chams.style.as_str());
+        let _ = writeln!(output, "chams.color_mode = {}", chams.color_mode.as_str());
+        for (name, color) in [
+            ("player_blue", chams.player_colors[0]),
+            ("player_green", chams.player_colors[1]),
+            ("player_yellow", chams.player_colors[2]),
+            ("player_orange", chams.player_colors[3]),
+            ("player_purple", chams.player_colors[4]),
+            ("team_t", chams.team_t_color),
+            ("team_ct", chams.team_ct_color),
+            ("custom_color", chams.custom_color),
+            ("visible_color", chams.visible_color),
+            ("invisible_color", chams.invisible_color),
+        ] {
+            let _ = writeln!(output, "chams.{name} = {}", format_hex_color(color));
         }
 
         output
@@ -1036,14 +1039,8 @@ impl Config {
             let key = key.trim();
             let value = value.trim();
 
-            if let Some(name) = key.strip_prefix("glow.model.") {
-                if !parse_glow_setting(name, value, &mut config.model_glow) {
-                    unknown.push(key.to_owned());
-                }
-                continue;
-            }
-            if let Some(name) = key.strip_prefix("glow.outline.") {
-                if !parse_glow_setting(name, value, &mut config.outline_glow) {
+            if let Some(name) = key.strip_prefix("chams.") {
+                if !parse_chams_setting(name, value, &mut config.chams) {
                     unknown.push(key.to_owned());
                 }
                 continue;
@@ -1127,11 +1124,8 @@ impl Config {
         let key = key.trim();
         let value = value.trim();
 
-        if let Some(name) = key.strip_prefix("glow.model.") {
-            return parse_glow_setting(name, value, &mut self.model_glow);
-        }
-        if let Some(name) = key.strip_prefix("glow.outline.") {
-            return parse_glow_setting(name, value, &mut self.outline_glow);
+        if let Some(name) = key.strip_prefix("chams.") {
+            return parse_chams_setting(name, value, &mut self.chams);
         }
         if let Some(name) = key.strip_prefix("night_mode.") {
             return self.night_mode.parse(name, value);
@@ -1204,47 +1198,42 @@ impl Config {
     }
 }
 
-fn parse_glow_setting(name: &str, value: &str, settings: &mut GlowSettings) -> bool {
+fn parse_chams_setting(name: &str, value: &str, settings: &mut ChamsSettings) -> bool {
     match name {
         "enabled" => settings.enabled = parse_bool(value),
         "players" => settings.players = parse_bool(value),
         "only_enemies" => settings.only_enemies = parse_bool(value),
-        "player_color_mode" => {
-            if let Some(mode) = GlowColorMode::parse(value) {
+        "visible" => settings.visible = parse_bool(value),
+        "invisible" => settings.invisible = parse_bool(value),
+        "style" => {
+            if let Some(style) = ChamsStyle::parse(value) {
+                settings.style = style;
+            }
+        }
+        "color_mode" => {
+            if let Some(mode) = ChamsColorMode::parse(value) {
                 settings.color_mode = mode;
             }
         }
-        "player_blue_hue" => settings.player_blue_hue = parse_hue(value, settings.player_blue_hue),
-        "player_green_hue" => {
-            settings.player_green_hue = parse_hue(value, settings.player_green_hue)
-        }
-        "player_yellow_hue" => {
-            settings.player_yellow_hue = parse_hue(value, settings.player_yellow_hue)
-        }
-        "player_orange_hue" => {
-            settings.player_orange_hue = parse_hue(value, settings.player_orange_hue)
-        }
-        "player_purple_hue" => {
-            settings.player_purple_hue = parse_hue(value, settings.player_purple_hue)
-        }
-        "team_t_hue" => settings.team_t_hue = parse_hue(value, settings.team_t_hue),
-        "team_ct_hue" => settings.team_ct_hue = parse_hue(value, settings.team_ct_hue),
-        "low_health_hue" => settings.low_health_hue = parse_hue(value, settings.low_health_hue),
-        "high_health_hue" => settings.high_health_hue = parse_hue(value, settings.high_health_hue),
-        "ally_hue" => settings.ally_hue = parse_hue(value, settings.ally_hue),
-        "enemy_hue" => settings.enemy_hue = parse_hue(value, settings.enemy_hue),
+        "player_blue" => set_color(&mut settings.player_colors[0], value),
+        "player_green" => set_color(&mut settings.player_colors[1], value),
+        "player_yellow" => set_color(&mut settings.player_colors[2], value),
+        "player_orange" => set_color(&mut settings.player_colors[3], value),
+        "player_purple" => set_color(&mut settings.player_colors[4], value),
+        "team_t" => set_color(&mut settings.team_t_color, value),
+        "team_ct" => set_color(&mut settings.team_ct_color, value),
+        "custom_color" => set_color(&mut settings.custom_color, value),
+        "visible_color" => set_color(&mut settings.visible_color, value),
+        "invisible_color" => set_color(&mut settings.invisible_color, value),
         _ => return false,
     }
     true
 }
 
-fn parse_hue(value: &str, fallback: u16) -> u16 {
-    value
-        .trim()
-        .parse::<u16>()
-        .ok()
-        .filter(|hue| *hue <= 359)
-        .unwrap_or(fallback)
+fn set_color(target: &mut [u8; 3], value: &str) {
+    if let Some(color) = parse_hex_color(value) {
+        *target = color;
+    }
 }
 
 fn parse_bool(value: &str) -> bool {
@@ -1407,20 +1396,20 @@ mod tests {
                 targeting_mode: AimTargetingMode::Distance,
                 ..AimSettings::default()
             },
-            model_glow: GlowSettings {
+            chams: ChamsSettings {
                 enabled: true,
                 only_enemies: false,
-                color_mode: GlowColorMode::HealthBased,
-                player_blue_hue: 200,
-                player_green_hue: 130,
-                player_yellow_hue: 55,
-                player_orange_hue: 12,
-                player_purple_hue: 260,
-                ..GlowSettings::default()
-            },
-            outline_glow: GlowSettings {
-                enabled: true,
-                ..GlowSettings::default()
+                visible: true,
+                invisible: true,
+                style: ChamsStyle::Metallic,
+                color_mode: ChamsColorMode::Custom,
+                player_colors: [[1, 2, 3], [4, 5, 6], [7, 8, 9], [10, 11, 12], [13, 14, 15]],
+                team_t_color: [20, 21, 22],
+                team_ct_color: [23, 24, 25],
+                custom_color: [38, 39, 40],
+                visible_color: [32, 33, 34],
+                invisible_color: [35, 36, 37],
+                ..ChamsSettings::default()
             },
             night_mode: NightModeSettings {
                 enabled: true,
@@ -1476,10 +1465,22 @@ mod tests {
         let mut config = Config::default();
         assert!(config.set_key("aimbot.fov", "42.5"));
         assert_eq!(config.aimbot.fov, 42.5);
-        assert!(config.set_key("glow.model.enabled", "1"));
-        assert!(config.model_glow.enabled);
-        assert!(config.set_key("glow.outline.player_color_mode", "health"));
-        assert_eq!(config.outline_glow.color_mode, GlowColorMode::HealthBased);
+        assert!(config.set_key("chams.enabled", "1"));
+        assert!(config.chams.enabled);
+        assert!(config.set_key("chams.color_mode", "custom"));
+        assert_eq!(config.chams.color_mode, ChamsColorMode::Custom);
+        assert!(config.set_key("chams.style", "metallic"));
+        assert_eq!(config.chams.style, ChamsStyle::Metallic);
+        assert!(config.set_key("chams.invisible", "1"));
+        assert!(config.chams.invisible);
+        assert!(config.set_key("chams.color_mode", "visibility"));
+        assert_eq!(config.chams.color_mode, ChamsColorMode::Visibility);
+        assert!(config.set_key("chams.custom_color", "#070809"));
+        assert_eq!(config.chams.custom_color, [7, 8, 9]);
+        assert!(config.set_key("chams.visible_color", "#010203"));
+        assert_eq!(config.chams.visible_color, [1, 2, 3]);
+        assert!(config.set_key("chams.invisible_color", "#040506"));
+        assert_eq!(config.chams.invisible_color, [4, 5, 6]);
         assert!(config.set_key("bomb_timer.show_defuse_countdown", "false"));
         assert!(!config.bomb_timer_show_defuse_countdown);
         assert!(config.set_key("night_mode.enabled", "1"));
@@ -1498,28 +1499,32 @@ mod tests {
     }
 
     #[test]
-    fn parses_glow_settings_and_clamps_hues() {
-        let text = "glow.model.enabled = true\n\
-                    glow.model.players = false\n\
-                    glow.model.player_color_mode = health\n\
-                    glow.model.player_blue_hue = 999\n\
-                    glow.model.team_t_hue = 999\n\
-                    glow.outline.only_enemies = no\n\
-                    glow.outline.player_purple_hue = 42\n\
-                    glow.outline.enemy_hue = 42\n";
+    fn parses_chams_settings_and_colours() {
+        let text = "chams.enabled = true\n\
+                    chams.players = false\n\
+                    chams.color_mode = custom\n\
+                    chams.visible = false\n\
+                    chams.invisible = yes\n\
+                    chams.style = glow\n\
+                    chams.player_blue = #0a0b0c\n\
+                    chams.team_t = 112233\n\
+                    chams.custom_color = #101112\n\
+                    chams.visible_color = #445566\n\
+                    chams.invisible_color = #778899\n";
         let (config, unknown) = Config::parse(text);
 
         assert!(unknown.is_empty());
-        assert!(config.model_glow.enabled);
-        assert!(!config.model_glow.players);
-        assert_eq!(config.model_glow.color_mode, GlowColorMode::HealthBased);
-        // Out-of-range hue keeps the previous value.
-        assert_eq!(config.model_glow.player_blue_hue, 215);
-        assert_eq!(config.model_glow.team_t_hue, 35);
-        assert!(!config.outline_glow.only_enemies);
-        assert_eq!(config.outline_glow.player_purple_hue, 42);
-        assert_eq!(config.outline_glow.enemy_hue, 42);
-        assert!(!config.outline_glow.enabled);
+        assert!(config.chams.enabled);
+        assert!(!config.chams.players);
+        assert_eq!(config.chams.color_mode, ChamsColorMode::Custom);
+        assert!(!config.chams.visible);
+        assert!(config.chams.invisible);
+        assert_eq!(config.chams.style, ChamsStyle::Glow);
+        assert_eq!(config.chams.player_colors[0], [10, 11, 12]);
+        assert_eq!(config.chams.team_t_color, [0x11, 0x22, 0x33]);
+        assert_eq!(config.chams.custom_color, [0x10, 0x11, 0x12]);
+        assert_eq!(config.chams.visible_color, [0x44, 0x55, 0x66]);
+        assert_eq!(config.chams.invisible_color, [0x77, 0x88, 0x99]);
     }
 
     #[test]
@@ -1577,16 +1582,39 @@ mod tests {
     }
 
     #[test]
-    fn glow_color_mode_names_roundtrip() {
+    fn chams_color_mode_names_roundtrip() {
         for mode in [
-            GlowColorMode::PlayerOrTeamColor,
-            GlowColorMode::TeamColor,
-            GlowColorMode::HealthBased,
-            GlowColorMode::EnemyAlly,
+            ChamsColorMode::Player,
+            ChamsColorMode::Team,
+            ChamsColorMode::Custom,
+            ChamsColorMode::Visibility,
         ] {
-            assert_eq!(GlowColorMode::parse(mode.as_str()), Some(mode));
+            assert_eq!(ChamsColorMode::parse(mode.as_str()), Some(mode));
         }
-        assert_eq!(GlowColorMode::parse("bogus"), None);
+        assert_eq!(
+            ChamsColorMode::parse("player_or_team"),
+            Some(ChamsColorMode::Player)
+        );
+        assert_eq!(
+            ChamsColorMode::parse("visibility"),
+            Some(ChamsColorMode::Visibility)
+        );
+        assert_eq!(ChamsColorMode::parse("bogus"), None);
+    }
+
+    #[test]
+    fn chams_style_names_roundtrip() {
+        for style in [
+            ChamsStyle::Flat,
+            ChamsStyle::Metallic,
+            ChamsStyle::Glow,
+            ChamsStyle::Texture,
+        ] {
+            assert_eq!(ChamsStyle::parse(style.as_str()), Some(style));
+        }
+        assert_eq!(ChamsStyle::parse("float"), Some(ChamsStyle::Flat));
+        assert_eq!(ChamsStyle::parse("metalic"), Some(ChamsStyle::Metallic));
+        assert_eq!(ChamsStyle::parse("bogus"), None);
     }
 
     #[test]

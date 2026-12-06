@@ -50,33 +50,6 @@ pub const INVALID_ENTITY_HANDLE: u32 = u32::MAX;
 /// Number of competitive teammate colors (`cs2::kPlayerColorIndexCount`).
 pub const PLAYER_COLOR_COUNT: u8 = 5;
 
-/// `C_BaseModelEntity::m_Glow` (`CGlowProperty`) from the CS2 client schema.
-pub const ENTITY_GLOW: usize = 0xd68;
-/// `CGlowProperty::m_fGlowColor` (`Vector`).
-pub const GLOW_COLOR: usize = 0x8;
-/// `CGlowProperty::m_iGlowType`.
-pub const GLOW_TYPE: usize = 0x30;
-/// `CGlowProperty::m_glowColorOverride` (`Color`, RGBA packed little-endian).
-pub const GLOW_COLOR_OVERRIDE: usize = 0x40;
-/// `CGlowProperty::m_bEligibleForScreenHighlight`.
-pub const GLOW_SCREEN_HIGHLIGHT: usize = 0x50;
-/// `CGlowProperty::m_bGlowing`.
-pub const GLOW_ACTIVE: usize = 0x51;
-/// `m_iGlowType` value that renders a custom-coloured glow.
-pub const GLOW_TYPE_CUSTOM: i32 = 3;
-
-/// Scene-object attributes the game's own spawn protection uses. Applying them
-/// is how the upstream project implements model glow: the whole model is lit (tinted and
-/// bloomed) instead of getting a glowing outline.
-///
-/// `murmur2("SpawnInvulnerability")`.
-pub const GLOW_SPAWN_INVULNERABILITY: u32 = 0x244E_C9B0;
-/// `murmur2("InvulnerabilityColor")`.
-pub const GLOW_INVULNERABILITY_COLOR: u32 = 0xB2CA_F4DF;
-
-/// `CS2 CUtlVector`: memory pointer, then size and capacity as `i32`.
-pub const UTIL_VECTOR_SIZE: usize = 8;
-
 /// Maximum plausible struct-field offset; guards against a broken signature
 /// silently producing garbage.
 const MAX_FIELD_OFFSET: i32 = 0x4000;
@@ -158,6 +131,10 @@ pub const SPECS: &[SpecEntry] = &[
         spec: patterns::PLAYER_COLOR_INDEX,
     },
     SpecEntry {
+        name: "player_scene_object_updater_handle",
+        spec: patterns::PLAYER_SCENE_OBJECT_UPDATER_HANDLE,
+    },
+    SpecEntry {
         name: "render_component",
         spec: patterns::ENTITY_RENDER_COMPONENT,
     },
@@ -180,10 +157,6 @@ pub const SPECS: &[SpecEntry] = &[
     SpecEntry {
         name: "scene_system",
         spec: patterns::SCENE_SYSTEM,
-    },
-    SpecEntry {
-        name: "allocate_attribute_list",
-        spec: patterns::ALLOCATE_ATTRIBUTE_LIST,
     },
     SpecEntry {
         name: "set_scene_object_attribute",
@@ -242,8 +215,6 @@ pub struct Offsets {
     pub set_scene_object_attribute: usize,
     /// Global `CSceneSystem*`, used to allocate a missing attribute list.
     pub scene_system: usize,
-    /// `CSceneSystem::AllocateAttributeList`.
-    pub allocate_attribute_list: usize,
     /// `C_EnvSky::ForceUpdateSkybox`, used to rebuild the cached skybox after
     /// night mode rewrites the sky tint. Zero when the signature is missing;
     /// the sky tint then stays invisible.
@@ -259,6 +230,10 @@ pub struct Offsets {
     pub pawn_handle: i32,
     pub player_controller_handle: i32,
     pub player_color_index: i32,
+    // Legacy scene-object offsets kept for diagnostics. Chams uses the
+    // `DrawArray` vtable hook instead of these fields.
+    /// `C_CSPlayerPawn::sceneObjectUpdaterHandle`.
+    pub player_scene_object_updater_handle: i32,
     /// `C_BaseEntity::m_pRenderComponent`.
     pub render_component: i32,
     /// `CRenderComponent::sceneObjectUpdaters` (`CUtlVector`).
@@ -414,6 +389,8 @@ impl Offsets {
             pawn_handle: offset("pawn_handle")?,
             player_controller_handle: offset("player_controller_handle").unwrap_or(0),
             player_color_index: offset("player_color_index").unwrap_or(0),
+            player_scene_object_updater_handle: offset("player_scene_object_updater_handle")
+                .unwrap_or(0),
             render_component: offset("render_component").unwrap_or(0),
             scene_object_updaters: offset("scene_object_updaters").unwrap_or(0),
             scene_object_updater: offset("scene_object_updater").unwrap_or(0),
@@ -421,7 +398,6 @@ impl Offsets {
             scene_object_renderable_flags: offset("scene_object_renderable_flags").unwrap_or(0),
             set_scene_object_attribute: address("set_scene_object_attribute").unwrap_or(0),
             scene_system: address("scene_system").unwrap_or(0),
-            allocate_attribute_list: address("allocate_attribute_list").unwrap_or(0),
             night_skybox_update: address("night_skybox_update").unwrap_or(0),
             c4_planting: offset("c4_planting")?,
             c4_arming_end: offset("c4_arming_end")?,
@@ -441,9 +417,7 @@ impl Offsets {
     /// client module for every signature.
     pub fn resolve(client: &Module) -> Result<Self, MissingPatterns> {
         if let Some(mut offsets) = Self::from_dump(client.base()) {
-            if !offsets.model_glow_ready() {
-                offsets.fill_scene_offsets(client);
-            }
+            offsets.resolve_scene_offsets(client);
             offsets.resolve_night_skybox(client);
             return Ok(offsets);
         }
@@ -468,79 +442,57 @@ impl Offsets {
         .unwrap_or(0);
     }
 
-    /// True when every offset model glow needs is present.
-    fn model_glow_ready(&self) -> bool {
-        self.render_component > 0
-            && self.scene_object_updaters > 0
-            && self.scene_object_updater > 0
-            && self.scene_object_attributes > 0
-            && self.scene_object_renderable_flags > 0
-            && self.set_scene_object_attribute != 0
-    }
-
-    /// Fills the model-glow offsets a build-time dump does not contain.
+    /// Resolves the legacy scene-object offsets directly from the live client
+    /// module.
     ///
-    /// `dumper/offsets.txt` was written before the scene-object signatures were
-    /// added and [`Self::from_entries`] leaves unknown entries at zero, so
-    /// without this model glow silently stayed disabled until the dumper ran
-    /// again. Scanning the few extra patterns here keeps the feature usable
-    /// with the existing dump.
-    fn fill_scene_offsets(&mut self, client: &Module) {
+    /// Chams no longer uses these offsets, but the values stay available for
+    /// diagnostics and for a future scene-object feature. The patterns remain
+    /// optional, so a missing one never blocks startup.
+    pub(crate) fn resolve_scene_offsets(&mut self, client: &Module) {
         let mut resolver = Resolver {
             module: client,
             missing: MissingPatterns::default(),
         };
-        if self.render_component == 0 {
-            self.render_component = resolver
-                .offset("render_component", &patterns::ENTITY_RENDER_COMPONENT)
-                .unwrap_or(0);
+        if let Some(value) = resolver.offset("render_component", &patterns::ENTITY_RENDER_COMPONENT)
+        {
+            self.render_component = value;
         }
-        if self.scene_object_updaters == 0 {
-            self.scene_object_updaters = resolver
-                .offset_i8("scene_object_updaters", &patterns::SCENE_OBJECT_UPDATERS)
-                .unwrap_or(0);
+        if let Some(value) = resolver.offset(
+            "player_scene_object_updater_handle",
+            &patterns::PLAYER_SCENE_OBJECT_UPDATER_HANDLE,
+        ) {
+            self.player_scene_object_updater_handle = value;
         }
-        if self.scene_object_updater == 0 {
-            self.scene_object_updater = resolver
-                .offset_i8("scene_object_updater", &patterns::SCENE_OBJECT_UPDATER)
-                .unwrap_or(0);
+        if let Some(value) =
+            resolver.offset_i8("scene_object_updaters", &patterns::SCENE_OBJECT_UPDATERS)
+        {
+            self.scene_object_updaters = value;
         }
-        if self.scene_object_attributes == 0 {
-            self.scene_object_attributes = resolver
-                .offset(
-                    "scene_object_attributes",
-                    &patterns::SCENE_OBJECT_ATTRIBUTES,
-                )
-                .unwrap_or(0);
+        if let Some(value) =
+            resolver.offset_i8("scene_object_updater", &patterns::SCENE_OBJECT_UPDATER)
+        {
+            self.scene_object_updater = value;
         }
-        if self.scene_object_renderable_flags == 0 {
-            self.scene_object_renderable_flags = resolver
-                .offset_i8(
-                    "scene_object_renderable_flags",
-                    &patterns::SCENE_OBJECT_RENDERABLE_FLAGS,
-                )
-                .unwrap_or(0);
+        if let Some(value) = resolver.offset(
+            "scene_object_attributes",
+            &patterns::SCENE_OBJECT_ATTRIBUTES,
+        ) {
+            self.scene_object_attributes = value;
         }
-        if self.scene_system == 0 {
-            self.scene_system = resolver
-                .address("scene_system", &patterns::SCENE_SYSTEM)
-                .unwrap_or(0);
+        if let Some(value) = resolver.offset_i8(
+            "scene_object_renderable_flags",
+            &patterns::SCENE_OBJECT_RENDERABLE_FLAGS,
+        ) {
+            self.scene_object_renderable_flags = value;
         }
-        if self.allocate_attribute_list == 0 {
-            self.allocate_attribute_list = resolver
-                .address(
-                    "allocate_attribute_list",
-                    &patterns::ALLOCATE_ATTRIBUTE_LIST,
-                )
-                .unwrap_or(0);
+        if let Some(value) = resolver.address("scene_system", &patterns::SCENE_SYSTEM) {
+            self.scene_system = value;
         }
-        if self.set_scene_object_attribute == 0 {
-            self.set_scene_object_attribute = resolver
-                .address(
-                    "set_scene_object_attribute",
-                    &patterns::SET_SCENE_OBJECT_ATTRIBUTE,
-                )
-                .unwrap_or(0);
+        if let Some(value) = resolver.address(
+            "set_scene_object_attribute",
+            &patterns::SET_SCENE_OBJECT_ATTRIBUTE,
+        ) {
+            self.set_scene_object_attribute = value;
         }
     }
 
@@ -582,6 +534,10 @@ impl Offsets {
         );
         let player_color_index =
             resolver.offset("player_color_index", &patterns::PLAYER_COLOR_INDEX);
+        let player_scene_object_updater_handle = resolver.offset(
+            "player_scene_object_updater_handle",
+            &patterns::PLAYER_SCENE_OBJECT_UPDATER_HANDLE,
+        );
 
         let render_component =
             resolver.offset("render_component", &patterns::ENTITY_RENDER_COMPONENT);
@@ -598,10 +554,6 @@ impl Offsets {
             &patterns::SCENE_OBJECT_RENDERABLE_FLAGS,
         );
         let scene_system = resolver.address("scene_system", &patterns::SCENE_SYSTEM);
-        let allocate_attribute_list = resolver.address(
-            "allocate_attribute_list",
-            &patterns::ALLOCATE_ATTRIBUTE_LIST,
-        );
         let set_scene_object_attribute = resolver.address(
             "set_scene_object_attribute",
             &patterns::SET_SCENE_OBJECT_ATTRIBUTE,
@@ -629,13 +581,13 @@ impl Offsets {
                     | "active_weapon"
                     | "player_controller_handle"
                     | "player_color_index"
+                    | "player_scene_object_updater_handle"
                     | "render_component"
                     | "scene_object_updaters"
                     | "scene_object_updater"
                     | "scene_object_attributes"
                     | "scene_object_renderable_flags"
                     | "scene_system"
-                    | "allocate_attribute_list"
                     | "set_scene_object_attribute"
                     | "night_skybox_update"
             )
@@ -662,6 +614,7 @@ impl Offsets {
             pawn_handle: pawn_handle.unwrap(),
             player_controller_handle: player_controller_handle.unwrap_or(0),
             player_color_index: player_color_index.unwrap_or(0),
+            player_scene_object_updater_handle: player_scene_object_updater_handle.unwrap_or(0),
             render_component: render_component.unwrap_or(0),
             scene_object_updaters: scene_object_updaters.unwrap_or(0),
             scene_object_updater: scene_object_updater.unwrap_or(0),
@@ -669,7 +622,6 @@ impl Offsets {
             scene_object_renderable_flags: scene_object_renderable_flags.unwrap_or(0),
             set_scene_object_attribute: set_scene_object_attribute.unwrap_or(0),
             scene_system: scene_system.unwrap_or(0),
-            allocate_attribute_list: allocate_attribute_list.unwrap_or(0),
             night_skybox_update: night_skybox_update.unwrap_or(0),
             c4_planting: c4_planting.unwrap(),
             c4_arming_end: c4_arming_end.unwrap(),

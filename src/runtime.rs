@@ -48,11 +48,6 @@ struct Shared {
     config: ConfigStore,
     features: Vec<Box<dyn Feature>>,
     frame: Frame,
-    /// Entities whose glow outline was last written, so it can be cleared when
-    /// a player stops being a glow target.
-    outline_glow_applied: Vec<usize>,
-    /// Entities whose model glow was last applied, see [`Self::outline_glow_applied`].
-    model_glow_applied: Vec<usize>,
     /// Night mode's saved exposure values, restored when it is disabled.
     night_mode: NightModeState,
     aimbot: AimbotState,
@@ -218,8 +213,8 @@ impl Shared {
             logging::warn("world dump needs the game-thread hook, which is not installed");
         }
 
-        // Writing view angles is engine state, like the glows below. It only
-        // happens on the game thread; the polling tick is a no-op.
+        // Writing view angles is engine state, like the chams target update
+        // below. It only happens on the game thread; the polling tick is a no-op.
         let aim = &settings.aimbot;
         let hotkey_down = if aim.hotkey.is_none() {
             true
@@ -355,13 +350,12 @@ impl Shared {
             self.last_rcs_wrote
         };
 
-        // Both glows are engine state, not draw commands: write them every
-        // tick for the current targets. They are different effects, though:
-        // the outline is the `CGlowProperty` shell, model glow is the game's
-        // spawn-protection effect on the entity's scene objects.
-        let collect = |targets: &[crate::features::GlowTarget]| {
+        let collect = |pass: crate::features::ChamsPass| {
             let mut colors: Vec<(usize, [u8; 4])> = Vec::new();
-            for target in targets {
+            for target in &self.frame.chams {
+                if target.pass != pass {
+                    continue;
+                }
                 if !colors.iter().any(|(entity, _)| *entity == target.entity) {
                     colors.push((
                         target.entity,
@@ -376,11 +370,16 @@ impl Shared {
             }
             colors
         };
-        let outline = collect(&self.frame.outline_glow);
-        let model = collect(&self.frame.model_glow);
+        let invisible = collect(crate::features::ChamsPass::Invisible);
+        let visible = collect(crate::features::ChamsPass::Visible);
+        crate::game::chams::update_targets(
+            &visible,
+            &invisible,
+            settings.chams.style,
+            game.offsets,
+        );
+
         unsafe {
-            game.apply_outline_glow(&outline, &mut self.outline_glow_applied);
-            game.apply_model_glow(&model, &mut self.model_glow_applied);
             // Night mode writes entity fields and periodically scans the entity
             // list. The polling fallback holds the shared lock while it ticks,
             // so doing that there stalls the game thread's `try_lock`; keep it
@@ -447,8 +446,7 @@ impl Shared {
             in_game: snapshot.in_game,
             players: snapshot.players.len(),
             player_boxes: self.frame.player_boxes.len(),
-            model_glow: self.frame.model_glow.len(),
-            outline_glow: self.frame.outline_glow.len(),
+            chams: self.frame.chams.len(),
             bomb_seconds: self
                 .frame
                 .bomb_timer
@@ -808,6 +806,11 @@ fn run() {
             (offsets, false)
         }
     };
+    // The build-time dump predates the scene-object signatures, and this path
+    // bypasses `Offsets::resolve`, so fill them in here. Chams needs the
+    // render-component chain to map player entities to drawn scene objects.
+    offsets.resolve_scene_offsets(&client);
+
     // The skybox rebuild signature postdates the build-time dump, so a
     // dump-based start leaves it at zero and night mode never rebuilds the
     // cached skybox (the tint is written but the screen keeps the day sky).
@@ -892,6 +895,18 @@ fn run() {
     }
 
     logging::info(format!("offsets ready: {}", offsets.summary()));
+
+    let scenesystem_ready = wait_for_module("libscenesystem.so", Duration::from_secs(20)).is_some();
+    let materialsystem_ready =
+        wait_for_module("libmaterialsystem2.so", Duration::from_secs(20)).is_some();
+    if scenesystem_ready && materialsystem_ready {
+        if !crate::game::chams::install() {
+            logging::warn("chams: material hook not installed");
+        }
+    } else {
+        logging::warn("chams: scene/material modules not loaded; chams disabled");
+    }
+
     if offsets.view_render == 0 {
         logging::warn("view_render not available; using the polling thread");
     }
@@ -950,8 +965,6 @@ fn run() {
         config,
         features,
         frame: Frame::default(),
-        outline_glow_applied: Vec::new(),
-        model_glow_applied: Vec::new(),
         night_mode: NightModeState::default(),
         aimbot: AimbotState::default(),
         triggerbot: TriggerbotState::default(),

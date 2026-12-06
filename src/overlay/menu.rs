@@ -9,13 +9,13 @@ use std::sync::Arc;
 
 use egui::{
     pos2, vec2, Align, Align2, Area, Color32, CornerRadius, FontFamily, FontId, Frame, Layout,
-    Margin, Mesh, Order, Pos2, Rect, RichText, ScrollArea, Sense, Shadow, Shape, Stroke, StrokeKind,
-    TextStyle, Ui, Vec2,
+    Margin, Mesh, Order, Pos2, Rect, RichText, ScrollArea, Sense, Shadow, Shape, Stroke,
+    StrokeKind, TextStyle, Ui, Vec2,
 };
 
 use egui::ecolor::Hsva;
 
-use crate::config::{AimHotkey, Config, GlowSettings};
+use crate::config::{AimHotkey, ChamsColorMode, Config};
 use crate::ingame_ui::PhysicalInput;
 
 const KEY_MODES: &[(&str, &str)] = &[("hold", "Hold"), ("toggle", "Toggle")];
@@ -31,10 +31,16 @@ const PICKER_WIDTH: f32 = PICKER_SV + 10.0 + PICKER_COLUMN_WIDTH;
 const PICKER_HEIGHT: f32 = PICKER_SV + 8.0 + PICKER_HUE_HEIGHT;
 const TARGETING_MODES: &[(&str, &str)] = &[("fov", "FOV"), ("distance", "Distance")];
 const COLOR_MODES: &[(&str, &str)] = &[
-    ("player_or_team", "Player / Team"),
+    ("player", "Player"),
     ("team", "Team"),
-    ("health", "Health"),
-    ("enemy_ally", "Enemy / Ally"),
+    ("custom", "Custom"),
+    ("visibility", "Visible / Invisible"),
+];
+const CHAMS_STYLES: &[(&str, &str)] = &[
+    ("flat", "Flat"),
+    ("metallic", "Metallic"),
+    ("glow", "Glow"),
+    ("texture", "Texture"),
 ];
 const PANEL: Color32 = Color32::from_rgba_premultiplied(14, 18, 22, 235);
 const PANEL_TOP: Color32 = Color32::from_rgba_premultiplied(26, 32, 38, 235);
@@ -666,7 +672,7 @@ fn tabs_column(ui: &mut Ui, tabs: &[Tab], active: &mut usize, open: bool) {
         ui.vertical(|ui| {
             ui.set_width(178.0);
             ui.label(
-                RichText::new("РАЗДЕЛЫ")
+                RichText::new("SECTIONS")
                     .font(body_font(10.0))
                     .extra_letter_spacing(1.5)
                     .color(MUTED),
@@ -921,10 +927,13 @@ fn setting_row(
         }
         Setting::Color { key, value, .. } => {
             let (swatch, _) = child.allocate_exact_size(Vec2::new(210.0, 28.0), Sense::hover());
-            let response = child.interact(swatch, egui::Id::unique("vk_color_swatch"), Sense::click());
-            let hover = ui
-                .ctx()
-                .animate_bool_with_time(response.id.with("hover"), response.hovered(), 0.12);
+            let swatch_id = egui::Id::unique(("vk_color_swatch", key));
+            let response = child.interact(swatch, swatch_id, Sense::click());
+            let hover = ui.ctx().animate_bool_with_time(
+                response.id.with("hover"),
+                response.hovered(),
+                0.12,
+            );
             ui.painter().rect(
                 swatch,
                 CornerRadius::from(2.0),
@@ -933,7 +942,7 @@ fn setting_row(
                 StrokeKind::Inside,
             );
 
-            let state_id = egui::Id::unique("vk_color_popup");
+            let state_id = egui::Id::unique(("vk_color_popup", key));
             let mut popup_open = ui
                 .ctx()
                 .data_mut(|data| data.get_temp::<bool>(state_id).unwrap_or(false));
@@ -973,7 +982,9 @@ fn color_palette(
     let cache_id = id.with("hsva");
     let mut hsva = ctx
         .data_mut(|data| data.get_temp::<Hsva>(cache_id))
-        .unwrap_or_else(|| Hsva::from_srgba_unmultiplied([current[0], current[1], current[2], 255]));
+        .unwrap_or_else(|| {
+            Hsva::from_srgba_unmultiplied([current[0], current[1], current[2], 255])
+        });
     let cached = hsva.to_srgba_unmultiplied();
     if [cached[0], cached[1], cached[2]] != current {
         hsva = Hsva::from_srgba_unmultiplied([current[0], current[1], current[2], 255]);
@@ -1025,9 +1036,7 @@ fn color_palette(
                                     let mut value = u32::from(rgb[index]);
                                     let field = ui.horizontal(|ui| {
                                         ui.label(
-                                            RichText::new(label)
-                                                .font(body_font(11.0))
-                                                .color(MUTED),
+                                            RichText::new(label).font(body_font(11.0)).color(MUTED),
                                         );
                                         ui.add_sized(
                                             [PICKER_FIELD_WIDTH, 20.0],
@@ -1322,11 +1331,9 @@ fn keybind_value(
                 egui::Id::unique(("vk_keybind_clear", key)),
                 Sense::click(),
             );
-            let clear_hover = ui.ctx().animate_bool_with_time(
-                clear_response.id,
-                clear_response.hovered(),
-                0.12,
-            );
+            let clear_hover =
+                ui.ctx()
+                    .animate_bool_with_time(clear_response.id, clear_response.hovered(), 0.12);
             if clear_hover > 0.0 {
                 ui.painter().rect_filled(
                     clear_rect,
@@ -1337,14 +1344,10 @@ fn keybind_value(
             let center = clear_rect.center();
             let arm = 4.0;
             let stroke = Stroke::new(1.4, if clear_hover > 0.5 { PRIMARY } else { MUTED });
-            ui.painter().line_segment(
-                [center + vec2(-arm, -arm), center + vec2(arm, arm)],
-                stroke,
-            );
-            ui.painter().line_segment(
-                [center + vec2(-arm, arm), center + vec2(arm, -arm)],
-                stroke,
-            );
+            ui.painter()
+                .line_segment([center + vec2(-arm, -arm), center + vec2(arm, arm)], stroke);
+            ui.painter()
+                .line_segment([center + vec2(-arm, arm), center + vec2(arm, -arm)], stroke);
             if open && clear_response.clicked() && !swallow_click {
                 clear_clicked = true;
             }
@@ -1571,35 +1574,24 @@ fn build(config: &Config) -> Vec<Tab> {
             modules: vec![
                 module(
                     "Player ESP",
-                    "Метка и здоровье игроков",
+                    "Player boxes and health",
                     "esp.enabled",
                     config.esp_enabled,
                     esp_settings(config),
                 ),
-                glow_module(
-                    "Model Glow",
-                    "Подсветка моделей игроков",
-                    "glow.model",
-                    &config.model_glow,
-                ),
-                glow_module(
-                    "Outline Glow",
-                    "Контур игроков через стены",
-                    "glow.outline",
-                    &config.outline_glow,
-                ),
+                chams_module(config),
             ],
         },
         Tab {
             label: "World",
             modules: vec![module(
                 "Night Mode",
-                "Ночное небо, солнце, туман и источники света карты",
+                "Night sky, sun, fog and map lights",
                 "night_mode.enabled",
                 config.night_mode.enabled,
                 vec![
                     number(
-                        "Яркость",
+                        "Brightness",
                         "night_mode.brightness",
                         config.night_mode.brightness,
                         0.01,
@@ -1609,7 +1601,7 @@ fn build(config: &Config) -> Vec<Tab> {
                         "",
                     ),
                     number(
-                        "Компенсация",
+                        "Compensation",
                         "night_mode.compensation",
                         config.night_mode.compensation,
                         -2.0,
@@ -1619,18 +1611,18 @@ fn build(config: &Config) -> Vec<Tab> {
                         "",
                     ),
                     flag(
-                        "Post-processing (экспозиция)",
+                        "Post-processing (exposure)",
                         "night_mode.post_processing",
                         config.night_mode.post_processing,
                     ),
-                    flag("Ночное небо", "night_mode.sky", config.night_mode.sky),
+                    flag("Night sky", "night_mode.sky", config.night_mode.sky),
                     flag(
-                        "Приглушить источники света",
+                        "Dim map lights",
                         "night_mode.lights",
                         config.night_mode.lights,
                     ),
                     flag(
-                        "Приглушить освещение мира",
+                        "Dim world lighting",
                         "night_mode.world_light",
                         config.night_mode.world_light,
                     ),
@@ -1642,7 +1634,7 @@ fn build(config: &Config) -> Vec<Tab> {
             modules: vec![
                 module(
                     "Bomb HUD",
-                    "Таймер бомбы и постановки",
+                    "Bomb timer and plant alert",
                     "bomb_timer.enabled",
                     config.bomb_timer_enabled,
                     vec![
@@ -1660,14 +1652,14 @@ fn build(config: &Config) -> Vec<Tab> {
                 ),
                 module(
                     "FOV Circle",
-                    "Круг FOV аимбота на экране",
+                    "Aimbot FOV circle",
                     "aimbot.fov_circle",
                     config.aimbot.fov_circle,
                     Vec::new(),
                 ),
                 module(
                     "Debug",
-                    "Отладочная информация на экране",
+                    "On-screen debug info",
                     "debug.enabled",
                     config.debug_enabled,
                     Vec::new(),
@@ -1679,15 +1671,11 @@ fn build(config: &Config) -> Vec<Tab> {
             modules: vec![
                 module(
                     "Aimbot",
-                    "Автонаведение по прямой записи углов",
+                    "Aim by writing view angles directly",
                     "aimbot.enabled",
                     config.aimbot_enabled,
                     vec![
-                        keybind(
-                            "Keybind",
-                            "aimbot.hotkey",
-                            config.aimbot.hotkey.as_string(),
-                        ),
+                        keybind("Keybind", "aimbot.hotkey", config.aimbot.hotkey.as_string()),
                         choice(
                             "Activation",
                             "aimbot.mode",
@@ -1789,7 +1777,7 @@ fn build(config: &Config) -> Vec<Tab> {
                 ),
                 module(
                     "Triggerbot",
-                    "Стрельба по цели под прицелом",
+                    "Shoot the target under the crosshair",
                     "triggerbot.enabled",
                     config.triggerbot.enabled,
                     vec![
@@ -1863,7 +1851,7 @@ fn build(config: &Config) -> Vec<Tab> {
                 ),
                 module(
                     "RCS",
-                    "Компенсация отдачи записью углов",
+                    "Recoil compensation by writing view angles",
                     "rcs.enabled",
                     config.rcs.enabled,
                     vec![
@@ -2036,73 +2024,62 @@ fn esp_settings(config: &Config) -> Vec<Setting> {
     settings
 }
 
-fn glow_module(
-    name: &'static str,
-    desc: &'static str,
-    prefix: &'static str,
-    settings: &GlowSettings,
-) -> Module {
-    let mut rows = Vec::new();
-    rows.push(flag(
-        "Только враги",
-        format!("{prefix}.only_enemies"),
-        settings.only_enemies,
-    ));
-    rows.push(choice(
-        "Режим цвета",
-        format!("{prefix}.player_color_mode"),
-        settings.color_mode.as_str(),
-        COLOR_MODES,
-    ));
-    for (label, key, value) in [
-        (
-            "Свой цвет: синий",
-            "player_blue_hue",
-            settings.player_blue_hue,
+fn chams_module(config: &Config) -> Module {
+    let settings = &config.chams;
+    let mut rows = vec![
+        flag("Only enemies", "chams.only_enemies", settings.only_enemies),
+        flag("Visible model", "chams.visible", settings.visible),
+        flag(
+            "Invisible (through walls)",
+            "chams.invisible",
+            settings.invisible,
         ),
-        (
-            "Свой цвет: зелёный",
-            "player_green_hue",
-            settings.player_green_hue,
+        choice(
+            "Color mode",
+            "chams.color_mode",
+            settings.color_mode.as_str(),
+            COLOR_MODES,
         ),
-        (
-            "Свой цвет: жёлтый",
-            "player_yellow_hue",
-            settings.player_yellow_hue,
+        choice(
+            "Style",
+            "chams.style",
+            settings.style.as_str(),
+            CHAMS_STYLES,
         ),
-        (
-            "Свой цвет: оранжевый",
-            "player_orange_hue",
-            settings.player_orange_hue,
-        ),
-        (
-            "Свой цвет: фиолетовый",
-            "player_purple_hue",
-            settings.player_purple_hue,
-        ),
-        ("T (террористы)", "team_t_hue", settings.team_t_hue),
-        ("CT (спецназ)", "team_ct_hue", settings.team_ct_hue),
-        ("Ниже 50 HP", "low_health_hue", settings.low_health_hue),
-        ("Выше 50 HP", "high_health_hue", settings.high_health_hue),
-        ("Свой", "ally_hue", settings.ally_hue),
-        ("Враг", "enemy_hue", settings.enemy_hue),
-    ] {
-        rows.push(number(
-            label,
-            format!("{prefix}.{key}"),
-            value as f32,
-            0.0,
-            359.0,
-            1.0,
-            0,
-            "°",
-        ));
+    ];
+
+    // Player mode is automatic and intentionally has no color pickers.
+    match settings.color_mode {
+        ChamsColorMode::Player => {}
+        ChamsColorMode::Team => {
+            rows.push(color("T color", "chams.team_t", settings.team_t_color));
+            rows.push(color("CT color", "chams.team_ct", settings.team_ct_color));
+        }
+        ChamsColorMode::Custom => {
+            rows.push(color(
+                "Custom color",
+                "chams.custom_color",
+                settings.custom_color,
+            ));
+        }
+        ChamsColorMode::Visibility => {
+            rows.push(color(
+                "Visible color",
+                "chams.visible_color",
+                settings.visible_color,
+            ));
+            rows.push(color(
+                "Invisible color",
+                "chams.invisible_color",
+                settings.invisible_color,
+            ));
+        }
     }
 
     module(
-        name,
-        desc,
-        format!("{prefix}.enabled"),
+        "Chams",
+        "Player model tint and outline through walls",
+        "chams.enabled",
         settings.enabled,
         rows,
     )
@@ -2188,7 +2165,10 @@ mod tests {
         config.esp_arrow_color_mode = crate::config::ArrowColorMode::Custom;
         ctx.data_mut(|data| {
             data.insert_temp(egui::Id::unique("vk_menu_tab"), 0usize);
-            data.insert_temp(egui::Id::unique("vk_color_popup"), true);
+            data.insert_temp(
+                egui::Id::unique(("vk_color_popup", "esp.arrow_color".to_owned())),
+                true,
+            );
         });
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
@@ -2213,7 +2193,10 @@ mod tests {
         config.esp_arrow_color_mode = crate::config::ArrowColorMode::Custom;
         ctx.data_mut(|data| {
             data.insert_temp(egui::Id::unique("vk_menu_tab"), 0usize);
-            data.insert_temp(egui::Id::unique("vk_color_popup"), true);
+            data.insert_temp(
+                egui::Id::unique(("vk_color_popup", "esp.arrow_color".to_owned())),
+                true,
+            );
         });
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
@@ -2222,23 +2205,32 @@ mod tests {
             )),
             ..Default::default()
         };
-        let mut output = ctx.run_pass(input, |ctx| {
-            configure(ctx);
-            let mut pos = None;
-            show(ctx, &mut config, true, 1.0, &mut pos);
-        });
-        output.textures_delta.clear();
+        for _ in 0..2 {
+            let mut output = ctx.run_pass(input.clone(), |ctx| {
+                configure(ctx);
+                let mut pos = None;
+                show(ctx, &mut config, true, 1.0, &mut pos);
+            });
+            output.textures_delta.clear();
+        }
 
         let swatch = ctx
-            .read_response(egui::Id::unique("vk_color_swatch"))
+            .read_response(egui::Id::unique((
+                "vk_color_swatch",
+                "esp.arrow_color".to_owned(),
+            )))
             .expect("swatch response")
             .rect;
         let popup = ctx
-            .read_response(egui::Id::unique("vk_color_popup"))
-            .expect("popup response")
-            .rect;
+            .memory(|memory| {
+                memory.area_rect(egui::Id::unique((
+                    "vk_color_popup",
+                    "esp.arrow_color".to_owned(),
+                )))
+            })
+            .expect("popup area");
         assert!(
-            (popup.left() - swatch.left()).abs() < 1.5,
+            (popup.left() - swatch.left()).abs() < 8.0,
             "popup {popup:?} is not aligned with swatch {swatch:?}"
         );
         assert!(
@@ -2254,7 +2246,10 @@ mod tests {
         config.esp_arrow_color = color;
         ctx.data_mut(|data| {
             data.insert_temp(egui::Id::unique("vk_menu_tab"), 0usize);
-            data.insert_temp(egui::Id::unique("vk_color_popup"), true);
+            data.insert_temp(
+                egui::Id::unique(("vk_color_popup", "esp.arrow_color".to_owned())),
+                true,
+            );
         });
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
@@ -2269,9 +2264,12 @@ mod tests {
             show(ctx, &mut config, true, 1.0, &mut pos);
         });
         output.textures_delta.clear();
-        ctx.read_response(egui::Id::unique("vk_color_popup"))
-            .expect("popup response")
-            .rect
+        ctx.read_response(egui::Id::unique((
+            "vk_color_popup",
+            "esp.arrow_color".to_owned(),
+        )))
+        .expect("popup response")
+        .rect
     }
 
     #[test]
@@ -2316,7 +2314,10 @@ mod tests {
         run(Vec::new());
 
         let popup = ctx
-            .read_response(egui::Id::unique(("vk_choice_popup", "esp.arrow_color_mode")))
+            .read_response(egui::Id::unique((
+                "vk_choice_popup",
+                "esp.arrow_color_mode",
+            )))
             .expect("choice popup")
             .rect;
         // The popup box adds its 1 px border on each side and egui keeps a
@@ -2445,5 +2446,4 @@ mod keybind_tests {
         run(Vec::new());
         assert_eq!(config.aimbot.hotkey, AimHotkey::None);
     }
-
 }

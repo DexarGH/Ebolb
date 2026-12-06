@@ -153,7 +153,7 @@ libebolb.so / ebolb.dll
           │               ├─ game thread: on_game_frame() → Shared::tick()
           │               └─ fallback: 60 Hz polling thread
           ├─ game         entity list, players, C4, view matrix → Snapshot
-          ├─ features     BombTimer / PlantAlert / Esp / Glow → Frame
+          ├─ features     BombTimer / PlantAlert / Esp / Chams → Frame
           ├─ config       mtime reload, atomic save
           ├─ panorama     Frame → HUD/ESP panels + menu
           └─ ingame_ui    SDL input (INSERT, mouse, keyboard, window size)
@@ -174,8 +174,8 @@ ebolb
 │   ├── pattern/            # парсер/сканер паттернов, PatternSpec, Diagnostics
 │   ├── cs2/                # константы, Offsets, сигнатуры
 │   ├── game/               # чтение мира, world-to-screen
-│   ├── features/           # BombTimer, PlantAlert, Esp, ModelGlow, OutlineGlow
-│   ├── config/             # Config, GlowSettings, ConfigStore
+│   ├── features/           # BombTimer, PlantAlert, Esp, Chams
+│   ├── config/             # Config, ChamsSettings, ConfigStore
 │   ├── panorama/           # Panorama HUD/ESP/menu bridge
 │   ├── logging.rs          # файловый лог с EBOLB_LOG
 │   ├── paths.rs            # ~/ebolb
@@ -223,7 +223,7 @@ ebolb
 <details>
 <summary>Why is ESP not drawn / glow not visible?</summary>
 
-ESP рисуется Panorama-панелями; если нет — проверьте строки `panorama:` в `ebolb.log`. Outline glow пишет в `CGlowProperty` каждый тик; если не виден — смещение `m_Glow` устарело (перезапустите `ebolb-dumper`). Model glow повторяет попытки, пока цепочка scene-объекта не разрешится.
+ESP рисуется Panorama-панелями; если нет — проверьте строки `panorama:` в `ebolb.log`. Chams патчит `DrawArray` в `libscenesystem.so` и создаёт нативные материалы через `libmaterialsystem2.so`; при успешном старте в логе есть `chams: DrawArray hooked at ...` и `chams: patched DrawArray vtable entry ...`. Если видно `LoadKV3 failed` или `CreateMaterial failed`, материал стиля не создался. `texture` оставляет оригинальный видимый материал; проход `Invisible (through walls)` по-прежнему использует материал через стены.
 
 </details>
 
@@ -253,7 +253,7 @@ Issues и pull requests приветствуются — обновления с
 
 ### Parts of the code are taken from:
 
-- **Osiris** (оригинальный C++ проект) — базовая архитектура, сигнатуры, оффсеты, логика glow, цвета HSB
+- **Osiris** (оригинальный C++ проект) — базовая архитектура, сигнатуры, оффсеты, логика glow, RGB-цвета
 - **deadlocked** (ветка `rust`) — live `VPhysWorld` BVH, пайплайн карт/BVH, проверка видимости по костям
 
 ## License

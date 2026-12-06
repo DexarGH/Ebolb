@@ -1,0 +1,1269 @@
+use std::collections::HashMap;
+use std::ffi::{c_char, c_void, CString};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
+
+use crate::config::ChamsStyle;
+use crate::cs2::{self, patterns, Offsets};
+use crate::pattern::{self, Resolved};
+use crate::{logging, platform};
+
+const MESH_STRIDE: usize = 0x70;
+const MESH_SCENE_ANIMATABLE: usize = 0x18;
+const MESH_MATERIAL: usize = 0x20;
+const MESH_MATERIAL2: usize = 0x28;
+const MESH_COLOR: usize = 0x50;
+const SCENE_OWNERS: [usize; 2] = [0xB8, 0xC0];
+const ANIMATABLE_TYPE_NAME: &str = "CAnimatableSceneObjectDesc";
+const ANIMATABLE_RENDER_SLOT: usize = 1;
+const ENTITY_OWNER: usize = 0x698;
+const ENTITY_READ_SPAN: usize = 0x1800;
+const UTIL_VECTOR_SIZE: usize = 0x00;
+const UTIL_VECTOR_MEMORY: usize = 0x08;
+const UTIL_VECTOR_MIN_LEN: usize = 0x10;
+const ENTITY_IDENTITY: usize = 0x10;
+const MAX_MESHES: i32 = 4096;
+const VTABLE_TYPE_NAME: &str = "CAggregateSceneObjectDesc";
+const MATERIAL_SYSTEM_INTERFACE: &[u8] = b"VMaterialSystem2_001\0";
+const KV3_UNK0: u64 = 0x4698_06E9_7412_167C;
+const KV3_UNK1: u64 = 0xE737_90B5_3EE6_F2AF;
+
+const FLAT_VISIBLE: &str = r#"<!-- kv3 encoding:text:version{e21c7f3c-8a33-41c5-9977-a76d3a32aa0d} format:generic:version{7412167c-06e9-4698-aff2-e63eb59037e7} -->
+{
+    shader = "csgo_unlitgeneric.vfx"
+    F_PAINT_VERTEX_COLORS = 1
+    g_vColorTint = [1, 1, 1, 1]
+    g_tColor = resource:"materials/default/default_mask_tga_fde710a5.vtex"
+    g_tNormal = resource:"materials/default/default_mask_tga_fde710a5.vtex"
+}"#;
+
+const FLAT_HIDDEN: &str = r#"<!-- kv3 encoding:text:version{e21c7f3c-8a33-41c5-9977-a76d3a32aa0d} format:generic:version{7412167c-06e9-4698-aff2-e63eb59037e7} -->
+{
+    shader = "csgo_unlitgeneric.vfx"
+    F_PAINT_VERTEX_COLORS = 1
+    F_IGNOREZ = 1
+    F_DISABLE_Z_WRITE = 1
+    F_DISABLE_Z_BUFFERING = 1
+    g_vColorTint = [1, 1, 1, 1]
+    g_tColor = resource:"materials/default/default_mask_tga_fde710a5.vtex"
+    g_tNormal = resource:"materials/default/default_mask_tga_b3f4ec4c.vtex"
+}"#;
+
+const METALLIC_VISIBLE: &str = r#"<!-- kv3 encoding:text:version{e21c7f3c-8a33-41c5-9977-a76d3a32aa0d} format:generic:version{7412167c-06e9-4698-aff2-e63eb59037e7} -->
+{
+    shader = "csgo_complex.vfx"
+    F_PAINT_VERTEX_COLORS = 1
+    F_METALNESS_TEXTURE = 0
+    F_ROUGHNESS_TEXTURE = 0
+    g_vColorTint = [1, 1, 1, 1]
+    g_flMetalness = 1.0
+    g_flRoughness = 0.18
+    g_tColor = resource:"materials/default/default_mask_tga_fde710a5.vtex"
+    g_tNormal = resource:"materials/default/default_normal_tga_b3f4ec4c.vtex"
+    g_tAmbientOcclusion = resource:"materials/default/default_mask_tga_fde710a5.vtex"
+}"#;
+
+const METALLIC_HIDDEN: &str = r#"<!-- kv3 encoding:text:version{e21c7f3c-8a33-41c5-9977-a76d3a32aa0d} format:generic:version{7412167c-06e9-4698-aff2-e63eb59037e7} -->
+{
+    shader = "csgo_complex.vfx"
+    F_PAINT_VERTEX_COLORS = 1
+    F_METALNESS_TEXTURE = 0
+    F_ROUGHNESS_TEXTURE = 0
+    F_IGNOREZ = 1
+    F_DISABLE_Z_WRITE = 1
+    F_DISABLE_Z_BUFFERING = 1
+    g_vColorTint = [1, 1, 1, 1]
+    g_flMetalness = 1.0
+    g_flRoughness = 0.18
+    g_tColor = resource:"materials/default/default_mask_tga_fde710a5.vtex"
+    g_tNormal = resource:"materials/default/default_normal_tga_b3f4ec4c.vtex"
+    g_tAmbientOcclusion = resource:"materials/default/default_mask_tga_fde710a5.vtex"
+}"#;
+
+const GLOW_VISIBLE: &str = r#"<!-- kv3 encoding:text:version{e21c7f3c-8a33-41c5-9977-a76d3a32aa0d} format:generic:version{7412167c-06e9-4698-aff2-e63eb59037e7} -->
+{
+    shader = "csgo_complex.vfx"
+    F_SELF_ILLUM = 1
+    F_PAINT_VERTEX_COLORS = 1
+    F_TRANSLUCENT = 1
+    g_vColorTint = [1, 1, 1, 1]
+    g_tColor = resource:"materials/default/default_mask_tga_fde710a5.vtex"
+    g_tNormal = resource:"materials/default/default_normal_tga_b3f4ec4c.vtex"
+    g_tSelfIllumMask = resource:"materials/default/default_mask_tga_fde710a5.vtex"
+    g_tAmbientOcclusion = resource:"materials/default/default_mask_tga_fde710a5.vtex"
+    g_flSelfIllumScale = 1.0
+    g_flSelfIllumBrightness = 1.0
+    g_vSelfIllumTint = [1, 1, 1, 1]
+}"#;
+
+const GLOW_HIDDEN: &str = r#"<!-- kv3 encoding:text:version{e21c7f3c-8a33-41c5-9977-a76d3a32aa0d} format:generic:version{7412167c-06e9-4698-aff2-e63eb59037e7} -->
+{
+    shader = "csgo_complex.vfx"
+    F_SELF_ILLUM = 1
+    F_PAINT_VERTEX_COLORS = 1
+    F_TRANSLUCENT = 1
+    F_IGNOREZ = 1
+    F_DISABLE_Z_WRITE = 1
+    F_DISABLE_Z_BUFFERING = 1
+    g_vColorTint = [1, 1, 1, 1]
+    g_tColor = resource:"materials/default/default_mask_tga_fde710a5.vtex"
+    g_tNormal = resource:"materials/default/default_normal_tga_b3f4ec4c.vtex"
+    g_tSelfIllumMask = resource:"materials/default/default_mask_tga_fde710a5.vtex"
+    g_tAmbientOcclusion = resource:"materials/default/default_mask_tga_fde710a5.vtex"
+    g_flSelfIllumScale = 1.0
+    g_flSelfIllumBrightness = 1.0
+    g_vSelfIllumTint = [1, 1, 1, 1]
+}"#;
+
+type DrawArray = unsafe extern "C" fn(
+    *mut c_void,
+    *mut c_void,
+    *mut c_void,
+    i32,
+    *mut c_void,
+    *mut c_void,
+    *mut c_void,
+    *mut c_void,
+);
+type CreateInterface = unsafe extern "C" fn(*const c_char, *mut i32) -> *mut c_void;
+type LoadKv3 = unsafe extern "C" fn(
+    *mut c_void,
+    *mut c_void,
+    *const c_char,
+    *const Kv3Id,
+    *const c_char,
+    u32,
+) -> bool;
+type CreateMaterial =
+    unsafe extern "C" fn(*mut c_void, *const c_char, *mut c_void, u32, u32) -> *mut *mut c_void;
+
+#[repr(C)]
+struct Kv3Id {
+    name: *const c_char,
+    unk0: u64,
+    unk1: u64,
+}
+
+#[repr(C, align(16))]
+struct Kv3Storage([u8; 0x200]);
+
+#[derive(Clone, Copy, Default)]
+struct MaterialPair {
+    visible: usize,
+    hidden: usize,
+}
+
+#[derive(Default)]
+struct Targets {
+    visible: HashMap<u32, [u8; 4]>,
+    invisible: HashMap<u32, [u8; 4]>,
+    scenes: HashMap<usize, (Option<[u8; 4]>, Option<[u8; 4]>)>,
+    entities: HashMap<usize, (Option<[u8; 4]>, Option<[u8; 4]>)>,
+    entity_system: usize,
+    entity_list: i32,
+    style: ChamsStyle,
+}
+
+struct State {
+    targets: Mutex<Targets>,
+    materials: [MaterialPair; 4],
+}
+
+struct Backup {
+    mesh: usize,
+    material: usize,
+    material2: Option<usize>,
+    color: u32,
+    visible: Option<[u8; 4]>,
+    invisible: Option<[u8; 4]>,
+}
+
+static STATE: OnceLock<State> = OnceLock::new();
+static ORIGINAL_DRAW: AtomicUsize = AtomicUsize::new(0);
+static ORIGINAL_ANIMATABLE: AtomicUsize = AtomicUsize::new(0);
+static INSTALLED: AtomicBool = AtomicBool::new(false);
+static INSTALL_LOCK: Mutex<()> = Mutex::new(());
+static DRAW_HOOK_CALLED: AtomicBool = AtomicBool::new(false);
+static ANIMATABLE_HOOK_CALLED: AtomicBool = AtomicBool::new(false);
+static TARGETS_LOGGED: AtomicBool = AtomicBool::new(false);
+static MATCH_LOGGED: AtomicBool = AtomicBool::new(false);
+static ANIMATABLE_MATCH_LOGGED: AtomicBool = AtomicBool::new(false);
+static NO_MATCH_LOGGED: AtomicBool = AtomicBool::new(false);
+static HOOK_WITH_TARGETS: AtomicUsize = AtomicUsize::new(0);
+static SCENE_MATCH_LOGGED: AtomicBool = AtomicBool::new(false);
+static SCENE_OFFSETS_LOGGED: AtomicBool = AtomicBool::new(false);
+static OWNER_SLOTS_LOGGED: AtomicBool = AtomicBool::new(false);
+static ANIMATABLE_OWNER_SLOTS_LOGGED: AtomicBool = AtomicBool::new(false);
+
+pub fn install() -> bool {
+    if INSTALLED.load(Ordering::Acquire) {
+        return true;
+    }
+    let _guard = INSTALL_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if INSTALLED.load(Ordering::Acquire) {
+        return true;
+    }
+
+    let Some(scenesystem) = platform::find_module("libscenesystem.so") else {
+        logging::warn("chams: libscenesystem.so is not loaded");
+        return false;
+    };
+    let Some(draw_array) = resolve_draw_array(&scenesystem) else {
+        logging::warn("chams: DrawArray signature not found");
+        return false;
+    };
+    let animatable_entry =
+        find_vtable_entry_for_type(&scenesystem, ANIMATABLE_TYPE_NAME, ANIMATABLE_RENDER_SLOT);
+    if animatable_entry.is_none() {
+        logging::warn("chams: CAnimatableSceneObjectDesc vtable entry not found");
+    }
+    let mut entries: Vec<(usize, usize, bool)> = find_vtable_entries(&scenesystem, draw_array)
+        .into_iter()
+        .map(|(entry, slot)| (entry, slot, false))
+        .collect();
+    if let Some(entry) = animatable_entry {
+        if let Some(existing) = entries.iter_mut().find(|(known, _, _)| *known == entry) {
+            existing.2 = true;
+        } else {
+            entries.push((entry, ANIMATABLE_RENDER_SLOT, true));
+        }
+    }
+    if entries.is_empty() {
+        logging::warn("chams: DrawArray vtable entry not found");
+        return false;
+    }
+    let Some(materials) = create_materials() else {
+        logging::warn("chams: could not create materials");
+        return false;
+    };
+
+    let _ = STATE.set(State {
+        targets: Mutex::new(Targets::default()),
+        materials,
+    });
+
+    let mut patched = 0;
+    for (entry, slot, animatable) in entries {
+        let Some(original) = (unsafe { platform::read::<usize>(entry) }) else {
+            logging::warn(format!("chams: vtable entry {entry:#x} is unreadable"));
+            continue;
+        };
+        if original == 0 {
+            continue;
+        }
+        let replacement = if animatable {
+            animatable_hook as *const () as usize
+        } else {
+            draw_array_hook as *const () as usize
+        };
+        if patch_vtable_entry(entry, replacement) {
+            if animatable {
+                ORIGINAL_ANIMATABLE.store(original, Ordering::Release);
+            } else {
+                ORIGINAL_DRAW.store(original, Ordering::Release);
+            }
+            patched += 1;
+            logging::info(format!(
+                "chams: patched {} vtable entry {entry:#x} (slot {slot}) func={original:#x}",
+                if animatable { "animatable" } else { "draw" }
+            ));
+        }
+    }
+    if patched == 0 {
+        logging::warn("chams: could not patch DrawArray vtable entry");
+        return false;
+    }
+
+    INSTALLED.store(true, Ordering::Release);
+    logging::info(format!(
+        "chams: DrawArray hooked at {draw_array:#x}, {patched} vtable entry(s)"
+    ));
+    true
+}
+
+pub fn update_targets(
+    visible: &[(usize, [u8; 4])],
+    invisible: &[(usize, [u8; 4])],
+    style: ChamsStyle,
+    offsets: &Offsets,
+) {
+    let Some(state) = STATE.get() else {
+        return;
+    };
+    let Ok(mut targets) = state.targets.try_lock() else {
+        return;
+    };
+    targets.visible.clear();
+    targets.invisible.clear();
+    targets.scenes.clear();
+    targets.entities.clear();
+    targets.entity_list = offsets.entity_list;
+    targets.entity_system = unsafe { platform::read_ptr(offsets.entity_system) }.unwrap_or(0);
+    targets.style = style;
+
+    if !SCENE_OFFSETS_LOGGED.swap(true, Ordering::Relaxed) {
+        logging::info(format!(
+            "chams: scene offsets render_component={:#x} updaters={:#x} updater={:#x} handle={:#x}",
+            offsets.render_component,
+            offsets.scene_object_updaters,
+            offsets.scene_object_updater,
+            offsets.player_scene_object_updater_handle,
+        ));
+    }
+
+    let ranges = platform::readable_ranges();
+    for &(entity, color) in visible {
+        if let Some(handle) = entity_handle(entity, &ranges) {
+            targets.visible.insert(handle, color);
+        }
+        insert_entity(&mut targets.entities, entity, color, true);
+        insert_scenes(&mut targets.scenes, entity, color, true, offsets, &ranges);
+    }
+    for &(entity, color) in invisible {
+        if let Some(handle) = entity_handle(entity, &ranges) {
+            targets.invisible.insert(handle, color);
+        }
+        insert_entity(&mut targets.entities, entity, color, false);
+        insert_scenes(&mut targets.scenes, entity, color, false, offsets, &ranges);
+    }
+
+    if (!visible.is_empty() || !invisible.is_empty())
+        && !TARGETS_LOGGED.swap(true, Ordering::Relaxed)
+    {
+        let handles: Vec<u32> = targets
+            .visible
+            .keys()
+            .chain(targets.invisible.keys())
+            .take(8)
+            .copied()
+            .collect();
+        let scenes: Vec<usize> = targets.scenes.keys().take(8).copied().collect();
+        logging::info(format!(
+            "chams: targets entities visible={} invisible={}, handles={}/{}, scenes={}, entities={}, handle_sample={handles:x?} scene_sample={scenes:x?}",
+            visible.len(),
+            invisible.len(),
+            targets.visible.len(),
+            targets.invisible.len(),
+            targets.scenes.len(),
+            targets.entities.len(),
+        ));
+    }
+}
+
+fn insert_entity(
+    entities: &mut HashMap<usize, (Option<[u8; 4]>, Option<[u8; 4]>)>,
+    entity: usize,
+    color: [u8; 4],
+    visible: bool,
+) {
+    if entity == 0 {
+        return;
+    }
+    let entry = entities.entry(entity).or_insert((None, None));
+    if visible {
+        entry.0 = Some(color);
+    } else {
+        entry.1 = Some(color);
+    }
+}
+
+fn insert_scenes(
+    scenes: &mut HashMap<usize, (Option<[u8; 4]>, Option<[u8; 4]>)>,
+    entity: usize,
+    color: [u8; 4],
+    visible: bool,
+    offsets: &Offsets,
+    ranges: &[(usize, usize)],
+) {
+    for scene in entity_scenes(entity, offsets, ranges) {
+        let entry = scenes.entry(scene).or_insert((None, None));
+        if visible {
+            entry.0 = Some(color);
+        } else {
+            entry.1 = Some(color);
+        }
+    }
+}
+
+fn entity_scenes(entity: usize, offsets: &Offsets, ranges: &[(usize, usize)]) -> Vec<usize> {
+    let mut scenes = Vec::new();
+    if offsets.scene_object_updater > 0 {
+        if offsets.player_scene_object_updater_handle > 0 {
+            if let Some(handle) =
+                field_ptr(entity, offsets.player_scene_object_updater_handle, ranges)
+                    .and_then(|address| unsafe { platform::read_ptr(address) })
+            {
+                if let Some(scene) = scene_from_handle(handle, offsets.scene_object_updater, ranges)
+                {
+                    push_scene(&mut scenes, scene);
+                }
+            }
+        }
+
+        if offsets.render_component > 0 && offsets.scene_object_updaters > 0 {
+            if let Some(render_component) = field_ptr(entity, offsets.render_component, ranges)
+                .and_then(|address| unsafe { platform::read_ptr(address) })
+            {
+                if let Some(base) = offset_address(render_component, offsets.scene_object_updaters)
+                {
+                    if let Some((memory, size)) = scene_objects(base, ranges) {
+                        for index in 0..size {
+                            let Some(handle_address) = memory.checked_add(index * 8) else {
+                                break;
+                            };
+                            if !platform::contains_readable(
+                                ranges,
+                                handle_address,
+                                std::mem::size_of::<usize>(),
+                            ) {
+                                break;
+                            }
+                            let Some(handle) = (unsafe { platform::read_ptr(handle_address) })
+                            else {
+                                continue;
+                            };
+                            if let Some(scene) =
+                                scene_from_handle(handle, offsets.scene_object_updater, ranges)
+                            {
+                                push_scene(&mut scenes, scene);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    scenes
+}
+
+fn scene_objects(base: usize, ranges: &[(usize, usize)]) -> Option<(usize, usize)> {
+    if !platform::contains_readable(ranges, base, UTIL_VECTOR_MIN_LEN) {
+        return None;
+    }
+    let size = unsafe { platform::read::<i32>(base + UTIL_VECTOR_SIZE) }?;
+    let memory = unsafe { platform::read_ptr(base + UTIL_VECTOR_MEMORY) }?;
+    if memory == 0 || !(1..=64).contains(&size) {
+        return None;
+    }
+    if !platform::contains_readable(ranges, memory, size as usize * std::mem::size_of::<usize>()) {
+        return None;
+    }
+    Some((memory, size as usize))
+}
+
+fn scene_from_handle(
+    handle: usize,
+    scene_object_updater: i32,
+    ranges: &[(usize, usize)],
+) -> Option<usize> {
+    let address = offset_address(handle, scene_object_updater)?;
+    if !platform::contains_readable(ranges, address, std::mem::size_of::<usize>()) {
+        return None;
+    }
+    unsafe { platform::read_ptr(address) }
+}
+
+fn field_ptr(base: usize, offset: i32, ranges: &[(usize, usize)]) -> Option<usize> {
+    let address = offset_address(base, offset)?;
+    platform::contains_readable(ranges, address, std::mem::size_of::<usize>()).then_some(address)
+}
+
+fn offset_address(base: usize, offset: i32) -> Option<usize> {
+    if offset <= 0 {
+        return None;
+    }
+    base.checked_add(offset as usize)
+}
+
+fn push_scene(scenes: &mut Vec<usize>, scene: usize) {
+    if scene != 0 && !scenes.contains(&scene) {
+        scenes.push(scene);
+    }
+}
+
+fn resolve_draw_array(module: &platform::Module) -> Option<usize> {
+    match pattern::resolve(module, &patterns::SCENE_DRAW_ARRAY) {
+        Ok(Resolved::Address(address)) if address != 0 => Some(address),
+        _ => None,
+    }
+}
+
+fn find_vtable_entries(module: &platform::Module, draw_array: usize) -> Vec<(usize, usize)> {
+    let ranges = platform::readable_ranges();
+    let mut entries = Vec::new();
+    for segment in module.segments() {
+        if segment.contains(draw_array) {
+            continue;
+        }
+        let bytes = unsafe { module.segment_bytes(segment) };
+        if bytes.len() < std::mem::size_of::<usize>() {
+            continue;
+        }
+        let last = bytes.len() - std::mem::size_of::<usize>();
+        for offset in (0..=last).step_by(std::mem::size_of::<usize>()) {
+            let mut word = [0u8; std::mem::size_of::<usize>()];
+            word.copy_from_slice(&bytes[offset..offset + std::mem::size_of::<usize>()]);
+            if usize::from_le_bytes(word) != draw_array {
+                continue;
+            }
+            let entry = segment.start + offset;
+            if !platform::contains_readable(&ranges, entry, std::mem::size_of::<usize>()) {
+                continue;
+            }
+            if let Some(slot) = vtable_slot(entry, &ranges, VTABLE_TYPE_NAME) {
+                if !entries.iter().any(|(known, _)| *known == entry) {
+                    entries.push((entry, slot));
+                }
+            }
+        }
+    }
+    entries
+}
+
+fn find_vtable_entry_for_type(
+    module: &platform::Module,
+    type_name: &str,
+    slot: usize,
+) -> Option<usize> {
+    let ranges = platform::readable_ranges();
+    let needle = type_name.as_bytes();
+    let mut names = Vec::new();
+    for segment in module.segments() {
+        let bytes = unsafe { module.segment_bytes(segment) };
+        let mut start = 0;
+        while let Some(offset) = bytes[start..]
+            .windows(needle.len())
+            .position(|window| window == needle)
+        {
+            names.push(segment.start + start + offset);
+            start += offset + 1;
+        }
+    }
+
+    for name in names {
+        for prefix in 0..=4 {
+            let Some(name) = name.checked_sub(prefix) else {
+                continue;
+            };
+            for segment in module.segments() {
+                let bytes = unsafe { module.segment_bytes(segment) };
+                if bytes.len() < std::mem::size_of::<usize>() {
+                    continue;
+                }
+                let last = bytes.len() - std::mem::size_of::<usize>();
+                for offset in (0..=last).step_by(std::mem::size_of::<usize>()) {
+                    let mut word = [0u8; std::mem::size_of::<usize>()];
+                    word.copy_from_slice(&bytes[offset..offset + std::mem::size_of::<usize>()]);
+                    if usize::from_le_bytes(word) != name {
+                        continue;
+                    }
+                    let Some(typeinfo) =
+                        (segment.start + offset).checked_sub(std::mem::size_of::<usize>())
+                    else {
+                        continue;
+                    };
+                    for data in module.segments() {
+                        let data_bytes = unsafe { module.segment_bytes(data) };
+                        if data_bytes.len() < std::mem::size_of::<usize>() {
+                            continue;
+                        }
+                        let data_last = data_bytes.len() - std::mem::size_of::<usize>();
+                        for data_offset in (0..=data_last).step_by(std::mem::size_of::<usize>()) {
+                            let mut data_word = [0u8; std::mem::size_of::<usize>()];
+                            data_word.copy_from_slice(
+                                &data_bytes
+                                    [data_offset..data_offset + std::mem::size_of::<usize>()],
+                            );
+                            if usize::from_le_bytes(data_word) != typeinfo {
+                                continue;
+                            }
+                            let Some(entry) = (data.start + data_offset)
+                                .checked_add(8 + slot * std::mem::size_of::<usize>())
+                            else {
+                                continue;
+                            };
+                            if vtable_slot(entry, &ranges, type_name) == Some(slot) {
+                                return Some(entry);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn vtable_slot(entry: usize, ranges: &[(usize, usize)], type_name: &str) -> Option<usize> {
+    for slot in 0..64usize {
+        let vtable = entry.checked_sub(slot.checked_mul(std::mem::size_of::<usize>())?)?;
+        let typeinfo_address = vtable.checked_sub(std::mem::size_of::<usize>())?;
+        let offset_to_top = vtable.checked_sub(2 * std::mem::size_of::<usize>())?;
+        if !platform::contains_readable(ranges, typeinfo_address, std::mem::size_of::<usize>())
+            || !platform::contains_readable(ranges, offset_to_top, std::mem::size_of::<usize>())
+        {
+            continue;
+        }
+        if unsafe { platform::read::<usize>(offset_to_top) } != Some(0) {
+            continue;
+        }
+        let typeinfo = unsafe { platform::read::<usize>(typeinfo_address) }?;
+        if typeinfo == 0 || !platform::contains_readable(ranges, typeinfo + 8, 8) {
+            continue;
+        }
+        let name = unsafe { platform::read::<usize>(typeinfo + 8) }?;
+        let Some(name) = platform::read_cstring(name, 128) else {
+            continue;
+        };
+        if name.contains(type_name) {
+            return Some(slot);
+        }
+    }
+    None
+}
+
+fn patch_vtable_entry(entry: usize, replacement: usize) -> bool {
+    if !unsafe {
+        platform::protect(
+            entry,
+            std::mem::size_of::<usize>(),
+            platform::Protection::ReadWrite,
+        )
+    } {
+        return false;
+    }
+    let written = unsafe { platform::write::<usize>(entry, replacement) };
+    let _ = unsafe {
+        platform::protect(
+            entry,
+            std::mem::size_of::<usize>(),
+            platform::Protection::ReadOnly,
+        )
+    };
+    written
+}
+
+fn create_materials() -> Option<[MaterialPair; 4]> {
+    let materialsystem = platform::find_module("libmaterialsystem2.so")?;
+    let tier0 = platform::find_module("libtier0.so")?;
+    let system = create_interface(&materialsystem)?;
+    let create = create_material_fn(system)?;
+    let load = load_kv3_fn(&tier0)?;
+
+    let flat = create_pair(system, create, load, ChamsStyle::Flat)?;
+    let mut result = [flat; 4];
+    result[style_index(ChamsStyle::Metallic)] =
+        create_pair(system, create, load, ChamsStyle::Metallic).unwrap_or(flat);
+    result[style_index(ChamsStyle::Glow)] =
+        create_pair(system, create, load, ChamsStyle::Glow).unwrap_or(flat);
+    result[style_index(ChamsStyle::Texture)] = create_texture(system, create, load, flat);
+    Some(result)
+}
+
+fn create_interface(module: &platform::Module) -> Option<usize> {
+    let symbol = symbol(module, c"CreateInterface")?;
+    let create: CreateInterface = unsafe { std::mem::transmute(symbol) };
+    let mut return_code = 0;
+    let interface = unsafe {
+        create(
+            MATERIAL_SYSTEM_INTERFACE.as_ptr() as *const c_char,
+            &mut return_code,
+        )
+    };
+    if interface.is_null() || return_code != 0 {
+        None
+    } else {
+        Some(interface as usize)
+    }
+}
+
+fn create_material_fn(system: usize) -> Option<CreateMaterial> {
+    let ranges = platform::readable_ranges();
+    if !platform::contains_readable(&ranges, system, std::mem::size_of::<usize>()) {
+        return None;
+    }
+    let vtable = unsafe { platform::read::<usize>(system) }?;
+    let slot = vtable.checked_add(28 * std::mem::size_of::<usize>())?;
+    if !platform::contains_readable(&ranges, slot, std::mem::size_of::<usize>()) {
+        return None;
+    }
+    let function = unsafe { platform::read::<usize>(slot) }?;
+    if function == 0 {
+        return None;
+    }
+    Some(unsafe { std::mem::transmute(function) })
+}
+
+fn load_kv3_fn(module: &platform::Module) -> Option<LoadKv3> {
+    let symbol = symbol(
+        module,
+        c"_Z7LoadKV3P10KeyValues3P10CUtlStringPKcRK7KV3ID_tS4_j",
+    )
+    .or_else(|| {
+        let address = module.base().checked_add(0x206ac0)?;
+        module.contains(address).then_some(address)
+    })?;
+    Some(unsafe { std::mem::transmute(symbol) })
+}
+
+fn symbol(module: &platform::Module, name: &std::ffi::CStr) -> Option<usize> {
+    let path = CString::new(module.path().to_string_lossy().as_bytes()).ok()?;
+    let handle = unsafe { libc::dlopen(path.as_ptr(), libc::RTLD_NOW) };
+    if handle.is_null() {
+        return None;
+    }
+    let symbol = unsafe { libc::dlsym(handle, name.as_ptr()) };
+    (!symbol.is_null()).then_some(symbol as usize)
+}
+
+fn create_pair(
+    system: usize,
+    create: CreateMaterial,
+    load: LoadKv3,
+    style: ChamsStyle,
+) -> Option<MaterialPair> {
+    let visible_name = format!("materials/ebolb/chams_{}_visible.vmat", style.as_str());
+    let hidden_name = format!("materials/ebolb/chams_{}_hidden.vmat", style.as_str());
+    let (visible_text, hidden_text) = match style {
+        ChamsStyle::Flat => (FLAT_VISIBLE, FLAT_HIDDEN),
+        ChamsStyle::Metallic => (METALLIC_VISIBLE, METALLIC_HIDDEN),
+        ChamsStyle::Glow => (GLOW_VISIBLE, GLOW_HIDDEN),
+        ChamsStyle::Texture => (FLAT_VISIBLE, FLAT_HIDDEN),
+    };
+    let visible = create_material(system, create, load, &visible_name, visible_text)?;
+    let hidden = create_material(system, create, load, &hidden_name, hidden_text)?;
+    Some(MaterialPair { visible, hidden })
+}
+
+fn create_texture(
+    system: usize,
+    create: CreateMaterial,
+    load: LoadKv3,
+    fallback: MaterialPair,
+) -> MaterialPair {
+    let hidden = create_material(
+        system,
+        create,
+        load,
+        "materials/ebolb/chams_texture_hidden.vmat",
+        FLAT_HIDDEN,
+    )
+    .unwrap_or(fallback.hidden);
+    MaterialPair { visible: 0, hidden }
+}
+
+fn create_material(
+    system: usize,
+    create: CreateMaterial,
+    load: LoadKv3,
+    name: &str,
+    text: &str,
+) -> Option<usize> {
+    let name = CString::new(name).ok()?;
+    let text = CString::new(text).ok()?;
+    let mut storage = Kv3Storage([0; 0x200]);
+    let kv3 = unsafe { storage.0.as_mut_ptr().add(0x100) as *mut c_void };
+    let mut id = Kv3Id {
+        name: c"generic".as_ptr(),
+        unk0: KV3_UNK0,
+        unk1: KV3_UNK1,
+    };
+
+    let mut loaded = unsafe {
+        load(
+            kv3,
+            std::ptr::null_mut(),
+            text.as_ptr(),
+            &id,
+            std::ptr::null(),
+            0,
+        )
+    };
+    if !loaded {
+        storage.0.fill(0);
+        id.name = name.as_ptr();
+        loaded = unsafe {
+            load(
+                kv3,
+                std::ptr::null_mut(),
+                text.as_ptr(),
+                &id,
+                std::ptr::null(),
+                0,
+            )
+        };
+    }
+    if !loaded {
+        logging::warn(format!(
+            "chams: LoadKV3 failed for {}",
+            name.to_string_lossy()
+        ));
+        return None;
+    }
+
+    let binding = unsafe { create(system as *mut c_void, name.as_ptr(), kv3, 0, 1) };
+    if binding.is_null() {
+        logging::warn(format!(
+            "chams: CreateMaterial failed for {}",
+            name.to_string_lossy()
+        ));
+        return None;
+    }
+    let material = unsafe { *binding } as usize;
+    (material != 0).then_some(material)
+}
+
+unsafe fn render_hook(
+    original: usize,
+    animatable: bool,
+    descriptor: *mut c_void,
+    render_context: *mut c_void,
+    mesh_array: *mut c_void,
+    count: i32,
+    scene_view: *mut c_void,
+    scene_layer: *mut c_void,
+    draw_context: *mut c_void,
+    frame_stats: *mut c_void,
+) {
+    if original == 0 {
+        return;
+    }
+    let original: DrawArray = std::mem::transmute(original);
+    if mesh_array.is_null() || count <= 0 {
+        original(
+            descriptor,
+            render_context,
+            mesh_array,
+            count,
+            scene_view,
+            scene_layer,
+            draw_context,
+            frame_stats,
+        );
+        return;
+    }
+
+    let Some(state) = STATE.get() else {
+        original(
+            descriptor,
+            render_context,
+            mesh_array,
+            count,
+            scene_view,
+            scene_layer,
+            draw_context,
+            frame_stats,
+        );
+        return;
+    };
+    let Ok(targets) = state.targets.try_lock() else {
+        original(
+            descriptor,
+            render_context,
+            mesh_array,
+            count,
+            scene_view,
+            scene_layer,
+            draw_context,
+            frame_stats,
+        );
+        return;
+    };
+    if targets.visible.is_empty() && targets.invisible.is_empty() {
+        original(
+            descriptor,
+            render_context,
+            mesh_array,
+            count,
+            scene_view,
+            scene_layer,
+            draw_context,
+            frame_stats,
+        );
+        return;
+    }
+
+    let count = count.min(MAX_MESHES) as usize;
+    let Some(span) = count.checked_mul(MESH_STRIDE) else {
+        original(
+            descriptor,
+            render_context,
+            mesh_array,
+            count as i32,
+            scene_view,
+            scene_layer,
+            draw_context,
+            frame_stats,
+        );
+        return;
+    };
+    let ranges = platform::readable_ranges();
+    if !platform::contains_readable(&ranges, mesh_array as usize, span) {
+        original(
+            descriptor,
+            render_context,
+            mesh_array,
+            count as i32,
+            scene_view,
+            scene_layer,
+            draw_context,
+            frame_stats,
+        );
+        return;
+    }
+
+    let mut backups = Vec::with_capacity(count);
+    for index in 0..count {
+        let mesh = mesh_array as usize + index * MESH_STRIDE;
+        let Some((visible, invisible)) = mesh_colors(mesh, &targets, &ranges, animatable) else {
+            continue;
+        };
+        let Some(material) = (unsafe { platform::read::<usize>(mesh + MESH_MATERIAL) }) else {
+            continue;
+        };
+        let Some(color) = (unsafe { platform::read::<u32>(mesh + MESH_COLOR) }) else {
+            continue;
+        };
+        let material2 = unsafe { platform::read::<usize>(mesh + MESH_MATERIAL2) };
+        backups.push(Backup {
+            mesh,
+            material,
+            material2,
+            color,
+            visible,
+            invisible,
+        });
+    }
+
+    if backups.is_empty() {
+        let calls = HOOK_WITH_TARGETS.fetch_add(1, Ordering::Relaxed);
+        if calls == 500 && !NO_MATCH_LOGGED.swap(true, Ordering::Relaxed) {
+            logging::warn(format!(
+                "chams: hook ran {calls} times with targets but matched no meshes (visible={} invisible={})",
+                targets.visible.len(),
+                targets.invisible.len(),
+            ));
+        }
+        original(
+            descriptor,
+            render_context,
+            mesh_array,
+            count as i32,
+            scene_view,
+            scene_layer,
+            draw_context,
+            frame_stats,
+        );
+        return;
+    }
+
+    let pair = state.materials[style_index(targets.style)];
+    if backups.iter().any(|backup| backup.invisible.is_some()) {
+        for backup in &backups {
+            if let Some(color) = backup.invisible {
+                let material = if pair.hidden != 0 {
+                    pair.hidden
+                } else {
+                    backup.material
+                };
+                unsafe {
+                    platform::write::<usize>(backup.mesh + MESH_MATERIAL, material);
+                    if backup.material2.is_some() {
+                        platform::write::<usize>(backup.mesh + MESH_MATERIAL2, material);
+                    }
+                    platform::write::<[u8; 4]>(backup.mesh + MESH_COLOR, color);
+                }
+            }
+        }
+        original(
+            descriptor,
+            render_context,
+            mesh_array,
+            count as i32,
+            scene_view,
+            scene_layer,
+            draw_context,
+            frame_stats,
+        );
+    }
+
+    if backups.iter().any(|backup| backup.visible.is_some()) {
+        for backup in &backups {
+            if let Some(color) = backup.visible {
+                let material = if pair.visible != 0 {
+                    pair.visible
+                } else {
+                    backup.material
+                };
+                unsafe {
+                    platform::write::<usize>(backup.mesh + MESH_MATERIAL, material);
+                    if backup.material2.is_some() {
+                        platform::write::<usize>(backup.mesh + MESH_MATERIAL2, material);
+                    }
+                    platform::write::<[u8; 4]>(backup.mesh + MESH_COLOR, color);
+                }
+            }
+        }
+        original(
+            descriptor,
+            render_context,
+            mesh_array,
+            count as i32,
+            scene_view,
+            scene_layer,
+            draw_context,
+            frame_stats,
+        );
+    }
+
+    for backup in &backups {
+        unsafe {
+            platform::write::<usize>(backup.mesh + MESH_MATERIAL, backup.material);
+            if let Some(material2) = backup.material2 {
+                platform::write::<usize>(backup.mesh + MESH_MATERIAL2, material2);
+            }
+            platform::write::<u32>(backup.mesh + MESH_COLOR, backup.color);
+        }
+    }
+}
+
+unsafe extern "C" fn draw_array_hook(
+    descriptor: *mut c_void,
+    render_context: *mut c_void,
+    mesh_array: *mut c_void,
+    count: i32,
+    scene_view: *mut c_void,
+    scene_layer: *mut c_void,
+    draw_context: *mut c_void,
+    frame_stats: *mut c_void,
+) {
+    if !DRAW_HOOK_CALLED.swap(true, Ordering::Relaxed) {
+        logging::info(format!(
+            "chams: draw hook fired mesh_array={:#x} count={count}",
+            mesh_array as usize
+        ));
+    }
+    render_hook(
+        ORIGINAL_DRAW.load(Ordering::Relaxed),
+        false,
+        descriptor,
+        render_context,
+        mesh_array,
+        count,
+        scene_view,
+        scene_layer,
+        draw_context,
+        frame_stats,
+    );
+}
+
+unsafe extern "C" fn animatable_hook(
+    descriptor: *mut c_void,
+    render_context: *mut c_void,
+    mesh_array: *mut c_void,
+    count: i32,
+    scene_view: *mut c_void,
+    scene_layer: *mut c_void,
+    draw_context: *mut c_void,
+    frame_stats: *mut c_void,
+) {
+    if !ANIMATABLE_HOOK_CALLED.swap(true, Ordering::Relaxed) {
+        logging::info(format!(
+            "chams: animatable hook fired mesh_array={:#x} count={count}",
+            mesh_array as usize
+        ));
+    }
+    render_hook(
+        ORIGINAL_ANIMATABLE.load(Ordering::Relaxed),
+        true,
+        descriptor,
+        render_context,
+        mesh_array,
+        count,
+        scene_view,
+        scene_layer,
+        draw_context,
+        frame_stats,
+    );
+}
+
+fn mesh_colors(
+    mesh: usize,
+    targets: &Targets,
+    ranges: &[(usize, usize)],
+    animatable: bool,
+) -> Option<(Option<[u8; 4]>, Option<[u8; 4]>)> {
+    let scene_address = mesh.checked_add(MESH_SCENE_ANIMATABLE)?;
+    if !platform::contains_readable(ranges, scene_address, std::mem::size_of::<usize>()) {
+        return None;
+    }
+    let scene = unsafe { platform::read::<usize>(scene_address) }?;
+    if scene == 0 {
+        return None;
+    }
+
+    if let Some((visible, invisible)) = targets.scenes.get(&scene).copied() {
+        if !SCENE_MATCH_LOGGED.swap(true, Ordering::Relaxed) {
+            logging::info(format!(
+                "chams: matched scene mesh={mesh:#x} scene={scene:#x} visible={} invisible={}",
+                visible.is_some(),
+                invisible.is_some()
+            ));
+        }
+        return Some((visible, invisible));
+    }
+
+    let mut slots = [0u32; SCENE_OWNERS.len()];
+    let mut resolved = [None; SCENE_OWNERS.len()];
+    for (slot, offset) in SCENE_OWNERS.iter().copied().enumerate() {
+        let Some(owner_address) = scene.checked_add(offset) else {
+            continue;
+        };
+        if !platform::contains_readable(ranges, owner_address, std::mem::size_of::<u32>()) {
+            continue;
+        }
+        let Some(handle) = (unsafe { platform::read::<u32>(owner_address) }) else {
+            continue;
+        };
+        slots[slot] = handle;
+        resolved[slot] = entity_from_handle(targets, handle, ranges);
+        if let Some((visible, invisible)) = handle_colors(targets, handle) {
+            let logged = if animatable {
+                ANIMATABLE_MATCH_LOGGED.swap(true, Ordering::Relaxed)
+            } else {
+                MATCH_LOGGED.swap(true, Ordering::Relaxed)
+            };
+            if !logged {
+                logging::info(format!(
+                    "chams: matched handle [{}] mesh={mesh:#x} scene={scene:#x} offset={offset:#x} owner={handle:#x}",
+                    if animatable { "animatable" } else { "draw" }
+                ));
+            }
+            return Some((visible, invisible));
+        }
+        if offset == 0xB8 {
+            if let Some((visible, invisible)) = owner_colors(targets, handle, ranges) {
+                let logged = if animatable {
+                    ANIMATABLE_MATCH_LOGGED.swap(true, Ordering::Relaxed)
+                } else {
+                    MATCH_LOGGED.swap(true, Ordering::Relaxed)
+                };
+                if !logged {
+                    logging::info(format!(
+                        "chams: matched owner [{}] mesh={mesh:#x} scene={scene:#x} offset={offset:#x} owner={handle:#x}",
+                        if animatable { "animatable" } else { "draw" }
+                    ));
+                }
+                return Some((visible, invisible));
+            }
+        }
+    }
+    let logged = if animatable {
+        ANIMATABLE_OWNER_SLOTS_LOGGED.swap(true, Ordering::Relaxed)
+    } else {
+        OWNER_SLOTS_LOGGED.swap(true, Ordering::Relaxed)
+    };
+    if !logged {
+        let samples: Vec<usize> = targets.entities.keys().take(4).copied().collect();
+        logging::info(format!(
+            "chams: owner slots [{}] mesh={mesh:#x} scene={scene:#x} raw={slots:x?} resolved={resolved:x?} targets={samples:x?} entity_system={:#x} entity_list={:#x}",
+            if animatable { "animatable" } else { "draw" },
+            targets.entity_system,
+            targets.entity_list
+        ));
+    }
+    None
+}
+
+fn handle_colors(targets: &Targets, handle: u32) -> Option<(Option<[u8; 4]>, Option<[u8; 4]>)> {
+    let visible = targets.visible.get(&handle).copied();
+    let invisible = targets.invisible.get(&handle).copied();
+    (visible.is_some() || invisible.is_some()).then_some((visible, invisible))
+}
+
+fn owner_colors(
+    targets: &Targets,
+    handle: u32,
+    ranges: &[(usize, usize)],
+) -> Option<(Option<[u8; 4]>, Option<[u8; 4]>)> {
+    let mut entity = entity_from_handle(targets, handle, ranges)?;
+    for _ in 0..4 {
+        if let Some(colors) = targets.entities.get(&entity).copied() {
+            return Some(colors);
+        }
+        let owner_address = entity.checked_add(ENTITY_OWNER)?;
+        if !platform::contains_readable(ranges, owner_address, std::mem::size_of::<u32>()) {
+            return None;
+        }
+        let owner_handle = unsafe { platform::read::<u32>(owner_address) }?;
+        let owner = entity_from_handle(targets, owner_handle, ranges)?;
+        if owner == entity {
+            return None;
+        }
+        entity = owner;
+    }
+    None
+}
+
+fn entity_from_handle(targets: &Targets, handle: u32, ranges: &[(usize, usize)]) -> Option<usize> {
+    let index = (handle & 0x7FFF) as usize;
+    if index == 0 || index >= 0x7FFF || targets.entity_system == 0 || targets.entity_list <= 0 {
+        return None;
+    }
+    let chunk_index = index / cs2::IDENTITIES_PER_CHUNK;
+    if chunk_index >= cs2::ENTITY_CHUNKS {
+        return None;
+    }
+    let list = targets
+        .entity_system
+        .checked_add(targets.entity_list as usize)?;
+    if !platform::contains_readable(
+        ranges,
+        list,
+        cs2::ENTITY_CHUNKS * std::mem::size_of::<usize>(),
+    ) {
+        return None;
+    }
+    let chunk = unsafe { platform::read_ptr(list + chunk_index * std::mem::size_of::<usize>()) }?;
+    if !platform::contains_readable(
+        ranges,
+        chunk,
+        cs2::IDENTITIES_PER_CHUNK * cs2::ENTITY_IDENTITY_SIZE,
+    ) {
+        return None;
+    }
+    let identity = chunk + (index % cs2::IDENTITIES_PER_CHUNK) * cs2::ENTITY_IDENTITY_SIZE;
+    let entity = unsafe { platform::read_ptr(identity + cs2::IDENTITY_ENTITY) }?;
+    platform::contains_readable(ranges, entity, ENTITY_READ_SPAN).then_some(entity)
+}
+
+fn entity_handle(entity: usize, ranges: &[(usize, usize)]) -> Option<u32> {
+    let identity_address = entity.checked_add(ENTITY_IDENTITY)?;
+    if !platform::contains_readable(ranges, identity_address, std::mem::size_of::<usize>()) {
+        return None;
+    }
+    let identity = unsafe { platform::read::<usize>(identity_address) }?;
+    if identity == 0 {
+        return None;
+    }
+    let handle_address = identity.checked_add(cs2::IDENTITY_HANDLE)?;
+    if !platform::contains_readable(ranges, handle_address, std::mem::size_of::<u32>()) {
+        return None;
+    }
+    let handle = unsafe { platform::read::<u32>(handle_address) }?;
+    if handle == cs2::INVALID_ENTITY_HANDLE || handle & 0x7FFF == 0 {
+        return None;
+    }
+    Some(handle)
+}
+
+fn style_index(style: ChamsStyle) -> usize {
+    match style {
+        ChamsStyle::Flat => 0,
+        ChamsStyle::Metallic => 1,
+        ChamsStyle::Glow => 2,
+        ChamsStyle::Texture => 3,
+    }
+}
