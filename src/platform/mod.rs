@@ -30,6 +30,7 @@ pub struct Segment {
     pub start: usize,
     pub end: usize,
     pub writable: bool,
+    pub file_backed: bool,
 }
 
 impl Segment {

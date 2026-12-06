@@ -118,6 +118,7 @@ fn module_from_maps(name: &str, maps: &str) -> Option<Module> {
                 start: mapping.start,
                 end: mapping.end,
                 writable: mapping.writable,
+                file_backed: true,
             });
             last_end = last_end.max(mapping.end);
         }
@@ -141,6 +142,7 @@ fn module_from_maps(name: &str, maps: &str) -> Option<Module> {
                 start: mapping.start,
                 end: mapping.end,
                 writable: mapping.writable,
+                file_backed: false,
             });
             last_end = mapping.end;
         }
@@ -234,6 +236,23 @@ mod tests {
     #[test]
     fn main_thread_is_alive_in_this_process() {
         assert!(main_thread_alive());
+    }
+
+    #[test]
+    fn anonymous_tail_is_not_file_backed() {
+        let maps = "\
+555555554000-555555555000 r--p 00000000 fd:01 1 /tmp/libfoo.so
+555555555000-555555556000 r-xp 00001000 fd:01 1 /tmp/libfoo.so
+555555556000-555555557000 rw-p 00002000 fd:01 1 /tmp/libfoo.so
+555555557000-555555558000 rw-p 00000000 00:00 0
+";
+        let module = module_from_maps("libfoo.so", maps).unwrap();
+        let flagged: Vec<bool> = module
+            .segments()
+            .iter()
+            .map(|segment| segment.file_backed)
+            .collect();
+        assert_eq!(flagged, [true, true, true, false]);
     }
 }
 

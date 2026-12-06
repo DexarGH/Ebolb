@@ -131,10 +131,9 @@ cargo build --release
   * Debug - вам это не нужно.
 * World
   * Night Mode - вроде красиво, говорят
-* ESP
+* Visuals
   * Player ESP - рисует стрелку на экране
-  * остальное требует доработки...
-
+  * Chams - светяшки
 
 <br>
 

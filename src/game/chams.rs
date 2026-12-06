@@ -14,6 +14,12 @@ const MESH_MATERIAL: usize = 0x20;
 const MESH_MATERIAL2: usize = 0x28;
 const MESH_COLOR: usize = 0x50;
 const SCENE_OWNERS: [usize; 2] = [0xB8, 0xC0];
+const SCENE_FLAGS: usize = 0x78;
+const SCENE_FLAG_PVS: u32 = 1 << 3;
+const PVS_TYPE_NAME: &str = "CEnginePVSManager";
+const PVS_SET_STATE_SLOT: usize = 6;
+const PVS_ENABLED_OFFSET: usize = 0x2C;
+const ENGINE_PVS_MANAGER: usize = 0xA90200;
 const ANIMATABLE_TYPE_NAME: &str = "CAnimatableSceneObjectDesc";
 const ANIMATABLE_RENDER_SLOT: usize = 1;
 const ENTITY_OWNER: usize = 0x698;
@@ -32,6 +38,8 @@ const FLAT_VISIBLE: &str = r#"<!-- kv3 encoding:text:version{e21c7f3c-8a33-41c5-
 {
     shader = "csgo_unlitgeneric.vfx"
     F_PAINT_VERTEX_COLORS = 1
+    F_TRANSLUCENT = 1
+    F_BLEND_MODE = 1
     g_vColorTint = [1, 1, 1, 1]
     g_tColor = resource:"materials/default/default_mask_tga_fde710a5.vtex"
     g_tNormal = resource:"materials/default/default_mask_tga_fde710a5.vtex"
@@ -41,7 +49,9 @@ const FLAT_HIDDEN: &str = r#"<!-- kv3 encoding:text:version{e21c7f3c-8a33-41c5-9
 {
     shader = "csgo_unlitgeneric.vfx"
     F_PAINT_VERTEX_COLORS = 1
-    F_IGNOREZ = 1
+    F_TRANSLUCENT = 1
+    F_BLEND_MODE = 1
+    F_DISABLE_Z_PREPASS = 1
     F_DISABLE_Z_WRITE = 1
     F_DISABLE_Z_BUFFERING = 1
     g_vColorTint = [1, 1, 1, 1]
@@ -53,6 +63,7 @@ const METALLIC_VISIBLE: &str = r#"<!-- kv3 encoding:text:version{e21c7f3c-8a33-4
 {
     shader = "csgo_complex.vfx"
     F_PAINT_VERTEX_COLORS = 1
+    F_TRANSLUCENT = 1
     F_METALNESS_TEXTURE = 0
     F_ROUGHNESS_TEXTURE = 0
     g_vColorTint = [1, 1, 1, 1]
@@ -69,7 +80,8 @@ const METALLIC_HIDDEN: &str = r#"<!-- kv3 encoding:text:version{e21c7f3c-8a33-41
     F_PAINT_VERTEX_COLORS = 1
     F_METALNESS_TEXTURE = 0
     F_ROUGHNESS_TEXTURE = 0
-    F_IGNOREZ = 1
+    F_TRANSLUCENT = 1
+    F_DISABLE_Z_PREPASS = 1
     F_DISABLE_Z_WRITE = 1
     F_DISABLE_Z_BUFFERING = 1
     g_vColorTint = [1, 1, 1, 1]
@@ -86,14 +98,16 @@ const GLOW_VISIBLE: &str = r#"<!-- kv3 encoding:text:version{e21c7f3c-8a33-41c5-
     F_SELF_ILLUM = 1
     F_PAINT_VERTEX_COLORS = 1
     F_TRANSLUCENT = 1
+    F_BLEND_MODE = 1
     g_vColorTint = [1, 1, 1, 1]
     g_tColor = resource:"materials/default/default_mask_tga_fde710a5.vtex"
     g_tNormal = resource:"materials/default/default_normal_tga_b3f4ec4c.vtex"
     g_tSelfIllumMask = resource:"materials/default/default_mask_tga_fde710a5.vtex"
-    g_tAmbientOcclusion = resource:"materials/default/default_mask_tga_fde710a5.vtex"
-    g_flSelfIllumScale = 1.0
-    g_flSelfIllumBrightness = 1.0
-    g_vSelfIllumTint = [1, 1, 1, 1]
+    TextureAmbientOcclusion = resource:"materials/debug/particleerror.vtex"
+    g_tAmbientOcclusion = resource:"materials/debug/particleerror.vtex"
+    g_flSelfIllumScale = [3, 3, 3, 3]
+    g_flSelfIllumBrightness = [3, 3, 3, 3]
+    g_vSelfIllumTint = [10, 10, 10, 10]
 }"#;
 
 const GLOW_HIDDEN: &str = r#"<!-- kv3 encoding:text:version{e21c7f3c-8a33-41c5-9977-a76d3a32aa0d} format:generic:version{7412167c-06e9-4698-aff2-e63eb59037e7} -->
@@ -102,17 +116,52 @@ const GLOW_HIDDEN: &str = r#"<!-- kv3 encoding:text:version{e21c7f3c-8a33-41c5-9
     F_SELF_ILLUM = 1
     F_PAINT_VERTEX_COLORS = 1
     F_TRANSLUCENT = 1
+    F_BLEND_MODE = 1
     F_IGNOREZ = 1
+    F_DISABLE_Z_PREPASS = 1
     F_DISABLE_Z_WRITE = 1
     F_DISABLE_Z_BUFFERING = 1
     g_vColorTint = [1, 1, 1, 1]
     g_tColor = resource:"materials/default/default_mask_tga_fde710a5.vtex"
     g_tNormal = resource:"materials/default/default_normal_tga_b3f4ec4c.vtex"
     g_tSelfIllumMask = resource:"materials/default/default_mask_tga_fde710a5.vtex"
-    g_tAmbientOcclusion = resource:"materials/default/default_mask_tga_fde710a5.vtex"
-    g_flSelfIllumScale = 1.0
-    g_flSelfIllumBrightness = 1.0
-    g_vSelfIllumTint = [1, 1, 1, 1]
+    TextureAmbientOcclusion = resource:"materials/debug/particleerror.vtex"
+    g_tAmbientOcclusion = resource:"materials/debug/particleerror.vtex"
+    g_flSelfIllumScale = [3, 3, 3, 3]
+    g_flSelfIllumBrightness = [3, 3, 3, 3]
+    g_vSelfIllumTint = [10, 10, 10, 10]
+}"#;
+
+const TEXTURE_VISIBLE: &str = r#"<!-- kv3 encoding:text:version{e21c7f3c-8a33-41c5-9977-a76d3a32aa0d} format:generic:version{7412167c-06e9-4698-aff2-e63eb59037e7} -->
+{
+    shader = "csgo_complex.vfx"
+    F_PAINT_VERTEX_COLORS = 1
+    F_TRANSLUCENT = 1
+    F_SPECULAR = 1
+    g_vColorTint = [1, 1, 1, 1]
+    g_flMetalness = 0.0
+    g_flRoughness = 0.55
+    g_tColor = resource:"materials/default/default_color_tga_72dcfbfd.vtex"
+    g_tNormal = resource:"materials/default/default_normal_tga_7be61377.vtex"
+    g_tAmbientOcclusion = resource:"materials/default/default_ao_tga_559f1ac6.vtex"
+}"#;
+
+const TEXTURE_HIDDEN: &str = r#"<!-- kv3 encoding:text:version{e21c7f3c-8a33-41c5-9977-a76d3a32aa0d} format:generic:version{7412167c-06e9-4698-aff2-e63eb59037e7} -->
+{
+    shader = "csgo_complex.vfx"
+    F_PAINT_VERTEX_COLORS = 1
+    F_TRANSLUCENT = 1
+    F_SPECULAR = 1
+    F_IGNOREZ = 1
+    F_DISABLE_Z_PREPASS = 1
+    F_DISABLE_Z_WRITE = 1
+    F_DISABLE_Z_BUFFERING = 1
+    g_vColorTint = [1, 1, 1, 1]
+    g_flMetalness = 0.0
+    g_flRoughness = 0.55
+    g_tColor = resource:"materials/default/default_color_tga_72dcfbfd.vtex"
+    g_tNormal = resource:"materials/default/default_normal_tga_7be61377.vtex"
+    g_tAmbientOcclusion = resource:"materials/default/default_ao_tga_559f1ac6.vtex"
 }"#;
 
 type DrawArray = unsafe extern "C" fn(
@@ -191,6 +240,9 @@ static ANIMATABLE_MATCH_LOGGED: AtomicBool = AtomicBool::new(false);
 static NO_MATCH_LOGGED: AtomicBool = AtomicBool::new(false);
 static HOOK_WITH_TARGETS: AtomicUsize = AtomicUsize::new(0);
 static SCENE_MATCH_LOGGED: AtomicBool = AtomicBool::new(false);
+static SCENE_PVS_LOGGED: AtomicBool = AtomicBool::new(false);
+static GLOBAL_PVS_LOGGED: AtomicBool = AtomicBool::new(false);
+static PVS_MANAGER: AtomicUsize = AtomicUsize::new(0);
 static SCENE_OFFSETS_LOGGED: AtomicBool = AtomicBool::new(false);
 static OWNER_SLOTS_LOGGED: AtomicBool = AtomicBool::new(false);
 static ANIMATABLE_OWNER_SLOTS_LOGGED: AtomicBool = AtomicBool::new(false);
@@ -288,20 +340,20 @@ pub fn update_targets(
     invisible: &[(usize, [u8; 4])],
     style: ChamsStyle,
     offsets: &Offsets,
+    game_thread: bool,
 ) {
     let Some(state) = STATE.get() else {
         return;
     };
-    let Ok(mut targets) = state.targets.try_lock() else {
-        return;
+    if game_thread {
+        ensure_pvs_disabled();
+    }
+    let mut targets = Targets {
+        entity_list: offsets.entity_list,
+        entity_system: unsafe { platform::read_ptr(offsets.entity_system) }.unwrap_or(0),
+        style,
+        ..Targets::default()
     };
-    targets.visible.clear();
-    targets.invisible.clear();
-    targets.scenes.clear();
-    targets.entities.clear();
-    targets.entity_list = offsets.entity_list;
-    targets.entity_system = unsafe { platform::read_ptr(offsets.entity_system) }.unwrap_or(0);
-    targets.style = style;
 
     if !SCENE_OFFSETS_LOGGED.swap(true, Ordering::Relaxed) {
         logging::info(format!(
@@ -348,6 +400,120 @@ pub fn update_targets(
             targets.invisible.len(),
             targets.scenes.len(),
             targets.entities.len(),
+        ));
+    }
+
+    let scene_list: Vec<usize> = targets.scenes.keys().copied().collect();
+    for scene in scene_list {
+        disable_scene_pvs(scene, &ranges);
+    }
+
+    let mut current = state
+        .targets
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    *current = targets;
+}
+
+fn ensure_pvs_disabled() {
+    let mut manager = PVS_MANAGER.load(Ordering::Acquire);
+    if manager == 0 {
+        let Some(found) = resolve_pvs_manager() else {
+            if !GLOBAL_PVS_LOGGED.swap(true, Ordering::Relaxed) {
+                logging::warn("chams: CEnginePVSManager instance not found");
+            }
+            return;
+        };
+        manager = found;
+        PVS_MANAGER.store(manager, Ordering::Release);
+        logging::info(format!("chams: CEnginePVSManager at {manager:#x}"));
+    }
+
+    let Some(enabled) = (unsafe { platform::read::<u8>(manager + PVS_ENABLED_OFFSET) }) else {
+        return;
+    };
+    if enabled == 0 {
+        return;
+    }
+    let Some(vtable) = (unsafe { platform::read::<usize>(manager) }) else {
+        return;
+    };
+    let Some(slot) = vtable.checked_add(PVS_SET_STATE_SLOT * std::mem::size_of::<usize>()) else {
+        return;
+    };
+    let Some(function) = (unsafe { platform::read::<usize>(slot) }) else {
+        return;
+    };
+    if function == 0 {
+        return;
+    }
+    let set_state: unsafe extern "C" fn(*mut c_void, bool) =
+        unsafe { std::mem::transmute(function) };
+    logging::info(format!(
+        "chams: calling SetPvsEnabled(false) manager={manager:#x} vtable={vtable:#x} function={function:#x} enabled={enabled}"
+    ));
+    unsafe { set_state(manager as *mut c_void, false) };
+    if !GLOBAL_PVS_LOGGED.swap(true, Ordering::Relaxed) {
+        let now = unsafe { platform::read::<u8>(manager + PVS_ENABLED_OFFSET) }.unwrap_or(enabled);
+        logging::info(format!(
+            "chams: global PVS disabled manager={manager:#x} enabled={enabled}->{now}"
+        ));
+    }
+}
+
+fn resolve_pvs_manager() -> Option<usize> {
+    let engine2 = platform::find_module("libengine2.so")?;
+    let entry = find_vtable_entry_for_type(&engine2, PVS_TYPE_NAME, PVS_SET_STATE_SLOT)?;
+    let vtable = entry.checked_sub(PVS_SET_STATE_SLOT * std::mem::size_of::<usize>())?;
+    let manager = engine2.base().checked_add(ENGINE_PVS_MANAGER)?;
+    if platform::is_readable(manager, std::mem::size_of::<usize>())
+        && unsafe { platform::read::<usize>(manager) } == Some(vtable)
+    {
+        return Some(manager);
+    }
+
+    for segment in engine2
+        .segments()
+        .iter()
+        .filter(|segment| segment.writable && !segment.file_backed)
+    {
+        if !platform::is_readable(segment.start, segment.len()) {
+            continue;
+        }
+        let bytes = unsafe { engine2.segment_bytes(segment) };
+        if bytes.len() < std::mem::size_of::<usize>() {
+            continue;
+        }
+        let last = bytes.len() - std::mem::size_of::<usize>();
+        for offset in (0..=last).step_by(std::mem::size_of::<usize>()) {
+            let mut word = [0u8; std::mem::size_of::<usize>()];
+            word.copy_from_slice(&bytes[offset..offset + std::mem::size_of::<usize>()]);
+            if usize::from_le_bytes(word) == vtable {
+                return Some(segment.start + offset);
+            }
+        }
+    }
+    None
+}
+
+fn disable_scene_pvs(scene: usize, ranges: &[(usize, usize)]) {
+    let Some(address) = scene.checked_add(SCENE_FLAGS) else {
+        return;
+    };
+    if !platform::contains_readable(ranges, address, std::mem::size_of::<u32>()) {
+        return;
+    }
+    let Some(flags) = (unsafe { platform::read::<u32>(address) }) else {
+        return;
+    };
+    if flags & SCENE_FLAG_PVS == 0 {
+        return;
+    }
+    let updated = flags & !SCENE_FLAG_PVS;
+    let _ = unsafe { platform::write::<u32>(address, updated) };
+    if !SCENE_PVS_LOGGED.swap(true, Ordering::Relaxed) {
+        logging::info(format!(
+            "chams: cleared scene PVS scene={scene:#x} flags={flags:#x}->{updated:#x}"
         ));
     }
 }
@@ -493,7 +659,11 @@ fn resolve_draw_array(module: &platform::Module) -> Option<usize> {
 fn find_vtable_entries(module: &platform::Module, draw_array: usize) -> Vec<(usize, usize)> {
     let ranges = platform::readable_ranges();
     let mut entries = Vec::new();
-    for segment in module.segments() {
+    for segment in module
+        .segments()
+        .iter()
+        .filter(|segment| segment.file_backed)
+    {
         if segment.contains(draw_array) {
             continue;
         }
@@ -530,7 +700,11 @@ fn find_vtable_entry_for_type(
     let ranges = platform::readable_ranges();
     let needle = type_name.as_bytes();
     let mut names = Vec::new();
-    for segment in module.segments() {
+    for segment in module
+        .segments()
+        .iter()
+        .filter(|segment| segment.file_backed)
+    {
         let bytes = unsafe { module.segment_bytes(segment) };
         let mut start = 0;
         while let Some(offset) = bytes[start..]
@@ -547,7 +721,11 @@ fn find_vtable_entry_for_type(
             let Some(name) = name.checked_sub(prefix) else {
                 continue;
             };
-            for segment in module.segments() {
+            for segment in module
+                .segments()
+                .iter()
+                .filter(|segment| segment.file_backed)
+            {
                 let bytes = unsafe { module.segment_bytes(segment) };
                 if bytes.len() < std::mem::size_of::<usize>() {
                     continue;
@@ -564,7 +742,11 @@ fn find_vtable_entry_for_type(
                     else {
                         continue;
                     };
-                    for data in module.segments() {
+                    for data in module
+                        .segments()
+                        .iter()
+                        .filter(|segment| segment.file_backed)
+                    {
                         let data_bytes = unsafe { module.segment_bytes(data) };
                         if data_bytes.len() < std::mem::size_of::<usize>() {
                             continue;
@@ -658,7 +840,8 @@ fn create_materials() -> Option<[MaterialPair; 4]> {
         create_pair(system, create, load, ChamsStyle::Metallic).unwrap_or(flat);
     result[style_index(ChamsStyle::Glow)] =
         create_pair(system, create, load, ChamsStyle::Glow).unwrap_or(flat);
-    result[style_index(ChamsStyle::Texture)] = create_texture(system, create, load, flat);
+    result[style_index(ChamsStyle::Texture)] =
+        create_pair(system, create, load, ChamsStyle::Texture).unwrap_or(flat);
     Some(result)
 }
 
@@ -730,28 +913,11 @@ fn create_pair(
         ChamsStyle::Flat => (FLAT_VISIBLE, FLAT_HIDDEN),
         ChamsStyle::Metallic => (METALLIC_VISIBLE, METALLIC_HIDDEN),
         ChamsStyle::Glow => (GLOW_VISIBLE, GLOW_HIDDEN),
-        ChamsStyle::Texture => (FLAT_VISIBLE, FLAT_HIDDEN),
+        ChamsStyle::Texture => (TEXTURE_VISIBLE, TEXTURE_HIDDEN),
     };
     let visible = create_material(system, create, load, &visible_name, visible_text)?;
     let hidden = create_material(system, create, load, &hidden_name, hidden_text)?;
     Some(MaterialPair { visible, hidden })
-}
-
-fn create_texture(
-    system: usize,
-    create: CreateMaterial,
-    load: LoadKv3,
-    fallback: MaterialPair,
-) -> MaterialPair {
-    let hidden = create_material(
-        system,
-        create,
-        load,
-        "materials/ebolb/chams_texture_hidden.vmat",
-        FLAT_HIDDEN,
-    )
-    .unwrap_or(fallback.hidden);
-    MaterialPair { visible: 0, hidden }
 }
 
 fn create_material(
@@ -858,19 +1024,10 @@ unsafe fn render_hook(
         );
         return;
     };
-    let Ok(targets) = state.targets.try_lock() else {
-        original(
-            descriptor,
-            render_context,
-            mesh_array,
-            count,
-            scene_view,
-            scene_layer,
-            draw_context,
-            frame_stats,
-        );
-        return;
-    };
+    let targets = state
+        .targets
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
     if targets.visible.is_empty() && targets.invisible.is_empty() {
         original(
             descriptor,
@@ -992,17 +1149,22 @@ unsafe fn render_hook(
     if backups.iter().any(|backup| backup.visible.is_some()) {
         for backup in &backups {
             if let Some(color) = backup.visible {
-                let material = if pair.visible != 0 {
-                    pair.visible
-                } else {
-                    backup.material
-                };
-                unsafe {
-                    platform::write::<usize>(backup.mesh + MESH_MATERIAL, material);
-                    if backup.material2.is_some() {
-                        platform::write::<usize>(backup.mesh + MESH_MATERIAL2, material);
+                if pair.visible != 0 {
+                    unsafe {
+                        platform::write::<usize>(backup.mesh + MESH_MATERIAL, pair.visible);
+                        if backup.material2.is_some() {
+                            platform::write::<usize>(backup.mesh + MESH_MATERIAL2, pair.visible);
+                        }
+                        platform::write::<[u8; 4]>(backup.mesh + MESH_COLOR, color);
                     }
-                    platform::write::<[u8; 4]>(backup.mesh + MESH_COLOR, color);
+                } else {
+                    unsafe {
+                        platform::write::<usize>(backup.mesh + MESH_MATERIAL, backup.material);
+                        if let Some(material2) = backup.material2 {
+                            platform::write::<usize>(backup.mesh + MESH_MATERIAL2, material2);
+                        }
+                        platform::write::<[u8; 4]>(backup.mesh + MESH_COLOR, color);
+                    }
                 }
             }
         }

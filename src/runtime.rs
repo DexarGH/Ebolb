@@ -377,6 +377,7 @@ impl Shared {
             &invisible,
             settings.chams.style,
             game.offsets,
+            game_thread,
         );
 
         unsafe {

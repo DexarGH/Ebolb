@@ -129,10 +129,9 @@ cargo build --release
   * Debug - you don’t need this.
 * World
   * Night Mode - kind of beautiful, I guess
-* ESP
+* Visuals
   * Player ESP - draws an arrow on the screen
-  * the rest requires reworking...
-
+  * Chams - shine
 
 <br>
 
@@ -221,9 +220,9 @@ Run `ebolb-diag --pid <pid>` and compare with the startup warning; update `src/c
 <br>
 
 <details>
-<summary>Why is ESP not drawn / glow not visible?</summary>
+<summary>Why are ESP or chams not visible?</summary>
 
-ESP is drawn by Panorama panels; if missing, check `ebolb.log` for the `panorama:` lines. Chams patches the `DrawArray` entry in `libscenesystem.so` and creates native materials through `libmaterialsystem2.so`; a healthy start logs `chams: DrawArray hooked at ...` and `chams: patched DrawArray vtable entry ...`. If it logs `LoadKV3 failed` or `CreateMaterial failed`, the style material could not be built. `texture` keeps the original visible material; `Invisible (through walls)` still uses the through-wall material.
+ESP is drawn by Panorama panels; if missing, check `ebolb.log` for the `panorama:` lines. Chams patches the `DrawArray` entry in `libscenesystem.so` and creates native materials through `libmaterialsystem2.so`; a healthy start logs `chams: DrawArray hooked at ...` and `chams: patched DrawArray vtable entry ...`. If it logs `LoadKV3 failed` or `CreateMaterial failed`, the style material could not be built. Every chams style, including `texture`, uses its own generated material; `Invisible (through walls)` uses the through-wall variant.
 
 </details>
 
