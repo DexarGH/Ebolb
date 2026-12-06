@@ -16,7 +16,7 @@ pub mod world_light;
 
 use std::ffi::c_void;
 use std::ops::{Add, Div, Mul, Sub};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::cs2::{self, Offsets};
@@ -32,6 +32,7 @@ pub type Matrix = [[f32; 4]; 4];
 pub const MAX_HEALTH: i32 = 65_535;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[repr(C)]
 pub struct Vec3 {
     pub x: f32,
     pub y: f32,
@@ -171,8 +172,15 @@ pub struct Bomb {
 
 #[derive(Clone, Debug)]
 pub struct CarriedC4 {
+    pub is_being_planted: bool,
     pub arming_end: f32,
     pub time_to_arming_end: f32,
+    /// Nearest bombsite to the C4 (`0` = A, `1` = B). `None` when the player
+    /// resource or its bombsite-center getters are unavailable.
+    pub bombsite: Option<i32>,
+    /// Whether arming finishes before the round ends. `None` when the game
+    /// rules layout could not be read (Osiris then uses fallback colours).
+    pub can_finish_arming_before_round_end: Option<bool>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -218,6 +226,10 @@ static NIGHT_PROBE_LOGGED: AtomicBool = AtomicBool::new(false);
 static NIGHT_EXPOSURE_LOGGED: AtomicBool = AtomicBool::new(false);
 static NIGHT_LIGHTS_LOGGED: AtomicBool = AtomicBool::new(false);
 static NIGHT_FOG_LOGGED: AtomicBool = AtomicBool::new(false);
+static C4_PLANT_LOGGED_AT_MS: AtomicU64 = AtomicU64::new(0);
+static LOCAL_PAWN_PRESENT: AtomicBool = AtomicBool::new(false);
+
+const C4_ITEM_INDEX: u16 = 49;
 
 /// How much of a dynamic light's brightness a night look keeps. The reference
 /// night map runs its lamps at full brightness, but its lightmaps are dark; on
@@ -806,7 +818,14 @@ impl<'offsets> Game<'offsets> {
         let blow_time = platform::read::<f32>(add(c4, self.offsets.bomb_blow_time)?)?;
         let defuser = platform::read::<u32>(add(c4, self.offsets.bomb_defuser)?)?;
         let defuse_end = platform::read::<f32>(add(c4, self.offsets.bomb_defuse_end)?)?;
-        let bombsite = platform::read::<i32>(add(c4, self.offsets.bomb_site)?)?;
+        let bomb_site = platform::read::<i32>(add(c4, self.offsets.bomb_site)?)?;
+        // Osiris derives the icon from the nearest bombsite center; keep the
+        // field as a fallback for the polling thread, where game functions
+        // must not be called.
+        let bombsite = self
+            .body_origin(c4)
+            .and_then(|origin| self.nearest_bombsite(origin))
+            .unwrap_or(bomb_site);
 
         let defusing = defuser != 0 && defuser != cs2::INVALID_ENTITY_HANDLE;
         let defuse_end =
@@ -825,24 +844,120 @@ impl<'offsets> Game<'offsets> {
         if self.offsets.active_weapon == 0 {
             return None;
         }
+        if let Some(aim) = self.offsets.aim.as_ref() {
+            if let Some(index) = self.weapon_item_index(pawn, aim) {
+                if index != C4_ITEM_INDEX as i32 {
+                    return None;
+                }
+            }
+        }
         let weapon_services = platform::read_ptr(add(pawn, self.offsets.weapon_services)?)?;
         let handle = platform::read::<u32>(add(weapon_services, self.offsets.active_weapon)?)?;
         let weapon = self.entity_from_handle(handle)?;
 
-        let _is_planting = platform::read::<u8>(add(weapon, self.offsets.c4_planting)?)? != 0;
+        let is_being_planted = platform::read::<u8>(add(weapon, self.offsets.c4_planting)?)? != 0;
         let arming_end = platform::read::<f32>(add(weapon, self.offsets.c4_arming_end)?)?;
         let time_to_arming_end = arming_end - curtime;
 
-        // Planting takes ~3.4 s; a value outside this window means the active
-        // weapon is not a C4 or the fields moved.
-        if (0.0..10.0).contains(&time_to_arming_end) {
-            Some(CarriedC4 {
-                arming_end,
-                time_to_arming_end,
-            })
-        } else {
-            None
+        if is_being_planted {
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_millis() as u64)
+                .unwrap_or(0);
+            let last_ms = C4_PLANT_LOGGED_AT_MS.load(std::sync::atomic::Ordering::Relaxed);
+            if now_ms.saturating_sub(last_ms) >= 500 {
+                C4_PLANT_LOGGED_AT_MS.store(now_ms, std::sync::atomic::Ordering::Relaxed);
+                logging::info(format!(
+                    "carried c4: arming_end={arming_end:.3} curtime={curtime:.3} time={time_to_arming_end:.3}"
+                ));
+            }
         }
+
+        if !is_being_planted {
+            return None;
+        }
+
+        let origin = self.body_origin(weapon);
+        Some(CarriedC4 {
+            is_being_planted,
+            arming_end,
+            time_to_arming_end,
+            bombsite: origin.and_then(|origin| self.nearest_bombsite(origin)),
+            can_finish_arming_before_round_end: if arming_end > 0.0 {
+                self.can_finish_arming(arming_end)
+            } else {
+                None
+            },
+        })
+    }
+
+    /// Nearest bombsite (`0` = A, `1` = B) for a world position, using the
+    /// game's own `C_CSPlayerResource` bombsite-center getters. Only called on
+    /// the game thread; game functions must never run elsewhere.
+    unsafe fn nearest_bombsite(&self, position: Vec3) -> Option<i32> {
+        if !self.game_thread
+            || self.offsets.player_resource == 0
+            || self.offsets.bombsite_a_center == 0
+            || self.offsets.bombsite_b_center == 0
+        {
+            return None;
+        }
+        let player_resource = platform::read_ptr(self.offsets.player_resource)?;
+        if player_resource == 0
+            || !platform::contains_readable(&platform::readable_ranges(), player_resource, 0x10)
+        {
+            return None;
+        }
+        let get_a: unsafe extern "C" fn(usize) -> Vec3 =
+            std::mem::transmute(self.offsets.bombsite_a_center);
+        let get_b: unsafe extern "C" fn(usize) -> Vec3 =
+            std::mem::transmute(self.offsets.bombsite_b_center);
+        let a = get_a(player_resource);
+        let b = get_b(player_resource);
+        if !a.is_finite() || !b.is_finite() {
+            return None;
+        }
+        Some(if position.distance(a) < position.distance(b) {
+            0
+        } else {
+            1
+        })
+    }
+
+    /// Whether `arming_end` happens before the current round ends. Returns
+    /// `None` when the round-end time cannot be read, matching the upstream
+    /// feature's optional handling (fallback colours).
+    unsafe fn can_finish_arming(&self, arming_end: f32) -> Option<bool> {
+        if self.offsets.game_rules == 0
+            || self.offsets.round_start_time == 0
+            || self.offsets.round_length == 0
+            || self.offsets.round_win_status == 0
+        {
+            return None;
+        }
+        let game_rules = platform::read_ptr(self.offsets.game_rules)?;
+        if game_rules == 0 {
+            return None;
+        }
+        let round_start_address = add(game_rules, self.offsets.round_start_time)?;
+        let round_length_address = add(game_rules, self.offsets.round_length)?;
+        let win_status_address = add(game_rules, self.offsets.round_win_status)?;
+        if !self.readable(round_start_address, std::mem::size_of::<f32>())
+            || !self.readable(round_length_address, std::mem::size_of::<i32>())
+            || !self.readable(win_status_address, std::mem::size_of::<i32>())
+        {
+            return None;
+        }
+        let round_start = platform::read::<f32>(round_start_address)?;
+        let round_length = platform::read::<i32>(round_length_address)?;
+        let win_status = platform::read::<i32>(win_status_address)?;
+        if !round_start.is_finite() || !(1..=3600).contains(&round_length) {
+            return None;
+        }
+        if win_status != 0 {
+            return Some(false);
+        }
+        Some(arming_end < round_start + round_length as f32)
     }
 
     /// Diagnostic walk over the entity chunks.
@@ -977,7 +1092,10 @@ impl<'offsets> Game<'offsets> {
                 };
 
                 // Heuristic player filter: alive, on T/CT, with sane health.
-                if !(1..=MAX_HEALTH).contains(&health) || life_state != 0 || !(2..=3).contains(&team) {
+                if !(1..=MAX_HEALTH).contains(&health)
+                    || life_state != 0
+                    || !(2..=3).contains(&team)
+                {
                     continue;
                 }
 
@@ -2261,6 +2379,25 @@ impl<'offsets> Game<'offsets> {
         let local_team =
             local_pawn.and_then(|pawn| platform::read::<u8>(add(pawn, self.offsets.team)?));
         let players = self.players(local_pawn);
+        let carried_c4 = local_pawn
+            .and_then(|pawn| self.carried_c4(pawn, curtime))
+            .or_else(|| {
+                players
+                    .iter()
+                    .filter(|player| player.weapon_id == Some(C4_ITEM_INDEX))
+                    .find_map(|player| self.carried_c4(player.entity, curtime))
+            });
+
+        let local_pawn_present = local_pawn.is_some();
+        if local_pawn_present
+            != LOCAL_PAWN_PRESENT.swap(local_pawn_present, std::sync::atomic::Ordering::Relaxed)
+        {
+            if let Some(pawn) = local_pawn {
+                logging::info(format!("local pawn resolved: {pawn:#x}"));
+            } else if !players.is_empty() {
+                logging::warn("local pawn lost while players exist; using player scan for plant alert");
+            }
+        }
 
         Snapshot {
             curtime,
@@ -2269,7 +2406,7 @@ impl<'offsets> Game<'offsets> {
             local_team,
             players,
             bomb: self.bomb(),
-            carried_c4: local_pawn.and_then(|pawn| self.carried_c4(pawn, curtime)),
+            carried_c4,
             view_matrix: self.view_matrix(),
         }
     }

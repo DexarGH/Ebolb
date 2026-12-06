@@ -7,6 +7,7 @@
 
 pub(crate) mod hud;
 mod menu;
+mod native;
 mod patterns;
 
 pub use patterns::PanoramaOffsets;
@@ -16,6 +17,7 @@ use std::mem::{size_of, transmute};
 
 use crate::config::Config;
 use crate::features::Frame;
+use native::NativeHud;
 use crate::logging;
 use crate::platform;
 
@@ -41,8 +43,8 @@ const HUD_DIAG_ATTRIBUTE: &CStr = c"vk_hud_diag";
 /// Deletes every panel this cheat created. Runs against both the HUD and the
 /// main-menu context so it works no matter which one is alive.
 const REMOVE_SCRIPT: &str = r##"(function(){
-  var find=function(p,n){if(!p)return null;var v=p.FindChildTraverse(n);if(!v&&p.FindChildInLayoutFile)v=p.FindChildInLayoutFile(n);return v;};
-  var ids=['VK_HUD_ROOT','VK_MENU_ROOT'];
+  var find=function(p,n){if(!p)return null;var v=p.FindChildTraverse(n);if(!v&&p.FindChildInLayoutFile)v=p.FindChildInLayoutFile(n);if(!v){try{v=$('#'+n);}catch(e){}}return v;};
+  var ids=['VK_HUD_ROOT','VK_MENU_ROOT','VK_BombTimer','VK_PlantAlert'];
   var ctx=$.GetContextPanel();
   var hosts=[ctx, ctx&&ctx.GetParent?ctx.GetParent():null];
   for(var i=0;i<hosts.length;i++){
@@ -80,6 +82,7 @@ impl MenuSlot {
 /// Runtime state for the Panorama bridge.
 pub struct Panorama {
     offsets: PanoramaOffsets,
+    native: Option<NativeHud>,
     cmd_symbol: Option<i16>,
     ready_symbol: Option<i16>,
     open_symbol: Option<i16>,
@@ -96,8 +99,10 @@ pub struct Panorama {
 
 impl Panorama {
     pub fn new(offsets: PanoramaOffsets) -> Self {
+        let native = offsets.native.as_ref().cloned().map(NativeHud::new);
         Self {
             offsets,
+            native,
             cmd_symbol: None,
             ready_symbol: None,
             open_symbol: None,
@@ -260,16 +265,27 @@ impl Panorama {
             {
                 if !self.hud_warned {
                     self.hud_warned = true;
-                    logging::warn("panorama: HUD create script did not mark the panel");
+                    let diag = self.hud_diag().unwrap_or_default();
+                    logging::warn(format!(
+                        "panorama: HUD create script did not mark the panel ({diag})"
+                    ));
                 }
                 return;
             }
             self.hud_warned = false;
             self.hud_was_ready = true;
             logging::info("panorama: HUD panels created");
+            if let Some(diag) = self.hud_diag() {
+                logging::info(format!("panorama: HUD panels {diag}"));
+            }
         } else {
             self.hud_was_ready = true;
         }
+        let native_bombs = self
+            .native
+            .as_mut()
+            .map(|native| native.update(engine, hud, frame, in_game))
+            .unwrap_or(false);
         let script = hud::update_script(
             frame,
             in_game,
@@ -277,6 +293,7 @@ impl Panorama {
             config.screen_height,
             debug_text,
             config.debug_enabled,
+            native_bombs,
         );
         self.run_script(engine, hud, &script);
     }
@@ -314,6 +331,9 @@ impl Panorama {
         };
         if !self.ensure_symbols(engine) {
             return;
+        }
+        if let Some(native) = self.native.as_mut() {
+            native.remove(engine);
         }
         let mut ran = false;
         for panel in [self.hud_panel(), self.main_menu()].into_iter().flatten() {

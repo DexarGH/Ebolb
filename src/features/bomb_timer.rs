@@ -32,7 +32,7 @@ impl Feature for BombTimer {
         let defuse_seconds_left = if config.bomb_timer_show_defuse_countdown {
             bomb.defuse_end
                 .map(|end| end - world.curtime)
-                .filter(|left| *left > 0.0 && *left <= seconds_left)
+                .filter(|left| *left > 0.0)
         } else {
             None
         };

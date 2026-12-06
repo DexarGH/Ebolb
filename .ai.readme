@@ -256,6 +256,42 @@ verified in-game.
 
 `glow.*` config keys are no longer read; the current keys are `chams.*`.
 
+## Bomb info (BombTimer + BombPlantAlert)
+
+Ported 1:1 from Osiris' `Features/Hud/BombTimer` and
+`Features/Hud/BombPlantAlert`. The real panels are created natively in
+`src/panorama/native.rs` through the same `CPanel2D`/`CLabel`/`CImagePanel`
+constructors and `CStyleProperty*` structs Osiris uses. They are children of
+the game's own `ScoreAndTimeAndBomb` panel (HUD → `HudTeamCounter` →
+`ScoreAndTimeAndBomb`), found with the layout-file traversal, exactly like
+`GameClient/Hud/Hud.h`. The old JavaScript `VK_BombTimer`/`VK_PlantAlert`
+panels stay as a fallback and are hidden whenever the native path is active.
+
+Native signatures live in `src/panorama/patterns.rs`; the style-property vtables
+are located from Itanium RTTI in `libpanorama.so`, and `g_pMemAlloc` comes from
+`libtier0.so`. If any native signature or the allocator is unavailable, the JS
+panels are used instead. Panel sizes, fonts, icons, colours and the
+`int(seconds).tenth` truncation match the upstream files.
+
+- `BombTimer` shows while `planted_c4` exists, is ticking and has
+  `blow_time - curtime > 0`, and while the native `BombPlanted` panel is
+  visible (missing panel counts as visible, like upstream `valueOr(true)`).
+  The icon comes from the nearest bombsite center, falling back to
+  `CPlantedC4::m_nBombSite` on the polling thread.
+- `BombPlantAlert` only shows while the local pawn's active C4 has
+  `m_bStartedArming` set and `arming_end - curtime > 0`. The container is
+  green/red when arming does/does not finish before the round ends, with black
+  and white as the optional fallback. It shows the `chatwheel_sitea/b` icon for
+  the nearest bombsite.
+
+The new optional signatures (`game_rules`, `round_start_time`,
+`round_restart_time`, `round_length`, `round_win_status`, `player_resource`,
+`bombsite_a_center`, `bombsite_b_center`) are in `SPECS`; `from_dump` reads
+them when present and `Offsets::resolve_bomb_info` scans for the ones an older
+build-time dump lacks. Calling
+the bombsite-center getters is restricted to the game thread; a missing
+signature just drops the colour or the icon, never the whole feature.
+
 ## Night mode
 
 `features/night_mode.rs` is a pure feature: it publishes `NightModeView` in
@@ -610,9 +646,9 @@ friendly fire instead.
 ## Rendering status
 
 The HUD, ESP and menu are Panorama panels created by `src/panorama/hud.rs` and
-`src/panorama/menu.rs`. The Rust side only calls `RunScript` and exchanges
-strings through panel attributes. No X11 window, software rasterizer or draw
-list remains.
+`src/panorama/menu.rs`. Bomb timer and plant alert are built natively by
+`src/panorama/native.rs`; the other panels use `RunScript` and panel
+attributes. No X11 window, software rasterizer or draw list remains.
 
 The menu is created in two hosts: CSGOHud (in-game) and `#MainMenuInput`
 (main menu / pause). Both hosts are shown/hidden on INSERT, so one variant does
@@ -736,6 +772,12 @@ Nothing tests real game memory, material creation, or the `DrawArray` vtable pat
   `last_start`; a previous off-by-one caused a slice panic.
 - `ScanResult` can only read `add` bytes inside the matched pattern; a spec
   must include the bytes it reads after `add`.
+- `PatternSpec::abs(n)` takes the distance from the displacement field to the
+  end of the instruction, not the instruction length. Copying Osiris'
+  `.abs(5)` onto the `E8 rel32` in `SET_STYLE_PROPERTY` resolved it to the
+  function's second instruction; the skipped `push rbp` made the callee return
+  to a garbage address and crashed CS2. `SET_STYLE_PROPERTY` and
+  `STYLE_SYMBOLS` use `.abs(4)`.
 - Patterns are not checked for uniqueness at resolution time; diagnostics warn.
 - Offsets resolve once; restart after a game update.
 - `Module::segment_bytes` ties a borrowed slice to the module reference.

@@ -35,6 +35,11 @@ pub struct BombTimerView {
 #[derive(Clone, Debug, PartialEq)]
 pub struct PlantAlertView {
     pub seconds_to_arming_end: f32,
+    /// Nearest bombsite (`0` = A, `1` = B); `None` hides both icons.
+    pub bombsite: Option<i32>,
+    /// `Some(true)` = arming fits before the round ends (green),
+    /// `Some(false)` = it does not (red), `None` = unknown (fallback colours).
+    pub can_finish_arming_before_round_end: Option<bool>,
 }
 
 /// Desired world exposure for one frame. The runtime writes it to the live
@@ -177,11 +182,30 @@ mod tests {
     }
 
     #[test]
+    fn defuse_alert_stays_visible_when_the_bomb_would_explode_first() {
+        let mut world = world();
+        world.bomb.as_mut().unwrap().defuse_end = Some(46.0);
+
+        let mut frame = Frame::default();
+        let mut feature = BombTimer::default();
+        let mut config = Config::default();
+        config.bomb_timer_enabled = true;
+
+        feature.update(&config, &world, &mut frame);
+        let timer = frame.bomb_timer.as_ref().unwrap();
+        assert_eq!(timer.defuse_seconds_left, Some(36.0));
+        assert!(!timer.can_be_defused);
+    }
+
+    #[test]
     fn plant_alert_requires_arming_window() {
         let mut world = world();
         world.carried_c4 = Some(crate::game::CarriedC4 {
+            is_being_planted: true,
             arming_end: 12.5,
             time_to_arming_end: 2.5,
+            bombsite: Some(0),
+            can_finish_arming_before_round_end: Some(true),
         });
 
         let mut config = Config::default();
@@ -192,8 +216,51 @@ mod tests {
         assert_eq!(
             frame.plant_alert,
             Some(PlantAlertView {
-                seconds_to_arming_end: 2.5
+                seconds_to_arming_end: 2.5,
+                bombsite: Some(0),
+                can_finish_arming_before_round_end: Some(true),
             })
+        );
+
+        world.carried_c4.as_mut().unwrap().is_being_planted = false;
+        frame.plant_alert = None;
+        BombPlantAlert::default().update(&config, &world, &mut frame);
+        assert!(frame.plant_alert.is_none(), "only while planting");
+
+        world.carried_c4.as_mut().unwrap().is_being_planted = true;
+        world.carried_c4.as_mut().unwrap().time_to_arming_end = 0.0;
+        BombPlantAlert::default().update(&config, &world, &mut frame);
+        assert!(frame.plant_alert.is_none(), "arming must still be running");
+    }
+
+    #[test]
+    fn plant_alert_falls_back_when_arming_end_is_missing() {
+        let mut world = world();
+        world.carried_c4 = Some(crate::game::CarriedC4 {
+            is_being_planted: true,
+            arming_end: 0.0,
+            time_to_arming_end: -10.0,
+            bombsite: Some(1),
+            can_finish_arming_before_round_end: None,
+        });
+
+        let mut config = Config::default();
+        config.bomb_plant_alert_enabled = true;
+
+        let mut frame = Frame::default();
+        let mut feature = BombPlantAlert::default();
+
+        feature.update(&config, &world, &mut frame);
+        assert_eq!(
+            frame.plant_alert.as_ref().unwrap().seconds_to_arming_end,
+            3.0
+        );
+
+        world.curtime += 1.0;
+        feature.update(&config, &world, &mut frame);
+        assert_eq!(
+            frame.plant_alert.as_ref().unwrap().seconds_to_arming_end,
+            2.0
         );
     }
 

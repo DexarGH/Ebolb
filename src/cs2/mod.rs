@@ -191,6 +191,38 @@ pub const SPECS: &[SpecEntry] = &[
         spec: patterns::BOMB_DEFUSE_END,
     },
     SpecEntry {
+        name: "game_rules",
+        spec: patterns::GAME_RULES,
+    },
+    SpecEntry {
+        name: "round_start_time",
+        spec: patterns::ROUND_START_TIME,
+    },
+    SpecEntry {
+        name: "round_restart_time",
+        spec: patterns::ROUND_RESTART_TIME,
+    },
+    SpecEntry {
+        name: "round_length",
+        spec: patterns::ROUND_LENGTH,
+    },
+    SpecEntry {
+        name: "round_win_status",
+        spec: patterns::ROUND_WIN_STATUS,
+    },
+    SpecEntry {
+        name: "player_resource",
+        spec: patterns::PLAYER_RESOURCE,
+    },
+    SpecEntry {
+        name: "bombsite_a_center",
+        spec: patterns::BOMBSITE_A_CENTER,
+    },
+    SpecEntry {
+        name: "bombsite_b_center",
+        spec: patterns::BOMBSITE_B_CENTER,
+    },
+    SpecEntry {
         name: "night_skybox_update",
         spec: patterns::NIGHT_SKYBOX_UPDATE,
     },
@@ -251,6 +283,21 @@ pub struct Offsets {
     pub bomb_blow_time: i32,
     pub bomb_defuser: i32,
     pub bomb_defuse_end: i32,
+
+    // Bomb info extras. These are not part of the build-time dump; they are
+    // resolved from the live client module when the dump path is used.
+    /// Global `C_CSGameRules*` (round start, length and win status).
+    pub game_rules: usize,
+    pub round_start_time: i32,
+    pub round_restart_time: i32,
+    pub round_length: i32,
+    pub round_win_status: i32,
+    /// Global `C_CSPlayerResource*`, used for the nearest-bombsite check.
+    pub player_resource: usize,
+    /// `C_CSPlayerResource::GetBombsiteACenter`.
+    pub bombsite_a_center: usize,
+    /// `C_CSPlayerResource::GetBombsiteBCenter`.
+    pub bombsite_b_center: usize,
 
     /// Schema-derived fields the aimbot needs. Resolved separately at startup
     /// because the build-time dump only stores signature values; it stays
@@ -406,6 +453,14 @@ impl Offsets {
             bomb_blow_time: offset("bomb_blow_time")?,
             bomb_defuser: offset("bomb_defuser")?,
             bomb_defuse_end: offset("bomb_defuse_end")?,
+            game_rules: address("game_rules").unwrap_or(0),
+            round_start_time: offset("round_start_time").unwrap_or(0),
+            round_restart_time: offset("round_restart_time").unwrap_or(0),
+            round_length: offset("round_length").unwrap_or(0),
+            round_win_status: offset("round_win_status").unwrap_or(0),
+            player_resource: address("player_resource").unwrap_or(0),
+            bombsite_a_center: address("bombsite_a_center").unwrap_or(0),
+            bombsite_b_center: address("bombsite_b_center").unwrap_or(0),
             aim: None,
             world: None,
             lighting: None,
@@ -419,6 +474,7 @@ impl Offsets {
         if let Some(mut offsets) = Self::from_dump(client.base()) {
             offsets.resolve_scene_offsets(client);
             offsets.resolve_night_skybox(client);
+            offsets.resolve_bomb_info(client);
             return Ok(offsets);
         }
         Self::scan(client)
@@ -440,6 +496,69 @@ impl Offsets {
         }
         .address("night_skybox_update", &patterns::NIGHT_SKYBOX_UPDATE)
         .unwrap_or(0);
+    }
+
+    /// Resolves the extra signatures bomb info needs (game rules and player
+    /// resource). Older `dumper/offsets.txt` files lack them, so the dump-based
+    /// startup scans for the missing ones once. All of them are optional: when
+    /// a lookup fails the plant alert simply loses its round-end colour or its
+    /// bombsite icon.
+    pub(crate) fn resolve_bomb_info(&mut self, client: &Module) {
+        if self.game_rules != 0
+            && self.round_start_time != 0
+            && self.round_restart_time != 0
+            && self.round_length != 0
+            && self.round_win_status != 0
+            && self.player_resource != 0
+            && self.bombsite_a_center != 0
+            && self.bombsite_b_center != 0
+        {
+            return;
+        }
+        let mut resolver = Resolver {
+            module: client,
+            missing: MissingPatterns::default(),
+        };
+        if self.game_rules == 0 {
+            self.game_rules = resolver
+                .address("game_rules", &patterns::GAME_RULES)
+                .unwrap_or(0);
+        }
+        if self.round_start_time == 0 {
+            self.round_start_time = resolver
+                .offset_i8("round_start_time", &patterns::ROUND_START_TIME)
+                .unwrap_or(0);
+        }
+        if self.round_restart_time == 0 {
+            self.round_restart_time = resolver
+                .offset_i8("round_restart_time", &patterns::ROUND_RESTART_TIME)
+                .unwrap_or(0);
+        }
+        if self.round_length == 0 {
+            self.round_length = resolver
+                .offset_i8("round_length", &patterns::ROUND_LENGTH)
+                .unwrap_or(0);
+        }
+        if self.round_win_status == 0 {
+            self.round_win_status = resolver
+                .offset("round_win_status", &patterns::ROUND_WIN_STATUS)
+                .unwrap_or(0);
+        }
+        if self.player_resource == 0 {
+            self.player_resource = resolver
+                .address("player_resource", &patterns::PLAYER_RESOURCE)
+                .unwrap_or(0);
+        }
+        if self.bombsite_a_center == 0 {
+            self.bombsite_a_center = resolver
+                .address("bombsite_a_center", &patterns::BOMBSITE_A_CENTER)
+                .unwrap_or(0);
+        }
+        if self.bombsite_b_center == 0 {
+            self.bombsite_b_center = resolver
+                .address("bombsite_b_center", &patterns::BOMBSITE_B_CENTER)
+                .unwrap_or(0);
+        }
     }
 
     /// Resolves the legacy scene-object offsets directly from the live client
@@ -568,6 +687,16 @@ impl Offsets {
         let bomb_defuser = resolver.offset("bomb_defuser", &patterns::BOMB_DEFUSER);
         let bomb_defuse_end = resolver.offset("bomb_defuse_end", &patterns::BOMB_DEFUSE_END);
 
+        let game_rules = resolver.address("game_rules", &patterns::GAME_RULES);
+        let round_start_time = resolver.offset_i8("round_start_time", &patterns::ROUND_START_TIME);
+        let round_restart_time =
+            resolver.offset_i8("round_restart_time", &patterns::ROUND_RESTART_TIME);
+        let round_length = resolver.offset_i8("round_length", &patterns::ROUND_LENGTH);
+        let round_win_status = resolver.offset("round_win_status", &patterns::ROUND_WIN_STATUS);
+        let player_resource = resolver.address("player_resource", &patterns::PLAYER_RESOURCE);
+        let bombsite_a_center = resolver.address("bombsite_a_center", &patterns::BOMBSITE_A_CENTER);
+        let bombsite_b_center = resolver.address("bombsite_b_center", &patterns::BOMBSITE_B_CENTER);
+
         let night_skybox_update =
             resolver.address("night_skybox_update", &patterns::NIGHT_SKYBOX_UPDATE);
 
@@ -590,6 +719,14 @@ impl Offsets {
                     | "scene_system"
                     | "set_scene_object_attribute"
                     | "night_skybox_update"
+                    | "game_rules"
+                    | "round_start_time"
+                    | "round_restart_time"
+                    | "round_length"
+                    | "round_win_status"
+                    | "player_resource"
+                    | "bombsite_a_center"
+                    | "bombsite_b_center"
             )
         });
 
@@ -630,6 +767,14 @@ impl Offsets {
             bomb_blow_time: bomb_blow_time.unwrap(),
             bomb_defuser: bomb_defuser.unwrap(),
             bomb_defuse_end: bomb_defuse_end.unwrap(),
+            game_rules: game_rules.unwrap_or(0),
+            round_start_time: round_start_time.unwrap_or(0),
+            round_restart_time: round_restart_time.unwrap_or(0),
+            round_length: round_length.unwrap_or(0),
+            round_win_status: round_win_status.unwrap_or(0),
+            player_resource: player_resource.unwrap_or(0),
+            bombsite_a_center: bombsite_a_center.unwrap_or(0),
+            bombsite_b_center: bombsite_b_center.unwrap_or(0),
             aim: None,
             world: None,
             lighting: None,

@@ -1106,6 +1106,19 @@ fn run() {
     // dump-based start leaves it at zero and night mode never rebuilds the
     // cached skybox (the tint is written but the screen keeps the day sky).
     offsets.resolve_night_skybox(&client);
+    // The dump also predates the round/game-rules and player-resource
+    // signatures, which the plant alert needs for the bombsite icon.
+    offsets.resolve_bomb_info(&client);
+    if offsets.player_resource == 0
+        || offsets.bombsite_a_center == 0
+        || offsets.bombsite_b_center == 0
+    {
+        logging::warn(
+            "bomb info: player-resource/bombsite signatures missing; plant site icon unavailable",
+        );
+    } else {
+        logging::info("bomb info: bombsite centers resolved");
+    }
     if offsets.night_skybox_update == 0 {
         logging::warn(
             "night mode: skybox update signature not found; the sky tint will not be visible",
@@ -1387,8 +1400,8 @@ fn run() {
             with_shared(|shared| {
                 if shared.panorama.is_none() {
                     if let Ok(offsets) = PanoramaOffsets::resolve() {
-                        shared.panorama_offsets = Some(offsets);
-                        shared.panorama = Some(Panorama::new(offsets));
+                        shared.panorama_offsets = Some(offsets.clone());
+                        shared.panorama = Some(Panorama::new(offsets.clone()));
                         resolved = Some(offsets);
                     }
                 }

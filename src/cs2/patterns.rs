@@ -136,6 +136,31 @@ mod linux {
     pub const C4_ARMING_END: PatternSpec =
         PatternSpec::new("? ? ? ? 00 00 00 00 66 89 ? ? ? ? ? 48 89 83 ? ? ? ? C6").read();
 
+    // Bomb info (round timer / plant alert). Ported from Osiris' Linux
+    // `GameRulesPatternsLinux.h` and `PlayerResourcePatternsLinux.h`.
+    pub const GAME_RULES: PatternSpec = PatternSpec::new("FF 53 ? 48 83 3D ? ? ? ? 00 74")
+        .add(6)
+        .abs(5);
+    pub const ROUND_START_TIME: PatternSpec = PatternSpec::new("44 8B 67 ? 44 89 E0 F7 D0")
+        .add(3)
+        .read_i8();
+    pub const ROUND_RESTART_TIME: PatternSpec = PatternSpec::new("F3 0F 10 50 ? 0F 2F C8 44")
+        .add(4)
+        .read_i8();
+    pub const ROUND_LENGTH: PatternSpec = PatternSpec::new("0F 2A 43 ? 48 8B 5D").add(3).read_i8();
+    pub const ROUND_WIN_STATUS: PatternSpec = PatternSpec::new("B8 ? ? ? ? 00 0F 85 ? ? ? ? BA")
+        .add(1)
+        .read();
+    pub const PLAYER_RESOURCE: PatternSpec = PatternSpec::new("C5 48 8D 05 ? ? ? ? 48 83 38 00 0F")
+        .add(4)
+        .abs(4);
+    pub const BOMBSITE_A_CENTER: PatternSpec =
+        PatternSpec::new("E8 ? ? ? ? 66 0F D6 45 ? F3 0F 11 4D ? 4C 8D 6D")
+            .add(1)
+            .abs(4);
+    pub const BOMBSITE_B_CENTER: PatternSpec =
+        PatternSpec::new("01 4C 89 EF E8 ? ? ? ? 66").add(5).abs(4);
+
     // Planted C4
     pub const BOMB_SITE: PatternSpec =
         PatternSpec::new("? ? ? ? 41 B9 FF FF FF FF 66 0F EF C0 4C").read();

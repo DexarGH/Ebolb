@@ -8,6 +8,11 @@
 use crate::features::Frame;
 
 /// One-shot script that creates the HUD root and its fixed panels.
+///
+/// The bomb timer and the plant alert are children of the game's own
+/// `ScoreAndTimeAndBomb` panel, exactly like Osiris' `BombTimer` and
+/// `BombPlantAlert`. When that panel cannot be found they fall back to the
+/// injected HUD root so the features still work.
 pub const CREATE_SCRIPT: &str = r##"(function(){
   var hud = $.GetContextPanel();
   var host = hud;
@@ -18,14 +23,34 @@ pub const CREATE_SCRIPT: &str = r##"(function(){
     if (!parent) return null;
     var panel = parent.FindChildTraverse(name);
     if (!panel && parent.FindChildInLayoutFile) panel = parent.FindChildInLayoutFile(name);
+    if (!panel) {
+      try { panel = $('#' + name); } catch (e) {}
+    }
     return panel;
   };
+  var findLayout = function(parent, name) {
+    if (!parent) return null;
+    var panel = null;
+    if (parent.FindChildInLayoutFile) panel = parent.FindChildInLayoutFile(name);
+    if (!panel) panel = find(parent, name);
+    return panel;
+  };
+  var team = findLayout(hud, 'HudTeamCounter');
+  var score = findLayout(team, 'ScoreAndTimeAndBomb');
+  var bombStatus = findLayout(score, 'BombStatus');
+  var planted = findLayout(bombStatus, 'BombPlanted');
+  var bombHost = score || host;
+  try { hud.SetAttributeString('vk_hud_diag', 'team=' + (team ? 1 : 0) + ' score=' + (score ? 1 : 0) + ' status=' + (bombStatus ? 1 : 0) + ' planted=' + (planted ? 1 : 0)); } catch (e) {}
   var root = find(host, 'VK_HUD_ROOT');
-  if (root && find(root, 'VK_FovCircle') && !find(root, 'VK_ESP')) {
+  if (root && find(root, 'VK_FovCircle') && find(bombHost, 'VK_BombTimer') && find(bombHost, 'VK_PlantAlert')) {
     hud.SetAttributeString('vk_hud_ready', '1');
     return;
   }
   if (root) root.DeleteAsync(0);
+  var stale = [find(host, 'VK_BombTimer'), find(host, 'VK_PlantAlert')];
+  for (var s = 0; s < stale.length; s++) {
+    if (stale[s]) stale[s].DeleteAsync(0);
+  }
   root = $.CreatePanel('Panel', host, 'VK_HUD_ROOT', {
     hittest: false,
     style: 'width:100%; height:100%; position:0px 0px 0px; flow-children:none; z-index:20; overflow:noclip;'
@@ -36,37 +61,55 @@ pub const CREATE_SCRIPT: &str = r##"(function(){
   }
   root.visible = false;
 
-  var bomb = $.CreatePanel('Panel', root, 'VK_BombTimer', {
+  var fallback = !score;
+  var bombStyle = fallback
+    ? 'width:180px; height:32px; horizontal-align:center; vertical-align:top; margin-top:64px; flow-children:right;'
+    : 'width:100%; height:32px; flow-children:right;';
+  var bomb = $.CreatePanel('Panel', bombHost, 'VK_BombTimer', {
     hittest: false,
-    style: 'width:180px; height:32px; horizontal-align:center; vertical-align:top; margin-top:64px; flow-children:right;'
+    style: bombStyle
   });
   bomb.visible = false;
   $.CreatePanel('Image', bomb, 'VK_BombSite', {
     hittest: false,
-    textureheight: '26',
     style: 'width:26px; height:26px; vertical-align:center; margin-left:5px;'
   });
   $.CreatePanel('Label', bomb, 'VK_BombTime', {
     hittest: false,
     text: '',
-    style: 'width:fill-parent-flow(1.0); font-family:Stratum2 Bold TF, "Arial Unicode MS"; font-size:22px; font-weight:black; color:#ffffffff; mix-blend-mode:additive; vertical-align:center; text-align:center; text-shadow:0px 0px 3px 3 #000000ff;'
+    style: 'width:fill-parent-flow(1.0); font-family:Stratum2 Bold TF, "Arial Unicode MS"; font-size:22px; color:#ffffffff; mix-blend-mode:additive; vertical-align:center; text-align:center;'
   });
 
-  var plant = $.CreatePanel('Panel', root, 'VK_PlantAlert', {
+  var plantStyle = fallback
+    ? 'width:260px; height:40px; horizontal-align:center; vertical-align:top; margin-top:100px; flow-children:right; border-radius:5px; background-color:#0000007f;'
+    : 'width:100%; height:40px; position:0px 100px 0px; flow-children:right; border-radius:5px; background-color:#0000007f;';
+  var plant = $.CreatePanel('Panel', bombHost, 'VK_PlantAlert', {
     hittest: false,
-    style: 'width:260px; height:40px; horizontal-align:center; vertical-align:top; margin-top:100px; flow-children:right; border-radius:5px; background-color:#0000007f;'
+    style: plantStyle
   });
   plant.visible = false;
-  $.CreatePanel('Image', plant, 'VK_PlantIcon', {
+  plant.style.worldBlur = 'gaussian(2, 2, 2)';
+  plant.style.backgroundImage = 'url("s2r://panorama/images/backgrounds/bluedots_large_png.vtex")';
+  plant.style.backgroundSize = 'auto 390px';
+  plant.style.backgroundImgOpacity = '0.04';
+  var iconA = $.CreatePanel('Image', plant, 'VK_PlantIconA', {
     hittest: false,
-    src: 's2r://panorama/images/icons/equipment/c4.svg',
+    src: 's2r://panorama/images/icons/ui/chatwheel_sitea.vsvg',
     textureheight: '32',
-    style: 'width:32px; height:32px; vertical-align:center; margin-left:5px;'
+    style: 'vertical-align:center; margin-left:5px;'
   });
+  iconA.visible = false;
+  var iconB = $.CreatePanel('Image', plant, 'VK_PlantIconB', {
+    hittest: false,
+    src: 's2r://panorama/images/icons/ui/chatwheel_siteb.vsvg',
+    textureheight: '32',
+    style: 'vertical-align:center; margin-left:5px;'
+  });
+  iconB.visible = false;
   $.CreatePanel('Label', plant, 'VK_PlantTime', {
     hittest: false,
     text: '',
-    style: 'width:fill-parent-flow(1.0); font-family:Stratum2 Bold TF, "Arial Unicode MS"; font-size:26px; font-weight:black; color:#ffffffff; mix-blend-mode:additive; vertical-align:center; text-align:center; margin-right:5px; text-shadow:0px 0px 3px 3 #000000ff;'
+    style: 'width:fill-parent-flow(1.0); font-family:Stratum2 Bold TF, "Arial Unicode MS"; font-size:26px; color:#ffffffff; mix-blend-mode:additive; vertical-align:center; text-align:center; margin-right:5px;'
   });
 
   var defuse = $.CreatePanel('Panel', root, 'VK_DefusingAlert', {
@@ -110,67 +153,84 @@ pub fn update_script(
     _screen_height: u32,
     debug_text: &str,
     debug_enabled: bool,
+    hide_bombs: bool,
 ) -> String {
-    let mut script = String::with_capacity(1536 + frame.player_boxes.len() * 160);
+    let mut script = String::with_capacity(2048 + frame.player_boxes.len() * 160);
     script.push_str(
-        "(function(){var hud=$.GetContextPanel();var host=(hud.id==='Hud'&&hud.GetParent&&hud.GetParent())?hud.GetParent():hud;var find=function(p,n){if(!p)return null;var v=p.FindChildTraverse(n);if(!v&&p.FindChildInLayoutFile)v=p.FindChildInLayoutFile(n);return v;};var root=find(host,'VK_HUD_ROOT');if(!root){hud.SetAttributeString('vk_hud_ready','0');return;}",
+        "(function(){var hud=$.GetContextPanel();var host=(hud.id==='Hud'&&hud.GetParent&&hud.GetParent())?hud.GetParent():hud;var find=function(p,n){if(!p)return null;var v=p.FindChildTraverse(n);if(!v&&p.FindChildInLayoutFile)v=p.FindChildInLayoutFile(n);if(!v){try{v=$('#'+n);}catch(e){}}return v;};var findLayout=function(p,n){if(!p)return null;var v=null;if(p.FindChildInLayoutFile)v=p.FindChildInLayoutFile(n);if(!v)v=find(p,n);return v;};var team=findLayout(hud,'HudTeamCounter');var score=findLayout(team,'ScoreAndTimeAndBomb');var bombStatus=findLayout(score,'BombStatus');var planted=findLayout(bombStatus,'BombPlanted');var root=find(host,'VK_HUD_ROOT');if(!root){hud.SetAttributeString('vk_hud_ready','0');return;}var bomb=find(host,'VK_BombTimer');var plant=find(host,'VK_PlantAlert');if(!bomb||!plant){hud.SetAttributeString('vk_hud_ready','0');return;}if(score&&bomb.GetParent&&bomb.GetParent()!==score){hud.SetAttributeString('vk_hud_ready','0');return;}var hideDefuse=function(){var d=find(root,'VK_DefusingAlert');if(d)d.visible=false;};",
     );
     script.push_str(if in_game {
         "root.visible=true;"
     } else {
-        "root.visible=false;return;"
+        "root.visible=false;bomb.visible=false;plant.visible=false;hideDefuse();var dbg=find(root,'VK_Debug');if(dbg)dbg.visible=false;var f=find(root,'VK_FovCircle');if(f)f.visible=false;return;"
     });
 
-    if let Some(timer) = &frame.bomb_timer {
-        let icon = bombsite_icon(timer.bombsite);
-        let defuse = timer.defuse_seconds_left;
-        script.push_str("var b=root.FindChildTraverse('VK_BombTimer');if(b){b.visible=true;var bs=b.FindChildTraverse('VK_BombSite');if(bs){var icon=");
-        script.push_str(&js_str(icon));
-        script.push_str(";if(icon){bs.src=icon;bs.visible=true;}else{bs.visible=false;}}var bt=b.FindChildTraverse('VK_BombTime');if(bt)bt.text=");
-        script.push_str(&js_str(&format!("{:.1}", timer.seconds_left)));
-        script.push_str(";}");
-        if let Some(defuse) = defuse {
-            let color = if timer.can_be_defused {
-                "#00b400ff"
-            } else {
-                "#ff0000ff"
-            };
-            script.push_str("var d=root.FindChildTraverse('VK_DefusingAlert');if(d){d.visible=true;var dt=d.FindChildTraverse('VK_DefuseTime');if(dt){dt.text=");
-            script.push_str(&js_str(&format!("{defuse:.1}")));
-            script.push_str(";dt.style.color=");
-            script.push_str(&js_str(color));
-            script.push_str(";}}");
-        } else {
-            script
-                .push_str("var d=root.FindChildTraverse('VK_DefusingAlert');if(d)d.visible=false;");
-        }
-    } else {
-        script.push_str("var b=root.FindChildTraverse('VK_BombTimer');if(b)b.visible=false;var d=root.FindChildTraverse('VK_DefusingAlert');if(d)d.visible=false;");
+    if hide_bombs {
+        script.push_str("bomb.visible=false;plant.visible=false;hideDefuse();");
     }
 
-    if let Some(alert) = &frame.plant_alert {
-        script.push_str("var p=root.FindChildTraverse('VK_PlantAlert');if(p){p.visible=true;var pt=p.FindChildTraverse('VK_PlantTime');if(pt)pt.text=");
-        script.push_str(&js_str(&format!("{:.1}", alert.seconds_to_arming_end)));
+    if let Some(timer) = &frame.bomb_timer {
+        if !hide_bombs {
+            let icon = bombsite_icon(timer.bombsite);
+            script.push_str("if(!planted||planted.visible){bomb.visible=true;var bs=find(bomb,'VK_BombSite');if(bs){var icon=");
+            script.push_str(&js_str(icon));
+            script.push_str(";if(icon){bs.src=icon;bs.visible=true;}else{bs.visible=false;}}var bt=find(bomb,'VK_BombTime');if(bt)bt.text=");
+            script.push_str(&js_str(&countdown_text(timer.seconds_left)));
+            script.push_str(";}else{bomb.visible=false;}");
+            if let Some(defuse) = timer.defuse_seconds_left {
+                let color = if timer.can_be_defused {
+                    "#00b400ff"
+                } else {
+                    "#ff0000ff"
+                };
+                script.push_str("var d=find(root,'VK_DefusingAlert');if(d){d.visible=true;var dt=find(d,'VK_DefuseTime');if(dt){dt.text=");
+                script.push_str(&js_str(&countdown_text(defuse)));
+                script.push_str(";dt.style.color=");
+                script.push_str(&js_str(color));
+                script.push_str(";}}");
+            } else {
+                script.push_str("hideDefuse();");
+            }
+        }
+    } else {
+        script.push_str("bomb.visible=false;hideDefuse();");
+    }
+
+    if hide_bombs {
+        script.push_str("plant.visible=false;");
+    } else if let Some(alert) = &frame.plant_alert {
+        let background = plant_background(alert.can_finish_arming_before_round_end);
+        let color = plant_timer_color(alert.can_finish_arming_before_round_end);
+        let site_a = alert.bombsite == Some(0);
+        let site_b = alert.bombsite == Some(1);
+        script.push_str("plant.visible=true;plant.style.backgroundColor=");
+        script.push_str(&js_str(background));
+        script.push_str(";var ia=find(plant,'VK_PlantIconA');if(ia)ia.visible=");
+        script.push_str(if site_a { "true" } else { "false" });
+        script.push_str(";var ib=find(plant,'VK_PlantIconB');if(ib)ib.visible=");
+        script.push_str(if site_b { "true" } else { "false" });
+        script.push_str(";var pt=find(plant,'VK_PlantTime');if(pt){pt.text=");
+        script.push_str(&js_str(&countdown_text(alert.seconds_to_arming_end)));
+        script.push_str(";pt.style.color=");
+        script.push_str(&js_str(color));
         script.push_str(";}");
     } else {
-        script.push_str("var p=root.FindChildTraverse('VK_PlantAlert');if(p)p.visible=false;");
+        script.push_str("plant.visible=false;");
     }
 
     if debug_enabled && !debug_text.is_empty() {
-        script.push_str("var d=root.FindChildTraverse('VK_Debug');d.visible=true;d.text=");
+        script.push_str("var dbg=find(root,'VK_Debug');if(dbg){dbg.visible=true;dbg.text=");
         script.push_str(&js_str(debug_text));
-        script.push(';');
+        script.push_str(";}");
     } else {
-        script.push_str("var d=root.FindChildTraverse('VK_Debug');if(d)d.visible=false;");
+        script.push_str("var dbg=find(root,'VK_Debug');if(dbg)dbg.visible=false;");
     }
 
     if let Some(circle) = &frame.fov_circle {
         let radius = circle.radius.clamp(0.0, 16384.0);
         let x = circle.x - radius;
         let y = circle.y - radius;
-        script.push_str(
-            "var f=root.FindChildTraverse('VK_FovCircle');if(f){f.visible=true;f.style.width=",
-        );
+        script.push_str("var f=find(root,'VK_FovCircle');if(f){f.visible=true;f.style.width=");
         script.push_str(&js_str(&format!("{:.0}px", radius * 2.0)));
         script.push_str(";f.style.height=");
         script.push_str(&js_str(&format!("{:.0}px", radius * 2.0)));
@@ -180,11 +240,22 @@ pub fn update_script(
         script.push_str(&js_str(&format!("{x:.0}px {y:.0}px 0px")));
         script.push_str(";}");
     } else {
-        script.push_str("var f=root.FindChildTraverse('VK_FovCircle');if(f)f.visible=false;");
+        script.push_str("var f=find(root,'VK_FovCircle');if(f)f.visible=false;");
     }
 
     script.push_str("})();");
     script
+}
+
+/// Formats a countdown the same way Osiris does: `int(seconds)` and the tenth
+/// digit as `int(seconds * 10) % 10`, so 3.96 renders as `3.9`, not `4.0`.
+pub(crate) fn countdown_text(seconds: f32) -> String {
+    let seconds = if seconds.is_finite() {
+        seconds.max(0.0)
+    } else {
+        0.0
+    };
+    format!("{}.{}", seconds as i32, (seconds * 10.0) as i32 % 10)
 }
 
 fn bombsite_icon(site: i32) -> &'static str {
@@ -192,6 +263,22 @@ fn bombsite_icon(site: i32) -> &'static str {
         0 => "s2r://panorama/images/icons/ui/map_bombzone_a.vsvg",
         1 => "s2r://panorama/images/icons/ui/map_bombzone_b.vsvg",
         _ => "",
+    }
+}
+
+fn plant_background(can_finish_arming: Option<bool>) -> &'static str {
+    match can_finish_arming {
+        Some(true) => "#004d007f",
+        Some(false) => "#4d00007f",
+        None => "#0000007f",
+    }
+}
+
+fn plant_timer_color(can_finish_arming: Option<bool>) -> &'static str {
+    match can_finish_arming {
+        Some(true) => "#00b400ff",
+        Some(false) => "#ff0000ff",
+        None => "#ffffffff",
     }
 }
 
@@ -290,15 +377,16 @@ mod tests {
 
     #[test]
     fn empty_frame_hides_everything() {
-        let script = update_script(&Frame::default(), true, 1920, 1080, "", false);
+        let script = update_script(&Frame::default(), true, 1920, 1080, "", false, false);
         assert!(script.contains("root.visible=true"));
-        assert!(script.contains("FindChildTraverse('VK_BombTimer')"));
+        assert!(script.contains("bomb.visible=false"));
+        assert!(script.contains("plant.visible=false"));
         assert!(!script.contains("VK_ESP"));
     }
 
     #[test]
     fn update_clears_the_ready_flag_when_the_root_is_gone() {
-        let script = update_script(&Frame::default(), true, 1920, 1080, "", false);
+        let script = update_script(&Frame::default(), true, 1920, 1080, "", false, false);
         assert!(script.contains("hud.SetAttributeString('vk_hud_ready','0')"));
     }
 
@@ -334,14 +422,38 @@ mod tests {
             }),
             plant_alert: Some(PlantAlertView {
                 seconds_to_arming_end: 2.1,
+                bombsite: Some(1),
+                can_finish_arming_before_round_end: Some(false),
             }),
             ..Frame::default()
         };
-        let script = update_script(&frame, true, 1920, 1080, "tick: 1", true);
+        let script = update_script(&frame, true, 1920, 1080, "tick: 1", true, false);
         assert!(script.contains("12.3"));
         assert!(script.contains("4.5"));
         assert!(script.contains("2.1"));
         assert!(script.contains("tick: 1"));
+        assert!(script.contains("VK_PlantIconB"));
+        assert!(script.contains("#4d00007f"));
+        assert!(script.contains("#ff0000ff"));
+    }
+
+    #[test]
+    fn countdown_uses_osiris_truncation() {
+        assert_eq!(countdown_text(12.34), "12.3");
+        assert_eq!(countdown_text(3.99), "3.9");
+        assert_eq!(countdown_text(0.0), "0.0");
+        assert_eq!(countdown_text(-2.0), "0.0");
+        assert_eq!(countdown_text(f32::NAN), "0.0");
+    }
+
+    #[test]
+    fn plant_colours_follow_round_end() {
+        assert_eq!(plant_background(Some(true)), "#004d007f");
+        assert_eq!(plant_background(Some(false)), "#4d00007f");
+        assert_eq!(plant_background(None), "#0000007f");
+        assert_eq!(plant_timer_color(Some(true)), "#00b400ff");
+        assert_eq!(plant_timer_color(Some(false)), "#ff0000ff");
+        assert_eq!(plant_timer_color(None), "#ffffffff");
     }
 
     #[test]
@@ -352,5 +464,8 @@ mod tests {
         assert_eq!(weapon_icon(999), None);
         assert!(bombsite_icon(0).ends_with("map_bombzone_a.vsvg"));
         assert!(bombsite_icon(1).ends_with("map_bombzone_b.vsvg"));
+        assert!(CREATE_SCRIPT.contains("chatwheel_sitea.vsvg"));
+        assert!(CREATE_SCRIPT.contains("chatwheel_siteb.vsvg"));
+        assert!(CREATE_SCRIPT.contains("ScoreAndTimeAndBomb"));
     }
 }
