@@ -111,6 +111,8 @@ fn ru(text: &str) -> Option<&'static str> {
         "Prediction" => "Предсказание",
         "Start Bullet" => "Пуля старта",
         "Head Only" => "Только в голову",
+        "Head Mode" => "Режим головы",
+        "Micro Adjust" => "Микро доводка",
         "Scope Check" => "Проверка прицела",
         "Velocity Check" => "Проверка скорости",
         "Delay Min" => "Мин. задержка",
@@ -122,6 +124,9 @@ fn ru(text: &str) -> Option<&'static str> {
         "Accel Pitch" => "Ускорение наклона",
         "Accel Yaw" => "Ускорение поворота",
         // Choices
+        "Off" => "Выкл.",
+        "On" => "Вкл.",
+        "Smart" => "Умный",
         "Hold" => "Удержание",
         "Toggle" => "Переключение",
         "Distance" => "Дистанция",

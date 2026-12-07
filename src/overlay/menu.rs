@@ -32,6 +32,7 @@ const PICKER_COLUMN_WIDTH: f32 = 58.0;
 const PICKER_WIDTH: f32 = PICKER_SV + 10.0 + PICKER_COLUMN_WIDTH;
 const PICKER_HEIGHT: f32 = PICKER_SV + 8.0 + PICKER_HUE_HEIGHT;
 const TARGETING_MODES: &[(&str, &str)] = &[("fov", "FOV"), ("distance", "Distance")];
+const HEAD_MODES: &[(&str, &str)] = &[("off", "Off"), ("on", "On"), ("smart", "Smart")];
 const COLOR_MODES: &[(&str, &str)] = &[
     ("player", "Player"),
     ("team", "Team"),
@@ -2059,10 +2060,16 @@ fn build(config: &Config) -> Vec<Tab> {
                             config.triggerbot.mode.as_str(),
                             KEY_MODES,
                         ),
+                        choice(
+                            "Head Mode",
+                            "triggerbot.head_mode",
+                            config.triggerbot.head_mode.as_str(),
+                            HEAD_MODES,
+                        ),
                         flag(
-                            "Head Only",
-                            "triggerbot.head_only",
-                            config.triggerbot.head_only,
+                            "Micro Adjust",
+                            "triggerbot.micro_adjust",
+                            config.triggerbot.micro_adjust,
                         ),
                         flag(
                             "Friendlies",

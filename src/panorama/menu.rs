@@ -8,6 +8,7 @@ use crate::config::Config;
 
 const KEY_MODES: &[(&str, &str)] = &[("hold", "Hold"), ("toggle", "Toggle")];
 const TARGETING_MODES: &[(&str, &str)] = &[("fov", "FOV"), ("distance", "Distance")];
+const HEAD_MODES: &[(&str, &str)] = &[("off", "Off"), ("on", "On"), ("smart", "Smart")];
 const COLOR_MODES: &[(&str, &str)] = &[
     ("player", "Player"),
     ("team", "Team"),
@@ -688,10 +689,16 @@ fn menu_data(config: &Config) -> String {
                 config.triggerbot.mode.as_str(),
                 KEY_MODES,
             ),
+            choice_js(
+                "Head Mode",
+                "triggerbot.head_mode",
+                config.triggerbot.head_mode.as_str(),
+                HEAD_MODES,
+            ),
             flag_js(
-                "Head Only",
-                "triggerbot.head_only",
-                config.triggerbot.head_only,
+                "Micro Adjust",
+                "triggerbot.micro_adjust",
+                config.triggerbot.micro_adjust,
             ),
             flag_js(
                 "Friendlies",

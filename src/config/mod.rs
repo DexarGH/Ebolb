@@ -688,6 +688,38 @@ fn parse_f32(value: &str, fallback: f32) -> f32 {
         .unwrap_or(fallback)
 }
 
+/// How the triggerbot treats headshots.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TriggerbotHeadMode {
+    /// Fire regardless of where the crosshair is on the enemy.
+    #[default]
+    Off,
+    /// Only fire when the crosshair is on the head.
+    On,
+    /// Prefer the head when it is realistically reachable; otherwise fall back
+    /// to the body (and always finish with a body shot that kills in one hit).
+    Smart,
+}
+
+impl TriggerbotHeadMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::On => "on",
+            Self::Smart => "smart",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "off" | "no" | "false" | "0" | "disabled" => Some(Self::Off),
+            "on" | "yes" | "true" | "1" | "enabled" | "only" => Some(Self::On),
+            "smart" | "auto" | "prediction" => Some(Self::Smart),
+            _ => None,
+        }
+    }
+}
+
 /// Internal triggerbot ported from deadlocked. Instead of pressing an evdev
 /// mouse button it asks the `CreateMove` hook to set `IN_ATTACK` on the current
 /// `CUserCmd`.
@@ -701,7 +733,10 @@ pub struct TriggerbotSettings {
     pub scope_check: bool,
     pub velocity_check: bool,
     pub velocity_threshold: f32,
-    pub head_only: bool,
+    pub head_mode: TriggerbotHeadMode,
+    /// Small, sharp correction towards the head when the crosshair is only a
+    /// few pixels away from it.
+    pub micro_adjust: bool,
     /// Minimum and maximum delay before the first shot, in milliseconds.
     pub delay_min_ms: u64,
     pub delay_max_ms: u64,
@@ -720,7 +755,8 @@ impl Default for TriggerbotSettings {
             scope_check: true,
             velocity_check: true,
             velocity_threshold: 100.0,
-            head_only: false,
+            head_mode: TriggerbotHeadMode::Off,
+            micro_adjust: false,
             delay_min_ms: 100,
             delay_max_ms: 200,
             shot_duration_ms: 200,
@@ -752,7 +788,8 @@ impl TriggerbotSettings {
             "triggerbot.velocity_threshold = {}",
             self.velocity_threshold
         );
-        let _ = writeln!(output, "triggerbot.head_only = {}", self.head_only);
+        let _ = writeln!(output, "triggerbot.head_mode = {}", self.head_mode.as_str());
+        let _ = writeln!(output, "triggerbot.micro_adjust = {}", self.micro_adjust);
         let _ = writeln!(output, "triggerbot.delay_min_ms = {}", self.delay_min_ms);
         let _ = writeln!(output, "triggerbot.delay_max_ms = {}", self.delay_max_ms);
         let _ = writeln!(
@@ -783,7 +820,20 @@ impl TriggerbotSettings {
                 self.velocity_threshold =
                     parse_f32(value, self.velocity_threshold).clamp(0.0, 10_000.0)
             }
-            "head_only" => self.head_only = parse_bool(value),
+            "head_mode" => {
+                if let Some(mode) = TriggerbotHeadMode::parse(value) {
+                    self.head_mode = mode;
+                }
+            }
+            // Legacy boolean key.
+            "head_only" => {
+                self.head_mode = if parse_bool(value) {
+                    TriggerbotHeadMode::On
+                } else {
+                    TriggerbotHeadMode::Off
+                };
+            }
+            "micro_adjust" => self.micro_adjust = parse_bool(value),
             "delay_min_ms" => {
                 if let Ok(delay) = value.trim().parse::<u64>() {
                     self.delay_min_ms = delay.min(5_000);
@@ -1634,6 +1684,38 @@ mod tests {
         assert_eq!(AimHotkey::parse("mouse5"), Some(AimHotkey::Mouse5));
         assert_eq!(AimHotkey::parse("key:226"), Some(AimHotkey::Key(226)));
         assert_eq!(AimHotkey::parse("bogus"), None);
+    }
+
+    #[test]
+    fn triggerbot_head_mode_and_legacy_flag_parse() {
+        for mode in [
+            TriggerbotHeadMode::Off,
+            TriggerbotHeadMode::On,
+            TriggerbotHeadMode::Smart,
+        ] {
+            assert_eq!(TriggerbotHeadMode::parse(mode.as_str()), Some(mode));
+        }
+        assert_eq!(
+            TriggerbotHeadMode::parse("yes"),
+            Some(TriggerbotHeadMode::On)
+        );
+        assert_eq!(
+            TriggerbotHeadMode::parse("false"),
+            Some(TriggerbotHeadMode::Off)
+        );
+
+        let (config, unknown) = Config::parse(
+            "triggerbot.head_mode = smart\n\
+             triggerbot.micro_adjust = yes\n",
+        );
+        assert!(unknown.is_empty());
+        assert_eq!(config.triggerbot.head_mode, TriggerbotHeadMode::Smart);
+        assert!(config.triggerbot.micro_adjust);
+
+        // The old boolean key keeps working.
+        let (config, unknown) = Config::parse("triggerbot.head_only = yes\n");
+        assert!(unknown.is_empty());
+        assert_eq!(config.triggerbot.head_mode, TriggerbotHeadMode::On);
     }
 
     #[test]

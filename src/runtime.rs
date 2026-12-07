@@ -335,12 +335,22 @@ impl Shared {
             self.rcs.reset();
             false
         };
+        // Poll triggerbot target visibility on every tick, including the
+        // polling tick, so the delay is measured from when the enemy became
+        // visible and the check is sampled at the full polling rate.
+        let trigger = &settings.triggerbot;
+        if trigger.enabled && !ui_open {
+            unsafe { game.triggerbot_visibility(trigger, &snapshot, &mut self.triggerbot) };
+        } else {
+            self.triggerbot.clear_visibility();
+            self.triggerbot.reset_shot();
+        }
+
         if game_thread {
             self.last_rcs_wrote = rcs_wrote;
 
             // Triggerbot only publishes the fire flag; the CreateMove hook
             // turns it into `IN_ATTACK` on the game thread.
-            let trigger = &settings.triggerbot;
             let trigger_hotkey_down = if trigger.hotkey.is_none() {
                 true
             } else {
@@ -379,7 +389,9 @@ impl Shared {
             let fire = if trigger_active {
                 unsafe { game.triggerbot(trigger, &snapshot, &mut self.triggerbot) }
             } else {
-                self.triggerbot.reset();
+                // Keep the visibility timestamp: a held hotkey should not reset
+                // how long the enemy has already been visible.
+                self.triggerbot.reset_shot();
                 false
             };
             triggerbot::set_fire(fire);

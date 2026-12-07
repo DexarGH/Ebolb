@@ -16,10 +16,11 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::build::CLIENT_MODULE;
-use crate::config::TriggerbotSettings;
+use crate::config::{TriggerbotHeadMode, TriggerbotSettings};
 use crate::cs2::input::InputOffsets;
 use crate::cs2::{patterns, schema::AimOffsets};
 use crate::features::aimbot::angles_to_fov;
+use crate::game::aimbot::WeaponClass;
 use crate::game::{add, Game, Snapshot, Vec2, Vec3, MAX_HEALTH};
 use crate::pattern::{self, Resolved};
 use crate::platform;
@@ -34,6 +35,12 @@ const IN_ATTACK: u64 = 1;
 const CREATE_MOVE_INDEX: usize = 6;
 /// Skeleton index of the head bone (same table as deadlocked).
 const HEAD_BONE: u8 = 7;
+/// Maximum angular distance, in degrees, that the micro adjustment may cover.
+/// About 5-10 pixels at a typical 90° field of view.
+const MICRO_ADJUST_FOV: f32 = 0.5;
+/// Angular window, in degrees, in which the head counts as realistically
+/// reachable for the `smart` mode. Beyond it the body is accepted instead.
+const SMART_HEAD_WINDOW: f32 = 1.5;
 
 type CreateMove = unsafe extern "C" fn(*mut c_void, i32, bool) -> bool;
 type GetCurrentSequence = unsafe extern "C" fn(usize) -> i32;
@@ -56,6 +63,17 @@ pub struct TriggerbotState {
     target: Option<usize>,
     mouse_down: bool,
     shot_duration: Duration,
+    /// Entity whose visibility is currently being tracked. This can outlive the
+    /// crosshair target: the delay is measured from the moment the enemy became
+    /// visible, not from the moment the crosshair landed on them.
+    visible_target: Option<usize>,
+    /// When `visible_target` first became visible. Cleared while occluded, so a
+    /// fresh peek restarts the delay.
+    visible_since: Option<Instant>,
+    /// Whether the first shot of the current visibility window already used the
+    /// visibility onset as its delay origin. Later shots fall back to a fresh
+    /// delay so a visible target is not sprayed continuously.
+    reaction_delay_consumed: bool,
 }
 
 impl Default for TriggerbotState {
@@ -66,17 +84,37 @@ impl Default for TriggerbotState {
             target: None,
             mouse_down: false,
             shot_duration: Duration::ZERO,
+            visible_target: None,
+            visible_since: None,
+            reaction_delay_consumed: false,
         }
     }
 }
 
 impl TriggerbotState {
     pub fn reset(&mut self) {
+        self.reset_shot();
+        self.clear_visibility();
+    }
+
+    /// Clears the firing state but keeps the visibility tracking, so the delay
+    /// still reflects how long the enemy has been visible after the crosshair
+    /// briefly leaves them.
+    pub(crate) fn reset_shot(&mut self) {
         self.shot_start = None;
         self.shot_end = None;
         self.target = None;
         self.mouse_down = false;
         self.shot_duration = Duration::ZERO;
+        self.reaction_delay_consumed = false;
+    }
+
+    /// Drops the visibility tracking entirely (feature disabled, menu open, or
+    /// there is no local pawn to check line of sight from).
+    pub fn clear_visibility(&mut self) {
+        self.visible_target = None;
+        self.visible_since = None;
+        self.reaction_delay_consumed = false;
     }
 
     /// True while the hook should keep `IN_ATTACK` down.
@@ -295,51 +333,181 @@ impl Game<'_> {
             state.mouse_down = false;
             state.shot_end = None;
         }
-        let shot_in_progress = state.shot_start.is_some() || state.shot_end.is_some();
 
         let Some(aim) = self.offsets.aim.as_ref().filter(|aim| aim.is_ready()) else {
-            state.reset();
+            state.reset_shot();
             return false;
         };
         let Some(local_pawn) = world.local_pawn else {
-            state.reset();
+            state.reset_shot();
             return false;
         };
         let Some(local_team) = world.local_team else {
-            state.reset();
+            state.reset_shot();
             return false;
         };
 
         if !self.trigger_checks(settings, local_pawn, local_team, aim) {
-            state.reset();
+            state.reset_shot();
             return false;
         }
 
         let Some(target) = self.crosshair_target(local_pawn, aim) else {
-            state.reset();
+            state.reset_shot();
             return false;
         };
         if !self.trigger_target_valid(settings, target, local_team, aim) {
-            state.reset();
+            state.reset_shot();
             return false;
         }
-        if settings.head_only && !self.crosshair_on_head(local_pawn, target, world, aim) {
-            state.reset();
+        if settings.micro_adjust {
+            self.micro_adjust_to_head(local_pawn, target, world, aim);
+        }
+        if !self.head_mode_allows(settings, local_pawn, target, world, aim) {
+            state.reset_shot();
             return false;
         }
 
         if state.target.is_some_and(|previous| previous != target) {
-            state.reset();
+            state.reset_shot();
         }
         state.target = Some(target);
 
-        if shot_in_progress {
-            return state.mouse_down;
+        // The visibility tracker normally points at the crosshair target, but
+        // keep this consistent if the state was reset between polls.
+        if state.visible_target != Some(target) {
+            state.visible_target = Some(target);
+            state.visible_since = None;
+            state.reaction_delay_consumed = false;
         }
 
-        state.shot_duration = Duration::from_millis(settings.shot_duration_ms);
-        state.shot_start = Some(now + sample_delay(settings.delay_min_ms, settings.delay_max_ms));
-        false
+        // The enemy is under the crosshair but occluded: the delay has not
+        // started yet, so cancel any pending shot and wait for them to peek.
+        let Some(visible_since) = state.visible_since else {
+            state.shot_start = None;
+            state.shot_end = None;
+            state.mouse_down = false;
+            return false;
+        };
+
+        if state.shot_start.is_none() && state.shot_end.is_none() {
+            state.shot_duration = Duration::from_millis(settings.shot_duration_ms);
+            // The first shot of this visibility window is measured from the
+            // moment the enemy became visible, so it can fire immediately if
+            // the delay already elapsed while the crosshair was elsewhere.
+            // Later shots use a fresh delay so a visible target is not sprayed.
+            let origin = if state.reaction_delay_consumed {
+                now
+            } else {
+                visible_since
+            };
+            let fire_at = origin + sample_delay(settings.delay_min_ms, settings.delay_max_ms);
+            state.reaction_delay_consumed = true;
+            if now >= fire_at {
+                state.mouse_down = true;
+                state.shot_end = Some(now + state.shot_duration);
+            } else {
+                state.shot_start = Some(fire_at);
+            }
+        }
+
+        state.mouse_down
+    }
+
+    /// Samples target visibility on every tick, including the polling tick.
+    ///
+    /// The delay is measured from the moment the enemy became visible, so the
+    /// check cannot only run when the crosshair is already on them. This keeps
+    /// tracking the last target while the crosshair moves off and resumes the
+    /// same timestamp when it returns.
+    pub unsafe fn triggerbot_visibility(
+        &self,
+        settings: &TriggerbotSettings,
+        world: &Snapshot,
+        state: &mut TriggerbotState,
+    ) {
+        let now = Instant::now();
+        let Some(aim) = self.offsets.aim.as_ref().filter(|aim| aim.is_ready()) else {
+            state.clear_visibility();
+            return;
+        };
+        let Some(local_pawn) = world.local_pawn else {
+            state.clear_visibility();
+            return;
+        };
+        let Some(local_team) = world.local_team else {
+            state.clear_visibility();
+            return;
+        };
+
+        if let Some(entity) = state.visible_target {
+            if self.trigger_target_valid(settings, entity, local_team, aim) {
+                if self.trigger_target_visible(local_pawn, entity, world, aim) {
+                    if state.visible_since.is_none() {
+                        state.visible_since = Some(now);
+                        state.reaction_delay_consumed = false;
+                    }
+                } else {
+                    state.visible_since = None;
+                }
+            } else {
+                state.visible_target = None;
+                state.visible_since = None;
+                state.reaction_delay_consumed = false;
+            }
+        }
+
+        let Some(target) = self.crosshair_target(local_pawn, aim) else {
+            return;
+        };
+        if !self.trigger_target_valid(settings, target, local_team, aim) {
+            return;
+        }
+        if state.visible_target != Some(target) {
+            state.visible_target = Some(target);
+            state.visible_since = self
+                .trigger_target_visible(local_pawn, target, world, aim)
+                .then_some(now);
+            state.reaction_delay_consumed = false;
+        }
+    }
+
+    /// Checks whether line of sight to the target's skeleton is clear. Uses the
+    /// map BVH when available and falls back to the game's spotted flag.
+    unsafe fn trigger_target_visible(
+        &self,
+        local_pawn: usize,
+        target: usize,
+        world: &Snapshot,
+        aim: &AimOffsets,
+    ) -> bool {
+        let Some(bvh) = self.collision_bvh.as_deref() else {
+            return self.is_spotted(target, aim);
+        };
+        let Some(eye) = self.eye_position(local_pawn, world, aim) else {
+            return self.is_spotted(target, aim);
+        };
+        let from = glam::Vec3::new(eye.x, eye.y, eye.z);
+
+        // Head, neck and chest: any one of them is enough to call the enemy
+        // visible, so a body peek is not delayed until the head clears cover.
+        let mut resolved = false;
+        for bone in [HEAD_BONE, 6, 5] {
+            let Some(position) = self.bone_position(target, bone, aim) else {
+                continue;
+            };
+            resolved = true;
+            let to = glam::Vec3::new(position.x, position.y, position.z);
+            if bvh.has_line_of_sight(from, to) {
+                return true;
+            }
+        }
+
+        if resolved {
+            false
+        } else {
+            self.is_spotted(target, aim)
+        }
     }
 
     unsafe fn trigger_checks(
@@ -360,13 +528,10 @@ impl Game<'_> {
 
         let weapon_class = self
             .weapon_item_index(local_pawn, aim)
-            .map(crate::game::aimbot::WeaponClass::from_index)
-            .unwrap_or(crate::game::aimbot::WeaponClass::Unknown);
+            .map(WeaponClass::from_index)
+            .unwrap_or(WeaponClass::Unknown);
 
-        if settings.scope_check
-            && weapon_class == crate::game::aimbot::WeaponClass::Sniper
-            && aim.is_scoped > 0
-        {
+        if settings.scope_check && weapon_class == WeaponClass::Sniper && aim.is_scoped > 0 {
             let scoped = self
                 .read_field::<u8>(local_pawn, aim.is_scoped)
                 .unwrap_or(0);
@@ -472,6 +637,27 @@ impl Game<'_> {
         settings.target_friendlies || team != local_team
     }
 
+    /// Angle to the head, the current FOV distance to it and the distance
+    /// between the eye and the head.
+    unsafe fn head_aim(
+        &self,
+        local_pawn: usize,
+        target: usize,
+        world: &Snapshot,
+        aim: &AimOffsets,
+    ) -> Option<(Vec2, f32, f32)> {
+        let eye = self.eye_position(local_pawn, world, aim)?;
+        let head = self.bone_position(target, HEAD_BONE, aim)?;
+        let view_angles = self.read_field::<Vec2>(local_pawn, aim.view_angles)?;
+        let target_angle = self.angle_to_target(eye, head, Vec2::ZERO);
+        let fov = angles_to_fov(view_angles, target_angle);
+        let distance = eye.distance(head);
+        if !distance.is_finite() || distance <= 1.0 {
+            return None;
+        }
+        Some((target_angle, fov, distance))
+    }
+
     unsafe fn crosshair_on_head(
         &self,
         local_pawn: usize,
@@ -479,23 +665,119 @@ impl Game<'_> {
         world: &Snapshot,
         aim: &AimOffsets,
     ) -> bool {
+        let Some((_, fov, distance)) = self.head_aim(local_pawn, target, world, aim) else {
+            return false;
+        };
+        let head_radius_fov = 3.5 / distance * 100.0;
+        fov <= head_radius_fov
+    }
+
+    /// Line of sight to the head specifically. The generic visibility check
+    /// accepts any of head/neck/chest, which is too loose for snapping the
+    /// crosshair onto the head.
+    unsafe fn head_visible(
+        &self,
+        local_pawn: usize,
+        target: usize,
+        world: &Snapshot,
+        aim: &AimOffsets,
+    ) -> bool {
+        let Some(bvh) = self.collision_bvh.as_deref() else {
+            return self.is_spotted(target, aim);
+        };
         let Some(eye) = self.eye_position(local_pawn, world, aim) else {
             return false;
         };
         let Some(head) = self.bone_position(target, HEAD_BONE, aim) else {
             return false;
         };
-        let Some(view_angles) = self.read_field::<Vec2>(local_pawn, aim.view_angles) else {
-            return false;
-        };
-        let target_angle = self.angle_to_target(eye, head, Vec2::ZERO);
-        let fov = angles_to_fov(view_angles, target_angle);
-        let distance = eye.distance(head);
-        if !distance.is_finite() || distance <= 1.0 {
+        bvh.has_line_of_sight(
+            glam::Vec3::new(eye.x, eye.y, eye.z),
+            glam::Vec3::new(head.x, head.y, head.z),
+        )
+    }
+
+    /// Snaps the view angles onto the head when the crosshair is only a few
+    /// pixels away. Returns whether angles were written.
+    unsafe fn micro_adjust_to_head(
+        &self,
+        local_pawn: usize,
+        target: usize,
+        world: &Snapshot,
+        aim: &AimOffsets,
+    ) -> bool {
+        if !self.game_thread {
             return false;
         }
-        let head_radius_fov = 3.5 / distance * 100.0;
-        fov <= head_radius_fov
+        let Some((target_angle, fov, _distance)) = self.head_aim(local_pawn, target, world, aim)
+        else {
+            return false;
+        };
+        if !(0.0..=MICRO_ADJUST_FOV).contains(&fov)
+            || !self.head_visible(local_pawn, target, world, aim)
+        {
+            return false;
+        }
+        self.write_angles(local_pawn, aim, target_angle)
+    }
+
+    /// Whether the head mode permits firing on the target under the crosshair.
+    /// `micro_adjust_to_head` runs first, so a successful adjustment makes the
+    /// crosshair read as being on the head.
+    unsafe fn head_mode_allows(
+        &self,
+        settings: &TriggerbotSettings,
+        local_pawn: usize,
+        target: usize,
+        world: &Snapshot,
+        aim: &AimOffsets,
+    ) -> bool {
+        match settings.head_mode {
+            TriggerbotHeadMode::Off => true,
+            TriggerbotHeadMode::On => self.crosshair_on_head(local_pawn, target, world, aim),
+            TriggerbotHeadMode::Smart => {
+                if self.crosshair_on_head(local_pawn, target, world, aim) {
+                    return true;
+                }
+                // A body shot that finishes the target is always acceptable.
+                if self.body_shot_lethal(local_pawn, target, aim) {
+                    return true;
+                }
+                // Otherwise prefer waiting for the head when it is visible and
+                // close enough to reach; fall back to the body when it is not.
+                let Some((_, fov, distance)) = self.head_aim(local_pawn, target, world, aim) else {
+                    return true;
+                };
+                let head_radius_fov = 3.5 / distance * 100.0;
+                let reachable = self.head_visible(local_pawn, target, world, aim)
+                    && fov <= head_radius_fov + SMART_HEAD_WINDOW;
+                !reachable
+            }
+        }
+    }
+
+    /// Approximate whether one body shot with the current weapon kills the
+    /// target. Values are conservative on purpose: `smart` only falls back to
+    /// the body for shots that are very likely to finish the kill.
+    unsafe fn body_shot_lethal(&self, local_pawn: usize, target: usize, aim: &AimOffsets) -> bool {
+        let Some(health) = self.read_field::<i32>(target, self.offsets.health) else {
+            return false;
+        };
+        if health <= 0 {
+            return false;
+        }
+        let class = self
+            .weapon_item_index(local_pawn, aim)
+            .map(WeaponClass::from_index)
+            .unwrap_or(WeaponClass::Unknown);
+        let body_damage = match class {
+            WeaponClass::Sniper => 100,
+            WeaponClass::Rifle | WeaponClass::Heavy => 30,
+            WeaponClass::Shotgun => 25,
+            WeaponClass::Smg | WeaponClass::Pistol => 22,
+            _ => 0,
+        };
+        health <= body_damage
     }
 }
 
@@ -540,6 +822,9 @@ mod tests {
     fn state_reset_clears_fire() {
         let mut state = TriggerbotState {
             mouse_down: true,
+            visible_target: Some(0x1000),
+            visible_since: Some(Instant::now()),
+            reaction_delay_consumed: true,
             ..TriggerbotState::default()
         };
         state.reset();
@@ -547,5 +832,8 @@ mod tests {
         assert!(state.shot_start.is_none());
         assert!(state.shot_end.is_none());
         assert!(state.target.is_none());
+        assert!(state.visible_target.is_none());
+        assert!(state.visible_since.is_none());
+        assert!(!state.reaction_delay_consumed);
     }
 }
