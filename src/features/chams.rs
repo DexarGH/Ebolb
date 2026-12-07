@@ -186,6 +186,7 @@ mod tests {
             local_pawn: Some(0x1000),
             local_team: Some(2),
             players,
+            spectators: Vec::new(),
             bomb: None,
             carried_c4: None,
             view_matrix: None,

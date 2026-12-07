@@ -34,7 +34,8 @@ src/pattern/mod.rs  Pattern, find/count, MemSegment, scan_segments, SpecScan,
                     PatternSpec, Resolved, ScanResult
 src/cs2/mod.rs      constants, Offsets (23 signatures), SPECS, Diagnostics
 src/cs2/patterns.rs Linux signatures
-src/cs2/schema.rs   runtime schema reader; resolves aimbot and night-mode offsets
+src/cs2/schema.rs   runtime schema reader; resolves aimbot, night-mode and
+                    spectator offsets
 src/cs2/input.rs    RTTI lookup of the live CCSGOInput (m_angViewAngles)
 src/game/mod.rs     Game<'offsets>, entity list/handles, players, bomb, C4
 src/game/aimbot.rs  internal aimbot: target selection + direct angle write
@@ -45,6 +46,7 @@ src/config/mod.rs   Config, ChamsSettings, ChamsStyle, ChamsColorMode, ConfigSto
 src/features/mod.rs Frame + Feature trait + default_features()
 src/features/chams.rs Chams decision + colour layer (visible/invisible passes)
 src/features/night_mode.rs NightMode: publishes exposure values in Frame
+src/features/spectator_list.rs SpectatorList: observers of the local pawn
 src/hooks.rs        VmtHook (copy table; hook/install/uninstall)
 src/panorama/       Panorama HUD/ESP/menu; RunScript bridge + panel attributes
 src/ingame_ui.rs    SDL input helpers: INSERT, mouse, keyboard, window size
@@ -291,6 +293,28 @@ them when present and `Offsets::resolve_bomb_info` scans for the ones an older
 build-time dump lacks. Calling
 the bombsite-center getters is restricted to the game thread; a missing
 signature just drops the colour or the icon, never the whole feature.
+
+## Spectator list
+
+`features/spectator_list.rs` publishes `SpectatorView` rows only while
+`spectator_list.enabled`. Observers are found by scanning entities for
+`C_BasePlayerPawn::m_pObserverServices`, reading
+`CPlayer_ObserverServices::m_iObserverMode` and `m_hObserverTarget`, resolving
+the target handle and keeping only observers whose target is the local pawn.
+The controller must still point at the pawn through `m_hObserverPawn` or
+`m_hPawn`, and `m_bPawnIsAlive` must be false, so an observer pawn or stale
+target left over from the previous round is dropped. Names and Steam IDs come
+from the controller (`m_hController`, falling back to
+`C_CSObserverPawn::m_hOriginalController`). A controller that cannot be
+resolved is ignored instead of producing a permanent `Unknown` row.
+
+The Panorama panel `VK_Spectators` uses the same HUD styling as the native bomb
+panels (vertical dark gradient, world blur, Stratum2). It is placed 8 px below
+`HudRadar` (falling back to `HudTopLeft`) and has 16 fixed rows, each with a
+`CSGOAvatarImage` populated via `PopulateFromSteamID`. A missing name on a
+resolved controller is shown as `Unknown` in red; this is a heuristic because
+the scoreboard cannot be read directly. Spectator signatures are resolved only
+from the runtime schema; the Windows dumper offsets are not used as a fallback.
 
 ## Night mode
 
@@ -673,6 +697,7 @@ Existing keys:
 bomb_timer.enabled (false)
 bomb_timer.show_defuse_countdown (true)
 bomb_plant_alert.enabled (false)
+spectator_list.enabled (false)
 esp.enabled (false)
 esp.screen_width (1920)
 esp.screen_height (1080)
@@ -752,11 +777,12 @@ reported once. Reload is mtime-based (no watcher). Save is temp file + rename.
 - `game`: offset add, w2s center/behind/NDC corners.
 - `hooks`: VMT swap/restore and range check.
 - `render_hook`: installs a replacement on a fake vtable and chains the original.
-- `features`: bomb timer, plant alert, ESP gating, chams filters/colors,
-  HSB primaries, health interpolation, player hue with team fallback,
-  fallback for unknown enemy.
+- `features`: bomb timer, plant alert, spectator list, ESP gating, chams
+  filters/colors, HSB primaries, health interpolation, player hue with team
+  fallback, fallback for unknown enemy.
 - `panorama`: menu tabs/keys/role toggles, HUD empty frame, player info in
-  world, weapon/bombsite mapping, timer/alert text, shared attribute names.
+  world, weapon/bombsite mapping, timer/alert text, spectator avatars/names,
+  shared attribute names.
 - `platform::linux`: attaches to self, reads its own ELF magic.
 
 Nothing tests real game memory, material creation, or the `DrawArray` vtable patch.

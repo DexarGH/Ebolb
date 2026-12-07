@@ -1919,6 +1919,13 @@ fn build(config: &Config) -> Vec<Tab> {
                     ],
                 ),
                 module(
+                    "Spectator List",
+                    "Players currently spectating you",
+                    "spectator_list.enabled",
+                    config.spectator_list_enabled,
+                    Vec::new(),
+                ),
+                module(
                     "FOV Circle",
                     "Aimbot FOV circle",
                     "aimbot.fov_circle",

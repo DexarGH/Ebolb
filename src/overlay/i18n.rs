@@ -64,6 +64,8 @@ fn ru(text: &str) -> Option<&'static str> {
         "Night sky, sun, fog and map lights" => "Ночное небо, солнце, туман и освещение карты",
         "Bomb HUD" => "HUD бомбы",
         "Bomb timer and plant alert" => "Таймер бомбы и оповещение о закладке",
+        "Spectator List" => "Список наблюдателей",
+        "Players currently spectating you" => "Игроки, которые сейчас смотрят за вами",
         "FOV Circle" => "Круг FOV",
         "Aimbot FOV circle" => "Круг FOV аимбота",
         "Debug" => "Отладка",

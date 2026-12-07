@@ -42,7 +42,7 @@ pub const CREATE_SCRIPT: &str = r##"(function(){
   var bombHost = score || host;
   try { hud.SetAttributeString('vk_hud_diag', 'team=' + (team ? 1 : 0) + ' score=' + (score ? 1 : 0) + ' status=' + (bombStatus ? 1 : 0) + ' planted=' + (planted ? 1 : 0)); } catch (e) {}
   var root = find(host, 'VK_HUD_ROOT');
-  if (root && find(root, 'VK_FovCircle') && find(bombHost, 'VK_BombTimer') && find(bombHost, 'VK_PlantAlert')) {
+  if (root && find(root, 'VK_FovCircle') && find(root, 'VK_Spectators') && find(bombHost, 'VK_BombTimer') && find(bombHost, 'VK_PlantAlert')) {
     hud.SetAttributeString('vk_hud_ready', '1');
     return;
   }
@@ -128,6 +128,43 @@ pub const CREATE_SCRIPT: &str = r##"(function(){
     text: '',
     style: 'width:fill-parent-flow(1.0); font-family:Stratum2 Bold TF, "Arial Unicode MS"; font-size:24px; font-weight:black; color:#ffffffff; mix-blend-mode:additive; vertical-align:center; text-align:center; text-shadow:0px 0px 3px 3 #000000ff;'
   });
+
+  var spec = $.CreatePanel('Panel', root, 'VK_Spectators', {
+    hittest: false,
+    style: 'width:230px; height:fit-children; position:20px 270px 0px; flow-children:down; padding:8px 10px 9px; border-radius:5px; background-color:gradient(linear, 0% 0%, 0% 100%, from(#0000008c), to(#00000014)); opacity:1;'
+  });
+  spec.visible = false;
+  spec.style.worldBlur = 'gaussian(2, 2, 2)';
+  spec.style.zIndex = '1000';
+  $.CreatePanel('Label', spec, 'VK_SpecTitle', {
+    hittest: false,
+    text: 'SPECTATORS',
+    style: 'width:100%; height:19px; margin-bottom:4px; border-bottom:1px solid #ffffff18; font-family:Stratum2 Bold TF, "Arial Unicode MS"; font-size:12px; letter-spacing:1.2px; color:#d8e2e8ff; text-shadow:0px 1px 2px 2 #000000ff;'
+  });
+  for (var si = 0; si < 16; si++) {
+    var srow = $.CreatePanel('Panel', spec, 'VK_SpecRow' + si, {
+      hittest: false,
+      style: 'width:100%; height:28px; flow-children:right;'
+    });
+    srow.visible = false;
+    var savatar = null;
+    try {
+      savatar = $.CreatePanel('CSGOAvatarImage', srow, 'VK_SpecAvatar' + si, {
+        hittest: false,
+        style: 'width:24px; height:24px; vertical-align:center; margin-right:8px; border-radius:12px; background-color:#1b2732ff; border:1px solid #ffffff20;'
+      });
+    } catch (e) {
+      savatar = $.CreatePanel('Panel', srow, 'VK_SpecAvatar' + si, {
+        hittest: false,
+        style: 'width:24px; height:24px; vertical-align:center; margin-right:8px; border-radius:12px; background-color:#1b2732ff; border:1px solid #ffffff20;'
+      });
+    }
+    $.CreatePanel('Label', srow, 'VK_SpecName' + si, {
+      hittest: false,
+      text: '',
+      style: 'width:fill-parent-flow(1.0); height:100%; vertical-align:center; transform:translateY(2px); font-family:Stratum2, notosans, "Arial Unicode MS"; font-size:15px; color:#f2f5f7ff; text-shadow:0px 1px 2px 2 #000000ff; white-space:nowrap; text-overflow:ellipsis;'
+    });
+  }
 
   var debug = $.CreatePanel('Label', root, 'VK_Debug', {
     hittest: false,
@@ -241,6 +278,40 @@ pub fn update_script(
         script.push_str(";}");
     } else {
         script.push_str("var f=find(root,'VK_FovCircle');if(f)f.visible=false;");
+    }
+
+    if frame.spectators.is_empty() {
+        script.push_str("var spec=find(root,'VK_Spectators');if(spec)spec.visible=false;");
+    } else {
+        script.push_str("var spec=find(root,'VK_Spectators');if(spec){spec.visible=true;var radar=findLayout(hud,'HudRadar');if(!radar)radar=findLayout(hud,'HudTopLeft');if(radar){var origin=root.GetParent?root.GetParent():null;var sx=0;var sy=0;var sp=radar;for(var sd=0;sp&&sp!==origin&&sd<16;sd++){sx+=sp.actualxoffset||0;sy+=sp.actualyoffset||0;sp=sp.GetParent?sp.GetParent():null;}var sh=radar.actuallayoutheight||radar.actualheight||220;spec.style.position=Math.round(sx)+'px '+Math.round(sy+sh+8)+'px 0px';}");
+        for (index, spectator) in frame.spectators.iter().take(16).enumerate() {
+            let name = if spectator.name.is_empty() {
+                "Unknown"
+            } else {
+                spectator.name.as_str()
+            };
+            let color = if spectator.name.is_empty() {
+                "#ff5a5aff"
+            } else {
+                "#e8ecf0ff"
+            };
+            let steam_id = spectator
+                .steam_id
+                .map(|steam_id| steam_id.to_string())
+                .unwrap_or_default();
+            script.push_str(&format!(
+                "var r=find(spec,'VK_SpecRow{index}');if(r){{r.visible=true;var n=find(r,'VK_SpecName{index}');if(n){{n.text={};n.style.color={};}}var a=find(r,'VK_SpecAvatar{index}');if(a){{var sid={};if(a.GetAttributeString('vk_steam','!')!==sid){{a.SetAttributeString('vk_steam',sid);if(sid){{try{{a.PopulateFromSteamID(sid);}}catch(e){{}}}}else{{try{{a.SetImage('s2r://panorama/images/icons/ui/player.vsvg');}}catch(e){{}}}}}}}}}}",
+                js_str(name),
+                js_str(color),
+                js_str(&steam_id),
+            ));
+        }
+        for index in frame.spectators.len().min(16)..16 {
+            script.push_str(&format!(
+                "var r=find(spec,'VK_SpecRow{index}');if(r)r.visible=false;"
+            ));
+        }
+        script.push('}');
     }
 
     script.push_str("})();");
@@ -373,7 +444,7 @@ fn js_str(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::features::{BombTimerView, PlantAlertView, PlayerBox};
+    use crate::features::{BombTimerView, PlantAlertView, PlayerBox, SpectatorView};
 
     #[test]
     fn empty_frame_hides_everything() {
@@ -435,6 +506,35 @@ mod tests {
         assert!(script.contains("VK_PlantIconB"));
         assert!(script.contains("#4d00007f"));
         assert!(script.contains("#ff0000ff"));
+    }
+
+    #[test]
+    fn spectator_rows_render_avatars_and_flag_missing_names() {
+        let frame = Frame {
+            spectators: vec![
+                SpectatorView {
+                    name: "observer".to_owned(),
+                    steam_id: Some(76561198000000000),
+                },
+                SpectatorView {
+                    name: String::new(),
+                    steam_id: None,
+                },
+            ],
+            ..Frame::default()
+        };
+        let script = update_script(&frame, true, 1920, 1080, "", false, false);
+        assert!(script.contains("VK_SpecRow0"));
+        assert!(script.contains("observer"));
+        assert!(script.contains("76561198000000000"));
+        assert!(script.contains("PopulateFromSteamID"));
+        assert!(script.contains("Unknown"));
+        assert!(script.contains("#ff5a5aff"));
+        assert!(script.contains("VK_SpecRow2'"));
+        assert!(CREATE_SCRIPT.contains("VK_Spectators"));
+        assert!(CREATE_SCRIPT.contains("gradient(linear"));
+        assert!(CREATE_SCRIPT.contains("worldBlur"));
+        assert!(CREATE_SCRIPT.contains("transform:translateY(2px)"));
     }
 
     #[test]

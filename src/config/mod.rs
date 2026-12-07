@@ -977,6 +977,8 @@ pub struct Config {
     pub bomb_timer_enabled: bool,
     pub bomb_timer_show_defuse_countdown: bool,
     pub bomb_plant_alert_enabled: bool,
+    /// HUD list of players spectating the local player.
+    pub spectator_list_enabled: bool,
     pub esp_enabled: bool,
     /// Size multiplier for the player ESP (1.0 keeps the default scale).
     pub esp_size: f32,
@@ -1012,6 +1014,7 @@ impl Default for Config {
             bomb_timer_enabled: false,
             bomb_timer_show_defuse_countdown: true,
             bomb_plant_alert_enabled: false,
+            spectator_list_enabled: false,
             esp_enabled: false,
             esp_size: 1.0,
             esp_hide_teammates: false,
@@ -1053,6 +1056,11 @@ impl Config {
             output,
             "bomb_plant_alert.enabled = {}",
             self.bomb_plant_alert_enabled
+        );
+        let _ = writeln!(
+            output,
+            "spectator_list.enabled = {}",
+            self.spectator_list_enabled
         );
         let _ = writeln!(output, "esp.enabled = {}", self.esp_enabled);
         let _ = writeln!(output, "esp.size = {:.2}", self.esp_size);
@@ -1147,6 +1155,7 @@ impl Config {
                     config.bomb_timer_show_defuse_countdown = parse_bool(value)
                 }
                 "bomb_plant_alert.enabled" => config.bomb_plant_alert_enabled = parse_bool(value),
+                "spectator_list.enabled" => config.spectator_list_enabled = parse_bool(value),
                 "esp.enabled" => config.esp_enabled = parse_bool(value),
                 "esp.size" => {
                     if let Ok(size) = value.parse::<f32>() {
@@ -1230,6 +1239,7 @@ impl Config {
                 self.bomb_timer_show_defuse_countdown = parse_bool(value)
             }
             "bomb_plant_alert.enabled" => self.bomb_plant_alert_enabled = parse_bool(value),
+            "spectator_list.enabled" => self.spectator_list_enabled = parse_bool(value),
             "esp.enabled" => self.esp_enabled = parse_bool(value),
             "esp.size" => {
                 if let Ok(size) = value.parse::<f32>() {
@@ -1478,6 +1488,7 @@ mod tests {
             bomb_timer_enabled: true,
             bomb_timer_show_defuse_countdown: false,
             bomb_plant_alert_enabled: true,
+            spectator_list_enabled: true,
             esp_enabled: true,
             esp_size: 1.25,
             esp_hide_teammates: true,
@@ -1588,6 +1599,8 @@ mod tests {
         assert_eq!(config.chams.invisible_color, [4, 5, 6]);
         assert!(config.set_key("bomb_timer.show_defuse_countdown", "false"));
         assert!(!config.bomb_timer_show_defuse_countdown);
+        assert!(config.set_key("spectator_list.enabled", "1"));
+        assert!(config.spectator_list_enabled);
         assert!(config.set_key("night_mode.enabled", "1"));
         assert!(config.night_mode.enabled);
         assert!(config.set_key("night_mode.brightness", "0.25"));

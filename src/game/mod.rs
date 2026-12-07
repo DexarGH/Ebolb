@@ -161,6 +161,15 @@ pub struct Player {
     pub flash_seconds: Option<f32>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Spectator {
+    /// Controller name. Empty when the controller could not be resolved.
+    pub name: String,
+    /// SteamID64 used by `CSGOAvatarImage::PopulateFromSteamID`; `None` for
+    /// bots and unresolved controllers.
+    pub steam_id: Option<u64>,
+}
+
 #[derive(Clone, Debug)]
 pub struct Bomb {
     pub ticking: bool,
@@ -190,6 +199,7 @@ pub struct Snapshot {
     pub local_pawn: Option<usize>,
     pub local_team: Option<u8>,
     pub players: Vec<Player>,
+    pub spectators: Vec<Spectator>,
     pub bomb: Option<Bomb>,
     pub carried_c4: Option<CarriedC4>,
     pub view_matrix: Option<Matrix>,
@@ -1028,12 +1038,15 @@ impl<'offsets> Game<'offsets> {
         )
     }
 
-    unsafe fn players(&self, local_pawn: Option<usize>) -> Vec<Player> {
+    unsafe fn players(&self, local_pawn: Option<usize>) -> (Vec<Player>, Vec<Spectator>) {
         let mut players = Vec::with_capacity(16);
+        let mut spectators = Vec::new();
+        let mut spectator_controllers = Vec::new();
         let local_team =
             local_pawn.and_then(|pawn| platform::read::<u8>(add(pawn, self.offsets.team)?));
+        let spectator_offsets = self.offsets.spectators.as_ref();
         let Some(list) = self.entity_list() else {
-            return players;
+            return (players, spectators);
         };
         let readable = platform::readable_ranges();
         if !platform::contains_readable(
@@ -1041,7 +1054,7 @@ impl<'offsets> Game<'offsets> {
             list,
             cs2::ENTITY_CHUNKS * std::mem::size_of::<usize>(),
         ) {
-            return players;
+            return (players, spectators);
         }
 
         for chunk_index in 0..cs2::ENTITY_CHUNKS {
@@ -1091,6 +1104,19 @@ impl<'offsets> Game<'offsets> {
                     continue;
                 };
 
+                if let (Some(local_pawn), Some(offsets)) = (local_pawn, spectator_offsets) {
+                    if entity != local_pawn {
+                        if let Some((spectator, controller)) =
+                            self.spectator(entity, local_pawn, offsets)
+                        {
+                            if !spectator_controllers.contains(&controller) {
+                                spectator_controllers.push(controller);
+                                spectators.push(spectator);
+                            }
+                        }
+                    }
+                }
+
                 // Heuristic player filter: alive, on T/CT, with sane health.
                 if !(1..=MAX_HEALTH).contains(&health)
                     || life_state != 0
@@ -1116,7 +1142,103 @@ impl<'offsets> Game<'offsets> {
             }
         }
 
-        players
+        (players, spectators)
+    }
+
+    /// Checks whether a pawn is actively observing `local_pawn` and resolves
+    /// the observer's controller name/SteamID.
+    unsafe fn spectator(
+        &self,
+        pawn: usize,
+        local_pawn: usize,
+        offsets: &crate::cs2::schema::SpectatorOffsets,
+    ) -> Option<(Spectator, u32)> {
+        let services = platform::read_ptr(add(pawn, offsets.observer_services)?)?;
+        let mode = add(services, offsets.observer_mode)
+            .filter(|address| self.readable(*address, std::mem::size_of::<u8>()))
+            .and_then(|address| platform::read::<u8>(address))?;
+        if mode == 0 {
+            return None;
+        }
+
+        let target_address = add(services, offsets.observer_target)?;
+        if !self.readable(target_address, std::mem::size_of::<u32>()) {
+            return None;
+        }
+        let target = platform::read::<u32>(target_address)?;
+        if target == 0 || target == cs2::INVALID_ENTITY_HANDLE {
+            return None;
+        }
+        if self.entity_from_handle(target)? != local_pawn {
+            return None;
+        }
+
+        let mut controller_handle = if self.offsets.player_controller_handle > 0 {
+            add(pawn, self.offsets.player_controller_handle)
+                .filter(|address| self.readable(*address, std::mem::size_of::<u32>()))
+                .and_then(|address| platform::read::<u32>(address))
+                .filter(|handle| *handle != 0 && *handle != cs2::INVALID_ENTITY_HANDLE)
+        } else {
+            None
+        };
+        if controller_handle.is_none() && offsets.observer_original_controller > 0 {
+            controller_handle = add(pawn, offsets.observer_original_controller)
+                .filter(|address| self.readable(*address, std::mem::size_of::<u32>()))
+                .and_then(|address| platform::read::<u32>(address))
+                .filter(|handle| *handle != 0 && *handle != cs2::INVALID_ENTITY_HANDLE);
+        }
+
+        let controller_handle = controller_handle?;
+        let controller = self.entity_from_handle(controller_handle)?;
+
+        // A controller can outlive the observer pawn it owned in the previous
+        // round. Only accept the pawn when the controller still points at it.
+        if offsets.pawn_is_alive > 0 {
+            let alive = add(controller, offsets.pawn_is_alive)
+                .filter(|address| self.readable(*address, std::mem::size_of::<u8>()))
+                .and_then(|address| platform::read::<u8>(address))
+                .unwrap_or(0);
+            if alive != 0 {
+                return None;
+            }
+        }
+        if !self.current_observer_pawn(controller, pawn, offsets) {
+            return None;
+        }
+
+        let name = add(controller, offsets.player_name)
+            .and_then(|address| platform::read_cstring(address, 128))
+            .unwrap_or_default();
+        let steam_id = add(controller, offsets.steam_id)
+            .filter(|address| self.readable(*address, std::mem::size_of::<u64>()))
+            .and_then(|address| platform::read::<u64>(address))
+            .filter(|steam_id| *steam_id != 0);
+
+        Some((Spectator { name, steam_id }, controller_handle))
+    }
+
+    unsafe fn current_observer_pawn(
+        &self,
+        controller: usize,
+        pawn: usize,
+        offsets: &crate::cs2::schema::SpectatorOffsets,
+    ) -> bool {
+        let matches = |offset: i32| {
+            offset > 0
+                && add(controller, offset)
+                    .filter(|address| self.readable(*address, std::mem::size_of::<u32>()))
+                    .and_then(|address| platform::read::<u32>(address))
+                    .filter(|handle| *handle != 0 && *handle != cs2::INVALID_ENTITY_HANDLE)
+                    .and_then(|handle| self.entity_from_handle(handle))
+                    == Some(pawn)
+        };
+        let has_observer_pawn = offsets.observer_pawn > 0;
+        let has_current_pawn = self.offsets.pawn_handle > 0;
+        if !has_observer_pawn && !has_current_pawn {
+            return true;
+        }
+        (has_observer_pawn && matches(offsets.observer_pawn))
+            || (has_current_pawn && matches(self.offsets.pawn_handle))
     }
 
     /// Applies night mode to the live world.
@@ -2378,7 +2500,7 @@ impl<'offsets> Game<'offsets> {
         let local_pawn = self.local_pawn();
         let local_team =
             local_pawn.and_then(|pawn| platform::read::<u8>(add(pawn, self.offsets.team)?));
-        let players = self.players(local_pawn);
+        let (players, spectators) = self.players(local_pawn);
         let carried_c4 = local_pawn
             .and_then(|pawn| self.carried_c4(pawn, curtime))
             .or_else(|| {
@@ -2395,7 +2517,9 @@ impl<'offsets> Game<'offsets> {
             if let Some(pawn) = local_pawn {
                 logging::info(format!("local pawn resolved: {pawn:#x}"));
             } else if !players.is_empty() {
-                logging::warn("local pawn lost while players exist; using player scan for plant alert");
+                logging::warn(
+                    "local pawn lost while players exist; using player scan for plant alert",
+                );
             }
         }
 
@@ -2405,6 +2529,7 @@ impl<'offsets> Game<'offsets> {
             local_pawn,
             local_team,
             players,
+            spectators,
             bomb: self.bomb(),
             carried_c4,
             view_matrix: self.view_matrix(),

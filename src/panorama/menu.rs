@@ -539,6 +539,14 @@ fn menu_data(config: &Config) -> String {
 
     let hud = vec![
         module_js(
+            "spectator_list",
+            "Spectator List",
+            "Players currently spectating you",
+            "spectator_list.enabled",
+            config.spectator_list_enabled,
+            Vec::new(),
+        ),
+        module_js(
             "fov_circle",
             "FOV Circle",
             "Aimbot FOV circle",

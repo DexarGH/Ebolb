@@ -10,6 +10,7 @@ mod chams;
 mod esp;
 mod night_mode;
 mod plant_alert;
+mod spectator_list;
 
 pub use aimbot::{angle_delta, angles_from_vector, angles_to_fov, distance_scale, vec2_clamp};
 pub use bomb_timer::BombTimer;
@@ -17,6 +18,7 @@ pub use chams::{hsb_to_rgb, Chams, ChamsColor, ChamsPass, ChamsTarget};
 pub use esp::{Esp, FovCircle};
 pub use night_mode::NightMode;
 pub use plant_alert::BombPlantAlert;
+pub use spectator_list::SpectatorList;
 
 use crate::config::Config;
 use crate::game::Snapshot;
@@ -56,6 +58,15 @@ pub struct NightModeView {
     pub world_light: bool,
 }
 
+/// One player observing the local player.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpectatorView {
+    /// Empty when the controller/name could not be resolved; the HUD paints
+    /// such rows red instead of inventing a nickname.
+    pub name: String,
+    pub steam_id: Option<u64>,
+}
+
 /// Screen-space circle showing the aimbot FOV.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FovCircleView {
@@ -86,6 +97,7 @@ pub struct Frame {
     pub bomb_timer: Option<BombTimerView>,
     pub plant_alert: Option<PlantAlertView>,
     pub player_boxes: Vec<PlayerBox>,
+    pub spectators: Vec<SpectatorView>,
     pub chams: Vec<ChamsTarget>,
     pub night_mode: Option<NightModeView>,
     pub fov_circle: Option<FovCircleView>,
@@ -96,6 +108,7 @@ impl Frame {
         self.bomb_timer = None;
         self.plant_alert = None;
         self.player_boxes.clear();
+        self.spectators.clear();
         self.chams.clear();
         self.night_mode = None;
         self.fov_circle = None;
@@ -112,6 +125,7 @@ pub fn default_features() -> Vec<Box<dyn Feature>> {
     vec![
         Box::new(BombTimer::default()),
         Box::new(BombPlantAlert::default()),
+        Box::new(SpectatorList::default()),
         Box::new(Esp::default()),
         Box::new(Chams::default()),
         Box::new(NightMode::default()),
@@ -122,7 +136,7 @@ pub fn default_features() -> Vec<Box<dyn Feature>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::game::{Bomb, Player, Vec3};
+    use crate::game::{Bomb, Player, Spectator, Vec3};
 
     fn world() -> Snapshot {
         Snapshot {
@@ -147,6 +161,7 @@ mod tests {
                 ammo: None,
                 flash_seconds: None,
             }],
+            spectators: Vec::new(),
             bomb: Some(Bomb {
                 ticking: true,
                 blow_time: 45.0,
@@ -231,6 +246,30 @@ mod tests {
         world.carried_c4.as_mut().unwrap().time_to_arming_end = 0.0;
         BombPlantAlert::default().update(&config, &world, &mut frame);
         assert!(frame.plant_alert.is_none(), "arming must still be running");
+    }
+
+    #[test]
+    fn spectator_list_follows_config_and_copies_names() {
+        let mut world = world();
+        world.spectators = vec![Spectator {
+            name: "observer".to_owned(),
+            steam_id: Some(76561198000000000),
+        }];
+
+        let mut config = Config::default();
+        let mut frame = Frame::default();
+        SpectatorList::default().update(&config, &world, &mut frame);
+        assert!(frame.spectators.is_empty(), "disabled by default");
+
+        config.spectator_list_enabled = true;
+        SpectatorList::default().update(&config, &world, &mut frame);
+        assert_eq!(
+            frame.spectators,
+            vec![crate::features::SpectatorView {
+                name: "observer".to_owned(),
+                steam_id: Some(76561198000000000),
+            }]
+        );
     }
 
     #[test]

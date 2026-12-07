@@ -307,6 +307,8 @@ pub struct Offsets {
     /// post-processing volume, tonemap controller). Resolved separately from
     /// the signature dump and `None` while the schema is unavailable.
     pub world: Option<schema::WorldOffsets>,
+    /// Schema-derived observer/name fields for the spectator list.
+    pub spectators: Option<schema::SpectatorOffsets>,
     /// Schema-derived entity fields for the actual day/night transition.
     pub lighting: Option<schema::LightingOffsets>,
     /// Live `CCSGOInput` object, found through RTTI. `None` means the aimbot
@@ -463,6 +465,7 @@ impl Offsets {
             bombsite_b_center: address("bombsite_b_center").unwrap_or(0),
             aim: None,
             world: None,
+            spectators: None,
             lighting: None,
             input: None,
         })
@@ -777,6 +780,7 @@ impl Offsets {
             bombsite_b_center: bombsite_b_center.unwrap_or(0),
             aim: None,
             world: None,
+            spectators: None,
             lighting: None,
             input: None,
         })

@@ -1181,6 +1181,26 @@ fn run() {
         }
     }
 
+    // The spectator list reads the observer services and the controller
+    // name/SteamID. These are pure schema fields and there is no safe fallback
+    // for a different platform layout.
+    offsets.spectators = crate::cs2::schema::resolve_spectator_offsets();
+    match &offsets.spectators {
+        Some(spectators) => logging::info(format!(
+            "spectator offsets: observers=+{:#x} mode=+{:#x} target=+{:#x} name=+{:#x} steamid=+{:#x} observer_pawn=+{:#x} alive=+{:#x}",
+            spectators.observer_services,
+            spectators.observer_mode,
+            spectators.observer_target,
+            spectators.player_name,
+            spectators.steam_id,
+            spectators.observer_pawn,
+            spectators.pawn_is_alive
+        )),
+        None => {
+            logging::warn("spectator offsets: game schema unavailable; spectator list disabled")
+        }
+    }
+
     // The day/night transition also writes map entities (`env_sky`,
     // `light_environment`, gradient fog and dynamic lights). These are pure
     // schema fields, so always keep a usable layout.

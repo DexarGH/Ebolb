@@ -209,6 +209,63 @@ impl AimOffsets {
     }
 }
 
+/// Field offsets for the spectator list.
+///
+/// Only the observer chain and the owning controller's name/SteamID are
+/// needed: a pawn with observer services whose target is the local pawn is a
+/// spectator, and `m_hController` (already resolved for player colours) gives
+/// us the controller. There is no fallback because the known offsets in this
+/// repository were dumped from a different platform layout.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SpectatorOffsets {
+    /// `C_BasePlayerPawn::m_pObserverServices`.
+    pub observer_services: i32,
+    /// `CPlayer_ObserverServices::m_iObserverMode`. Zero means the observer
+    /// services exist but the player is not actually spectating; stale targets
+    /// can otherwise survive a round transition.
+    pub observer_mode: i32,
+    /// `CPlayer_ObserverServices::m_hObserverTarget`.
+    pub observer_target: i32,
+    /// `CBasePlayerController::m_iszPlayerName` (`char[128]`).
+    pub player_name: i32,
+    /// `CBasePlayerController::m_steamID`.
+    pub steam_id: i32,
+    /// `C_CSObserverPawn::m_hOriginalController`, a fallback for observer
+    /// pawns whose inherited `C_BasePlayerPawn::m_hController` is not set.
+    pub observer_original_controller: i32,
+    /// `CCSPlayerController::m_hObserverPawn`. Used to reject orphaned
+    /// observer pawns that still point at a previous round's target.
+    pub observer_pawn: i32,
+    /// `CCSPlayerController::m_bPawnIsAlive`. Alive players cannot be
+    /// spectators; this also drops observer components left on a respawned
+    /// pawn.
+    pub pawn_is_alive: i32,
+}
+
+impl SpectatorOffsets {
+    pub fn is_ready(&self) -> bool {
+        self.observer_services > 0
+            && self.observer_mode > 0
+            && self.observer_target > 0
+            && self.player_name > 0
+            && self.steam_id > 0
+    }
+
+    fn from_scope(scope: &ModuleScope) -> Self {
+        let field = |class: &str, name: &str| scope.offset(class, name).unwrap_or(0);
+        Self {
+            observer_services: field("C_BasePlayerPawn", "m_pObserverServices"),
+            observer_mode: field("CPlayer_ObserverServices", "m_iObserverMode"),
+            observer_target: field("CPlayer_ObserverServices", "m_hObserverTarget"),
+            player_name: field("CBasePlayerController", "m_iszPlayerName"),
+            steam_id: field("CBasePlayerController", "m_steamID"),
+            observer_original_controller: field("C_CSObserverPawn", "m_hOriginalController"),
+            observer_pawn: field("CCSPlayerController", "m_hObserverPawn"),
+            pawn_is_alive: field("CCSPlayerController", "m_bPawnIsAlive"),
+        }
+    }
+}
+
 /// Field offsets of the physics mesh and hull structs, used to read the live
 /// collision BVH from the game's `VPhysWorld`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -987,6 +1044,24 @@ pub fn fallback_aim_offsets() -> AimOffsets {
     AimOffsets::fallback()
 }
 
+/// Resolves the spectator-list fields from the live client schema.
+///
+/// Unlike the aim fields there is no hardcoded fallback: the offsets in this
+/// repository come from a different platform build, so a stale layout would
+/// read unrelated memory instead of failing cleanly.
+pub fn resolve_spectator_offsets() -> Option<SpectatorOffsets> {
+    let module = platform::find_module(SCHEMA_MODULE)?;
+    let schema_system = match pattern::resolve(&module, &SCHEMA_SYSTEM) {
+        Ok(Resolved::Address(address)) if address != 0 => address,
+        _ => return None,
+    };
+
+    let schema = Schema::new(&Reader::new(), schema_system)?;
+    let client = schema.library(CLIENT_MODULE)?;
+    let offsets = SpectatorOffsets::from_scope(client);
+    offsets.is_ready().then_some(offsets)
+}
+
 /// Read-only access to schema memory. Every address is checked against the
 /// process mappings before it is dereferenced, so a wrong pattern cannot fault
 /// the game process.
@@ -1300,6 +1375,22 @@ mod tests {
 
         assert_eq!(offsets.view_angles, 0x1234);
         assert_eq!(offsets.eye_offset, fallback.eye_offset);
+        assert!(offsets.is_ready());
+    }
+
+    #[test]
+    fn spectator_offsets_require_observer_mode() {
+        let mut offsets = super::SpectatorOffsets {
+            observer_services: 0x10,
+            observer_mode: 0,
+            observer_target: 0x20,
+            player_name: 0x30,
+            steam_id: 0x40,
+            ..super::SpectatorOffsets::default()
+        };
+        assert!(!offsets.is_ready());
+
+        offsets.observer_mode = 0x18;
         assert!(offsets.is_ready());
     }
 }
