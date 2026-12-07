@@ -36,8 +36,7 @@ const CREATE_MOVE_INDEX: usize = 6;
 /// Skeleton index of the head bone (same table as deadlocked).
 const HEAD_BONE: u8 = 7;
 /// Maximum angular distance, in degrees, that the micro adjustment may cover.
-/// About 5-10 pixels at a typical 90° field of view.
-const MICRO_ADJUST_FOV: f32 = 0.5;
+const MICRO_ADJUST_FOV: f32 = 3.0;
 /// Angular window, in degrees, in which the head counts as realistically
 /// reachable for the `smart` mode. Beyond it the body is accepted instead.
 const SMART_HEAD_WINDOW: f32 = 1.5;
