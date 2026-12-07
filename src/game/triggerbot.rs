@@ -31,6 +31,8 @@ const BUTTONS: usize = 0x60;
 const BUTTONS_CHANGED: usize = 0x68;
 /// `IN_ATTACK`.
 const IN_ATTACK: u64 = 1;
+/// `IN_JUMP`.
+const IN_JUMP: u64 = 1 << 1;
 /// Fallback vtable slot for `CCSGOInput::CreateMove` on the current build.
 const CREATE_MOVE_INDEX: usize = 6;
 /// Skeleton index of the head bone (same table as deadlocked).
@@ -52,6 +54,10 @@ static GET_CURRENT_SEQUENCE: AtomicUsize = AtomicUsize::new(0);
 static GET_CUSER_CMD: AtomicUsize = AtomicUsize::new(0);
 static CONTROLLER_GLOBAL: AtomicUsize = AtomicUsize::new(0);
 static FIRE: AtomicBool = AtomicBool::new(false);
+static JUMP: AtomicBool = AtomicBool::new(false);
+/// Alternates between press and release so the jump is re-triggered every
+/// other command instead of being held down.
+static JUMP_PRESS: AtomicBool = AtomicBool::new(false);
 static INSTALLED: AtomicBool = AtomicBool::new(false);
 
 /// Per-tick triggerbot state, mirroring deadlocked's `Triggerbot`.
@@ -125,6 +131,14 @@ impl TriggerbotState {
 /// Publishes whether the next `CreateMove` should hold `IN_ATTACK`.
 pub fn set_fire(fire: bool) {
     FIRE.store(fire, Ordering::SeqCst);
+}
+
+/// Publishes whether the next `CreateMove` should spam `IN_JUMP`.
+pub fn set_jump(jump: bool) {
+    JUMP.store(jump, Ordering::SeqCst);
+    if !jump {
+        JUMP_PRESS.store(false, Ordering::SeqCst);
+    }
 }
 
 /// Installs the `CCSGOInput::CreateMove` hook.
@@ -213,6 +227,8 @@ pub fn uninstall() {
         return;
     }
     FIRE.store(false, Ordering::SeqCst);
+    JUMP.store(false, Ordering::SeqCst);
+    JUMP_PRESS.store(false, Ordering::SeqCst);
     let entry = ENTRY.swap(0, Ordering::SeqCst);
     let original = ORIGINAL.load(Ordering::SeqCst);
     if entry == 0 || original == 0 {
@@ -261,18 +277,32 @@ unsafe extern "C" fn create_move_hook(this: *mut c_void, slot: i32, active: bool
     let original: CreateMove = std::mem::transmute(original);
     let result = original(this, slot, active);
 
-    // Set IN_ATTACK *after* the original CreateMove: the original rebuilds the
-    // command from the input state and would otherwise overwrite our bits.
+    // Set the buttons *after* the original CreateMove: the original rebuilds
+    // the command from the input state and would otherwise overwrite our bits.
+    let mut press = 0;
+    let mut release = 0;
     if FIRE.load(Ordering::SeqCst) {
-        set_attack_button();
+        press |= IN_ATTACK;
+    }
+    if JUMP.load(Ordering::SeqCst) {
+        // The physical space press is swallowed: drop IN_JUMP from the command
+        // and inject our own alternating press instead, so the game only sees
+        // the cheat's jump taps while the key is held.
+        release |= IN_JUMP;
+        if !JUMP_PRESS.fetch_xor(true, Ordering::SeqCst) {
+            press |= IN_JUMP;
+        }
+    }
+    if press != 0 || release != 0 {
+        set_buttons(press, release);
     }
     result
 }
 
-/// Sets `IN_ATTACK` on the command that the original `CreateMove` is about to
-/// copy into the base command. Every step is checked because the command ring
-/// can be transiently empty during a level load.
-unsafe fn set_attack_button() {
+/// Applies `(current & !release) | press` to the command that the original
+/// `CreateMove` is about to copy into the base command. Every step is checked
+/// because the command ring can be transiently empty during a level load.
+unsafe fn set_buttons(press: u64, release: u64) {
     let controller_global = CONTROLLER_GLOBAL.load(Ordering::SeqCst);
     let get_sequence = GET_CURRENT_SEQUENCE.load(Ordering::SeqCst);
     let get_cmd = GET_CUSER_CMD.load(Ordering::SeqCst);
@@ -299,8 +329,8 @@ unsafe fn set_attack_button() {
         let Some(address) = command.checked_add(offset) else {
             continue;
         };
-        if let Some(buttons) = platform::read::<u64>(address) {
-            let new_buttons = buttons | IN_ATTACK;
+        if let Some(current) = platform::read::<u64>(address) {
+            let new_buttons = (current & !release) | press;
             let _ = platform::write::<u64>(address, new_buttons);
         }
     }

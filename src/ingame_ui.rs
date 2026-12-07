@@ -13,6 +13,8 @@ use crate::logging;
 
 /// `SDL_SCANCODE_INSERT`.
 const SDL_SCANCODE_INSERT: usize = 73;
+/// `SDL_SCANCODE_SPACE`.
+const SDL_SCANCODE_SPACE: u16 = 44;
 
 /// `SDL_WINDOW_MINIMIZED`. Same bit in SDL2 and SDL3.
 pub const SDL_WINDOW_MINIMIZED: u32 = 0x40;
@@ -520,6 +522,11 @@ fn sdl() -> Option<&'static Sdl> {
 
 pub fn keyboard_key_down(scancode: u16) -> Option<bool> {
     sdl()?.key_down(scancode)
+}
+
+/// Reads the physical space key, the auto bhop activation key.
+pub fn space_key_down() -> Option<bool> {
+    sdl()?.key_down(SDL_SCANCODE_SPACE)
 }
 
 /// Reads the physical INSERT key from SDL. The menu toggle is driven from the

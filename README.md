@@ -132,6 +132,8 @@ cargo build --release
 * Visuals
   * Player ESP - draws an arrow on the screen
   * Chams - shine
+* Misc
+  * Auto Bhop - bouncy boy
 
 <br>
 

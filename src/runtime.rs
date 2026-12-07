@@ -399,6 +399,12 @@ impl Shared {
             // Polling tick must not clear the fire flag between game ticks.
         }
 
+        // Auto bhop only publishes the jump flag while the physical space key is
+        // held; the same CreateMove hook swallows that press and injects the
+        // alternating `IN_JUMP` taps itself.
+        let space_held = crate::ingame_ui::space_key_down().unwrap_or(false);
+        triggerbot::set_jump(settings.auto_bhop_enabled && space_held && !ui_open);
+
         // Use cached wrote flags for HUD so polling ticks don't flicker.
         let hud_aim_wrote = if game_thread {
             aim_wrote
@@ -555,6 +561,7 @@ impl Shared {
         }
 
         triggerbot::set_fire(false);
+        triggerbot::set_jump(false);
         self.triggerbot.reset();
 
         crate::game::chams::update_targets(

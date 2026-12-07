@@ -605,6 +605,12 @@ base command, so the game sees the press without a physical mouse. The
 triggerbot state machine runs on the game-thread tick and publishes a single
 atomic fire flag; the hook never takes the `SHARED` mutex.
 
+The same hook also carries the Misc → Auto Bhop module
+(`misc.auto_bhop`). It only activates while the physical space key is held
+(SDL scancode 44). While active the hook clears `IN_JUMP` from the command so
+the physical hold is swallowed, then ORs `IN_JUMP` in on alternating calls:
+the game only sees the cheat's own press/release taps.
+
 `game/rcs.rs` ports recoil control to angle space: it reads the change in
 `m_pAimPunchServices` and writes the scaled delta to the view angles. Only the
 sensitivity conversion of the original mouse path is dropped (it cancels out);
@@ -710,6 +716,7 @@ aimbot.flash_check (true), aimbot.fov (2.5), aimbot.smooth (5),
 aimbot.inertia (1), aimbot.pitch_scale (1), aimbot.yaw_scale (1),
 aimbot.prediction_time (0.05),
 aimbot.targeting_mode (fov|distance), aimbot.bones (head,neck,spine4..hip)
+misc.auto_bhop (false)
 night_mode.enabled (false), night_mode.brightness (0.45, 0.01..=1.0),
 night_mode.compensation (0, -2..=2),
 night_mode.post_processing (true), night_mode.tonemap_controller (true),

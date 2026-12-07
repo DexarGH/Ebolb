@@ -565,6 +565,16 @@ fn menu_data(config: &Config) -> String {
     ];
     tabs.push(tab_js("hud", "HUD", hud));
 
+    let misc = vec![module_js(
+        "auto_bhop",
+        "Auto Bhop",
+        "Hold Space to spam bunny hops",
+        "misc.auto_bhop",
+        config.auto_bhop_enabled,
+        Vec::new(),
+    )];
+    tabs.push(tab_js("misc", "Misc", misc));
+
     let aimbot = module_js(
         "aimbot",
         "Aimbot",
@@ -976,7 +986,7 @@ mod tests {
     #[test]
     fn script_contains_every_tab_and_escapes_quotes() {
         let script = create_script(&Config::default(), "Hud");
-        for tab in ["Bomb", "ESP", "World", "HUD", "Combat"] {
+        for tab in ["Bomb", "ESP", "World", "HUD", "Misc", "Combat"] {
             assert!(script.contains(tab), "missing tab {tab}");
         }
         assert!(script.contains("VK_MENU_ROOT"));

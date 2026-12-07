@@ -1006,6 +1006,8 @@ pub struct Config {
     pub aimbot: AimSettings,
     pub triggerbot: TriggerbotSettings,
     pub rcs: RcsSettings,
+    /// Spam the jump button to bunny hop.
+    pub auto_bhop_enabled: bool,
 }
 
 impl Default for Config {
@@ -1032,6 +1034,7 @@ impl Default for Config {
             aimbot: AimSettings::default(),
             triggerbot: TriggerbotSettings::default(),
             rcs: RcsSettings::default(),
+            auto_bhop_enabled: false,
         }
     }
 }
@@ -1084,6 +1087,7 @@ impl Config {
         self.aimbot.serialize_into(&mut output);
         self.triggerbot.serialize_into(&mut output);
         self.rcs.serialize_into(&mut output);
+        let _ = writeln!(output, "misc.auto_bhop = {}", self.auto_bhop_enabled);
         self.night_mode.serialize_into(&mut output);
         self.world_dump.serialize_into(&mut output);
 
@@ -1195,6 +1199,7 @@ impl Config {
                     }
                 }
                 "aimbot.enabled" => config.aimbot_enabled = parse_bool(value),
+                "misc.auto_bhop" => config.auto_bhop_enabled = parse_bool(value),
                 _ => {
                     if let Some(name) = key.strip_prefix("aimbot.") {
                         if !config.aimbot.parse(name, value) {
@@ -1279,6 +1284,7 @@ impl Config {
                 }
             }
             "aimbot.enabled" => self.aimbot_enabled = parse_bool(value),
+            "misc.auto_bhop" => self.auto_bhop_enabled = parse_bool(value),
             _ => {
                 if let Some(name) = key.strip_prefix("aimbot.") {
                     return self.aimbot.parse(name, value);
@@ -1560,6 +1566,7 @@ mod tests {
                 accel_yaw: 0.8,
                 only_when_aimbot_inactive: false,
             },
+            auto_bhop_enabled: true,
         };
 
         let (parsed, unknown) = Config::parse(&config.serialize());
@@ -1613,6 +1620,8 @@ mod tests {
         assert!(!config.night_mode.sky);
         assert!(config.set_key("night_mode.lights", "false"));
         assert!(!config.night_mode.lights);
+        assert!(config.set_key("misc.auto_bhop", "1"));
+        assert!(config.auto_bhop_enabled);
         assert!(!config.set_key("does.not.exist", "1"));
     }
 

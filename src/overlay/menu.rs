@@ -1189,7 +1189,17 @@ fn setting_row(
                 } else {
                     format!("{:.*}", *decimals as usize, number)
                 };
-                config_set(config, key, text, action);
+                let current = if *decimals == 0 {
+                    format!("{}", value.round() as i64)
+                } else {
+                    format!("{:.*}", *decimals as usize, value)
+                };
+                // The slider snaps the value onto its step grid, which can add a
+                // tiny floating-point error. Only report a change the user can
+                // actually see, so switching tabs does not mark the config dirty.
+                if text != current {
+                    config_set(config, key, text, action);
+                }
             }
         }
         Setting::Color { key, value, .. } => {
@@ -1942,6 +1952,16 @@ fn build(config: &Config) -> Vec<Tab> {
             ],
         },
         Tab {
+            label: "Misc",
+            modules: vec![module(
+                "Auto Bhop",
+                "Hold Space to spam bunny hops",
+                "misc.auto_bhop",
+                config.auto_bhop_enabled,
+                Vec::new(),
+            )],
+        },
+        Tab {
             label: "Combat",
             modules: vec![
                 module(
@@ -2402,7 +2422,7 @@ mod tests {
     fn renders_every_tab_without_panicking() {
         let ctx = egui::Context::default();
         let mut config = Config::default();
-        for tab in 0..4 {
+        for tab in 0..build(&config).len() {
             ctx.data_mut(|data| data.insert_temp(egui::Id::unique("vk_menu_tab"), tab));
             let input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
@@ -2415,7 +2435,7 @@ mod tests {
                 configure(ctx);
                 let mut pos = None;
                 let action = show(ctx, &mut config, true, 1.0, &mut pos);
-                assert!(!action.changed);
+                assert!(!action.changed, "tab {tab} changed");
             });
             output.textures_delta.clear();
         }
@@ -2629,7 +2649,7 @@ mod tests {
             .iter()
             .map(|tab| tab.label)
             .collect();
-        for expected in ["ESP", "World", "HUD", "Combat"] {
+        for expected in ["ESP", "World", "HUD", "Misc", "Combat"] {
             assert!(labels.contains(&expected), "missing tab {expected}");
         }
     }
@@ -2643,7 +2663,7 @@ mod keybind_tests {
     fn clicking_the_bind_button_starts_capture() {
         let ctx = egui::Context::default();
         let mut config = Config::default();
-        ctx.data_mut(|data| data.insert_temp(egui::Id::unique("vk_menu_tab"), 3usize));
+        ctx.data_mut(|data| data.insert_temp(egui::Id::unique("vk_menu_tab"), 4usize));
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1920.0, 1080.0));
         let mut run = |events: Vec<egui::Event>| {
             let input = egui::RawInput {
@@ -2690,7 +2710,7 @@ mod keybind_tests {
         let ctx = egui::Context::default();
         let mut config = Config::default();
         config.aimbot.hotkey = AimHotkey::Mouse5;
-        ctx.data_mut(|data| data.insert_temp(egui::Id::unique("vk_menu_tab"), 3usize));
+        ctx.data_mut(|data| data.insert_temp(egui::Id::unique("vk_menu_tab"), 4usize));
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1920.0, 1080.0));
         let mut run = |events: Vec<egui::Event>| {
             let input = egui::RawInput {

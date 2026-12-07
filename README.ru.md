@@ -134,6 +134,8 @@ cargo build --release
 * Visuals
   * Player ESP - рисует стрелку на экране
   * Chams - светяшки
+* Misc
+  * Auto Bhop - попрыгунчик
 
 <br>
 
