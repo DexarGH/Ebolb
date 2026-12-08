@@ -256,6 +256,45 @@ mod tests {
     }
 }
 
+/// Writable anonymous mappings (`[heap]`, malloc arenas, etc.), excluding
+/// thread stacks and kernel helper mappings. Sorted and merged.
+pub(super) fn heap_ranges() -> Option<Vec<(usize, usize)>> {
+    let maps = std::fs::read_to_string("/proc/self/maps").ok()?;
+    let mut ranges = Vec::new();
+    for line in maps.lines() {
+        let Some((mapping, path)) = split_maps_line(line) else {
+            continue;
+        };
+        if !mapping.readable || !mapping.writable {
+            continue;
+        }
+        let heap = match path.as_deref() {
+            None => true,
+            Some(path) => {
+                path == "[heap]"
+                    || (path.starts_with('[')
+                        && !path.starts_with("[stack")
+                        && !path.starts_with("[vvar")
+                        && !path.starts_with("[vdso")
+                        && !path.starts_with("[vsyscall"))
+            }
+        };
+        if heap {
+            ranges.push((mapping.start, mapping.end));
+        }
+    }
+    ranges.sort_unstable();
+
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+    for (start, end) in ranges {
+        match merged.last_mut() {
+            Some(last) if start <= last.1 => last.1 = last.1.max(end),
+            _ => merged.push((start, end)),
+        }
+    }
+    Some(merged)
+}
+
 /// Sorted, merged readable ranges of the current process.
 pub(super) fn readable_ranges() -> Option<Vec<(usize, usize)>> {
     let mappings = parse_maps()?;

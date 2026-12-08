@@ -32,7 +32,8 @@ src/platform/mod.rs Module/Segment/Protection/Process; read/write/protect
 src/platform/linux.rs   /proc/self/maps, mprotect, /proc/<pid>/mem (FileExt)
 src/pattern/mod.rs  Pattern, find/count, MemSegment, scan_segments, SpecScan,
                     PatternSpec, Resolved, ScanResult
-src/cs2/mod.rs      constants, Offsets (23 signatures), SPECS, Diagnostics
+src/cs2/mod.rs      constants, Offsets (all signatures), SPECS, is_optional, Diagnostics
+src/cs2/catalog.rs  registry of every signature per module + fallback offsets
 src/cs2/patterns.rs Linux signatures
 src/cs2/schema.rs   runtime schema reader; resolves aimbot, night-mode and
                     spectator offsets
@@ -129,30 +130,32 @@ All others are int32. Optional signatures: `view_render` (game-thread hook),
 `player_or_team` mode); the runtime falls back to polling / team colors when
 they are absent.
 
-`SPECS` is the single table used by diagnostics and must be kept in sync with
-`Offsets::resolve`. Adding a signature means: pattern const in both cfgs,
-`SpecEntry`, `Offsets` field, resolve call, diagnostics table, optional
+`SPECS` is the client signature table used by `Offsets` and diagnostics.
+`cs2::catalog::entries()` is the registry both CLI tools iterate: it adds the
+scenesystem, panorama, schemasystem, input and physics signatures (each with
+its `ModuleId`). Adding a signature means: pattern const, `SpecEntry`/catalog
+entry, `Offsets` field (if any), resolve call, optional `is_optional` entry and
 consumer.
 
 ## Offsets dump (build-time)
 
 `dumper/` is a **separate package** (not a workspace member) depending on the
 `ebolb` rlib. `ebolb-dumper` waits for a process whose `/proc/<pid>/comm` is
-`cs2`, attaches read-only, waits for `libclient.so`, runs `Diagnostics::collect`
-over every `SPECS` entry and writes `dumper/offsets.txt`.
+`cs2`, attaches read-only, waits for `libclient.so`, then scans
+`cs2::catalog` for every loaded module (`libclient.so`, `libscenesystem.so`,
+`libpanorama.so`, `libschemasystem.so`) and writes `dumper/offsets.txt`.
+The catalog is the single registry of signatures: client `SPECS`, ImGui,
+chams `DrawArray`, input/`CreateMove`, `vphys_world`, Panorama and the schema
+system. `cs2::catalog::fallback_offsets()` is also written as comments so the
+hand-maintained schema fallbacks are visible in the dump.
 
-Dump format: non-comment lines are `<name> <kind> <value>`; `kind` is
-`address` (value is an RVA from the module base, so ASLR-safe), `offset`
-(raw struct field) or `imgui_address` (RVA from the `libscenesystem.so` base).
-Comments carry the signature table and pattern bytes.
-
-The same run also scans `cs2::imgui::SPECS` against `libscenesystem.so`
-(`Diagnostics::collect_with`, not `collect`) and writes six `imgui_address`
-lines. `build.rs` puts them into `IMGUI_DUMPED`; no runtime code consumes them
-any more (they are kept as reference for a future Vulkan/ImGui backend). The
-`AddRect` RVA is `0x6b1dd0`; `0x6b2dd0` (used earlier) is the middle of an
-unrelated vector helper and hung the game. `AddRect`'s ABI is
-`(this, p_min, p_max, col, rounding, flags, thickness)`.
+Dump format: non-comment lines are `<name> <kind> <value>`; client/module kinds
+are `address` (RVA from the module base, so ASLR-safe), `offset` (raw struct
+field), `imgui_address` (RVA from the `libscenesystem.so` base). Non-client
+modules use `panorama_address`/`panorama_offset` and
+`schema_address`/`schema_offset`, which `build.rs` deliberately ignores (the
+runtime resolves those live). Comments carry the per-module signature table and
+pattern bytes.
 
 `build.rs` embeds the file; `Offsets::from_dump(base)` builds a complete
 `Offsets` (optional entries may be absent -> 0) and `Offsets::resolve` uses it
@@ -177,6 +180,8 @@ counts matches and resolves the first. `SpecScan { matches, resolved, error }`.
   Requires same user and ptrace permission (`kernel.yama.ptrace_scope`).
 - Copies each readable module segment into memory once, then scans with the
   same `MemSegment` logic as the in-process runtime.
+- `--all` scans every module in `cs2::catalog` in one run; `--list` prints the
+  catalog and fallback offsets without attaching; `--json` still works.
 - Exit codes: 0 complete, 2 missing, 1 usage/IO/module error.
 - `--self` inspects its own process (works with any module, e.g. `libc.so.6`)
   and is the smoke test used in CI-less development.

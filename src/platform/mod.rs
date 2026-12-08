@@ -168,6 +168,14 @@ fn cached_ranges(
     ranges
 }
 
+/// Writable anonymous/heap mappings of the current process, sorted and merged.
+///
+/// Used by the convar resolver: the live `ConVar` nodes are allocated on the
+/// heap, not in module data.
+pub fn heap_ranges() -> Vec<(usize, usize)> {
+    imp::heap_ranges().unwrap_or_default()
+}
+
 /// Cached snapshot of the readable mappings (refreshed once per second).
 ///
 /// Pointers read out of game structures can be stale, or come from a layout

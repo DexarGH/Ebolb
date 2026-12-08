@@ -1953,13 +1953,22 @@ fn build(config: &Config) -> Vec<Tab> {
         },
         Tab {
             label: "Misc",
-            modules: vec![module(
-                "Auto Bhop",
-                "Hold Space to spam bunny hops",
-                "misc.auto_bhop",
-                config.auto_bhop_enabled,
-                Vec::new(),
-            )],
+            modules: vec![
+                module(
+                    "Auto Bhop",
+                    "Hold Space to spam bunny hops",
+                    "misc.auto_bhop",
+                    config.auto_bhop_enabled,
+                    Vec::new(),
+                ),
+                module(
+                    "Grenade Predict",
+                    "Grenade trajectory, landing icon and fuse timer",
+                    "grenade_predict.enabled",
+                    config.grenade_predict_enabled,
+                    Vec::new(),
+                ),
+            ],
         },
         Tab {
             label: "Combat",

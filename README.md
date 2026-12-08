@@ -93,7 +93,10 @@ cargo build --release
 | Command | Description |
 |---------|-------------|
 | `./inject.sh` | Find `cs2` via `pidof` and `dlopen` the library |
-| `./target/release/ebolb-diag --pid <pid>` | Report on 23 signatures in another process |
+| `./target/release/ebolb-diag --pid <pid>` | Report on every client signature in another process |
+| `./target/release/ebolb-diag --pid <pid> --all` | Scan every catalog module (client, scenesystem, panorama, schemasystem) |
+| `./target/release/ebolb-diag --pid <pid> --all --json` | Same, JSON for scripts |
+| `./target/release/ebolb-diag --list` | Print the full signature catalog and fallback offsets without attaching |
 | `./target/release/ebolb-diag --pid <pid> --json` | Same, JSON for scripts |
 | `EBOLB_DIAG=1 ./target/release/ebolb-diag --self --module libc.so.6` | Smoke-test the read mechanism |
 
@@ -103,7 +106,7 @@ cargo build --release
 
 ## Offsets Dumper
 
-`dumper/` is a separate crate that waits for `cs2`, runs all signatures and writes `dumper/offsets.txt` (RVA addresses).
+`dumper/` is a separate crate that waits for `cs2`, scans every signature in `cs2::catalog` across all loaded modules and writes `dumper/offsets.txt` (RVA addresses plus the per-module signature report).
 
 ```bash
 cd dumper
@@ -134,6 +137,7 @@ cargo build --release
   * Chams - shine
 * Misc
   * Auto Bhop - bouncy boy
+  * Grenade Predict - trajectory, landing icon and fuse timer; keeps the practice PiP preview on
 
 <br>
 

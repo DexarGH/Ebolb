@@ -28,7 +28,7 @@ pub const PHYSICS_MODULE: &str = "libvphysics2.so";
 
 /// `mov rax, [rip+disp32]; lea rdx, [rip+disp32]; mov r9, r13` — the global
 /// `SchemaSystem*` loader.
-const SCHEMA_SYSTEM: PatternSpec = PatternSpec::new("48 8B 05 ? ? ? ? 48 8D 15 ? ? ? ? 4C 89 E9")
+pub const SCHEMA_SYSTEM: PatternSpec = PatternSpec::new("48 8B 05 ? ? ? ? 48 8D 15 ? ? ? ? 4C 89 E9")
     .add(3)
     .abs(4)
     .get();

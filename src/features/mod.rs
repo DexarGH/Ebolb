@@ -8,6 +8,7 @@ pub mod aimbot;
 mod bomb_timer;
 mod chams;
 mod esp;
+mod grenade_predict;
 mod night_mode;
 mod plant_alert;
 mod spectator_list;
@@ -16,12 +17,13 @@ pub use aimbot::{angle_delta, angles_from_vector, angles_to_fov, distance_scale,
 pub use bomb_timer::BombTimer;
 pub use chams::{hsb_to_rgb, Chams, ChamsColor, ChamsPass, ChamsTarget};
 pub use esp::{Esp, FovCircle};
+pub use grenade_predict::GrenadePredict;
 pub use night_mode::NightMode;
 pub use plant_alert::BombPlantAlert;
 pub use spectator_list::SpectatorList;
 
 use crate::config::Config;
-use crate::game::Snapshot;
+use crate::game::{GrenadeKind, Snapshot};
 
 /// Data for the bomb countdown (original `BombTimerPanel`).
 #[derive(Clone, Debug, PartialEq)]
@@ -91,6 +93,19 @@ pub struct PlayerBox {
     pub is_local: bool,
 }
 
+/// One predicted grenade path in screen space.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GrenadePredictionView {
+    pub kind: GrenadeKind,
+    /// Projected path samples; `None` is a point behind the camera.
+    pub points: Vec<Option<[f32; 2]>>,
+    pub landing: Option<[f32; 2]>,
+    /// Seconds until the projectile detonates from now.
+    pub seconds_left: f32,
+    /// Lifetime used for the ring: elapsed time plus `seconds_left`.
+    pub total_seconds: f32,
+}
+
 /// Everything a renderer needs for one frame.
 #[derive(Clone, Debug, Default)]
 pub struct Frame {
@@ -101,6 +116,7 @@ pub struct Frame {
     pub chams: Vec<ChamsTarget>,
     pub night_mode: Option<NightModeView>,
     pub fov_circle: Option<FovCircleView>,
+    pub grenade_predictions: Vec<GrenadePredictionView>,
 }
 
 impl Frame {
@@ -112,6 +128,7 @@ impl Frame {
         self.chams.clear();
         self.night_mode = None;
         self.fov_circle = None;
+        self.grenade_predictions.clear();
     }
 }
 
@@ -130,6 +147,7 @@ pub fn default_features() -> Vec<Box<dyn Feature>> {
         Box::new(Chams::default()),
         Box::new(NightMode::default()),
         Box::new(FovCircle::default()),
+        Box::new(GrenadePredict::default()),
     ]
 }
 
@@ -171,6 +189,7 @@ mod tests {
             }),
             carried_c4: None,
             view_matrix: None,
+            ..Default::default()
         }
     }
 

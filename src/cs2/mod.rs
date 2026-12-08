@@ -9,6 +9,8 @@ use std::fmt;
 use crate::pattern::{self, MemSegment, Pattern, PatternSpec, Resolved};
 use crate::platform::Module;
 
+pub mod catalog;
+pub mod cvar;
 pub mod imgui;
 pub mod input;
 pub mod patterns;
@@ -49,6 +51,37 @@ pub const INVALID_ENTITY_HANDLE: u32 = u32::MAX;
 
 /// Number of competitive teammate colors (`cs2::kPlayerColorIndexCount`).
 pub const PLAYER_COLOR_COUNT: u8 = 5;
+
+/// Signatures the runtime can start without. They refine a feature (render
+/// hook, player hue, scene-object diagnostics, bomb info, skybox rebuild) but
+/// a missing match must not keep the cheat from loading.
+pub fn is_optional(name: &str) -> bool {
+    matches!(
+        name,
+        "view_render"
+            | "active_weapon"
+            | "player_controller_handle"
+            | "player_color_index"
+            | "player_scene_object_updater_handle"
+            | "render_component"
+            | "scene_object_updaters"
+            | "scene_object_updater"
+            | "scene_object_attributes"
+            | "scene_object_renderable_flags"
+            | "scene_system"
+            | "set_scene_object_attribute"
+            | "night_skybox_update"
+            | "game_rules"
+            | "round_start_time"
+            | "round_restart_time"
+            | "round_length"
+            | "round_win_status"
+            | "player_resource"
+            | "bombsite_a_center"
+            | "bombsite_b_center"
+            | "vphys_world"
+    )
+}
 
 /// Maximum plausible struct-field offset; guards against a broken signature
 /// silently producing garbage.
@@ -706,32 +739,10 @@ impl Offsets {
         // `view_render` only enables the game-thread hook; the player-color
         // pair only refines `player_or_team`. Without them the runtime still
         // runs, falling back to polling and team colors respectively.
-        resolver.missing.names.retain(|name| {
-            !matches!(
-                *name,
-                "view_render"
-                    | "active_weapon"
-                    | "player_controller_handle"
-                    | "player_color_index"
-                    | "player_scene_object_updater_handle"
-                    | "render_component"
-                    | "scene_object_updaters"
-                    | "scene_object_updater"
-                    | "scene_object_attributes"
-                    | "scene_object_renderable_flags"
-                    | "scene_system"
-                    | "set_scene_object_attribute"
-                    | "night_skybox_update"
-                    | "game_rules"
-                    | "round_start_time"
-                    | "round_restart_time"
-                    | "round_length"
-                    | "round_win_status"
-                    | "player_resource"
-                    | "bombsite_a_center"
-                    | "bombsite_b_center"
-            )
-        });
+        resolver
+            .missing
+            .names
+            .retain(|name| !is_optional(name));
 
         if !resolver.missing.is_empty() {
             return Err(resolver.missing);

@@ -192,7 +192,64 @@ pub struct CarriedC4 {
     pub can_finish_arming_before_round_end: Option<bool>,
 }
 
-#[derive(Clone, Debug, Default)]
+/// Grenade type, shared by the prediction and the live projectile scanner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GrenadeKind {
+    He,
+    Flash,
+    Smoke,
+    Molotov,
+    Decoy,
+}
+
+impl GrenadeKind {
+    /// Maps a `m_iItemDefinitionIndex` to a grenade type.
+    pub fn from_item_index(index: u16) -> Option<Self> {
+        match index {
+            43 => Some(Self::Flash),
+            44 => Some(Self::He),
+            45 => Some(Self::Smoke),
+            46 | 48 => Some(Self::Molotov),
+            47 => Some(Self::Decoy),
+            _ => None,
+        }
+    }
+
+    /// Maps a client schema class name to a grenade type.
+    pub fn from_class_name(name: &str) -> Option<Self> {
+        match name {
+            "C_HEGrenadeProjectile" => Some(Self::He),
+            "C_FlashbangProjectile" => Some(Self::Flash),
+            "C_SmokeGrenadeProjectile" => Some(Self::Smoke),
+            "C_MolotovProjectile" => Some(Self::Molotov),
+            "C_DecoyProjectile" => Some(Self::Decoy),
+            _ => None,
+        }
+    }
+
+    /// Item definition index used to pick the grenade icon in the overlay.
+    pub fn item_index(self) -> u16 {
+        match self {
+            Self::Flash => 43,
+            Self::He => 44,
+            Self::Smoke => 45,
+            Self::Molotov => 46,
+            Self::Decoy => 47,
+        }
+    }
+}
+
+/// A live grenade projectile read from the entity list.
+#[derive(Clone, Debug)]
+pub struct GrenadeProjectile {
+    /// Entity address; stable while the projectile is alive.
+    pub entity: usize,
+    pub kind: GrenadeKind,
+    pub position: Vec3,
+    pub velocity: Vec3,
+}
+
+#[derive(Clone, Default)]
 pub struct Snapshot {
     pub curtime: f32,
     pub in_game: bool,
@@ -203,6 +260,16 @@ pub struct Snapshot {
     pub bomb: Option<Bomb>,
     pub carried_c4: Option<CarriedC4>,
     pub view_matrix: Option<Matrix>,
+    /// Local pawn eye position, view angles and velocity, used to predict a
+    /// thrown grenade.
+    pub local_eye_position: Option<Vec3>,
+    pub local_view_angles: Option<Vec2>,
+    pub local_velocity: Option<Vec3>,
+    pub local_weapon_id: Option<u16>,
+    /// Live grenade projectiles; empty unless the prediction feature is on.
+    pub grenades: Vec<GrenadeProjectile>,
+    /// Map collision geometry for the bounce simulation.
+    pub collision: Option<std::sync::Arc<crate::parser::bvh::Bvh>>,
 }
 
 pub struct Game<'offsets> {
@@ -2495,12 +2562,106 @@ impl<'offsets> Game<'offsets> {
         platform::read::<f32>(address).filter(|value| value.is_finite())
     }
 
-    pub unsafe fn snapshot(&self) -> Snapshot {
+    /// Walks the entity list and returns the live grenade projectiles.
+    ///
+    /// Only the projectile class name, its origin and `m_vecVelocity` are
+    /// needed: the prediction feature simulates forward from the current state,
+    /// so the schema fields that describe the original throw are optional.
+    unsafe fn grenade_projectiles(&self) -> Vec<GrenadeProjectile> {
+        let Some(aim) = self.offsets.aim.as_ref() else {
+            return Vec::new();
+        };
+        if aim.velocity <= 0 {
+            return Vec::new();
+        }
+        let Some(list) = self.entity_list() else {
+            return Vec::new();
+        };
+        let readable = platform::readable_ranges();
+        if !platform::contains_readable(
+            &readable,
+            list,
+            cs2::ENTITY_CHUNKS * std::mem::size_of::<usize>(),
+        ) {
+            return Vec::new();
+        }
+
+        let mut grenades = Vec::with_capacity(4);
+        for chunk_index in 0..cs2::ENTITY_CHUNKS {
+            let chunk =
+                match platform::read::<usize>(list + chunk_index * std::mem::size_of::<usize>()) {
+                    Some(chunk)
+                        if platform::contains_readable(
+                            &readable,
+                            chunk,
+                            cs2::IDENTITIES_PER_CHUNK * cs2::ENTITY_IDENTITY_SIZE,
+                        ) =>
+                    {
+                        chunk
+                    }
+                    _ => continue,
+                };
+
+            for index_in_chunk in 0..cs2::IDENTITIES_PER_CHUNK {
+                let identity = chunk + index_in_chunk * cs2::ENTITY_IDENTITY_SIZE;
+                let Some(entity) = platform::read_ptr(identity + cs2::IDENTITY_ENTITY) else {
+                    continue;
+                };
+                if !platform::contains_readable(&readable, entity, ENTITY_READ_SPAN) {
+                    continue;
+                }
+                let Some(kind) = self
+                    .entity_schema_name(entity)
+                    .and_then(|name| GrenadeKind::from_class_name(&name))
+                else {
+                    continue;
+                };
+                let Some(position) = self.body_origin(entity) else {
+                    continue;
+                };
+                let Some(velocity) = self.read_field::<Vec3>(entity, aim.velocity) else {
+                    continue;
+                };
+                if !position.is_finite() || !velocity.is_finite() {
+                    continue;
+                }
+                if velocity.length() > 20_000.0 {
+                    continue;
+                }
+                grenades.push(GrenadeProjectile {
+                    entity,
+                    kind,
+                    position,
+                    velocity,
+                });
+            }
+        }
+        grenades
+    }
+
+    pub unsafe fn snapshot(&self, scan_grenades: bool) -> Snapshot {
         let curtime = self.curtime().unwrap_or(0.0);
         let local_pawn = self.local_pawn();
         let local_team =
             local_pawn.and_then(|pawn| platform::read::<u8>(add(pawn, self.offsets.team)?));
         let (players, spectators) = self.players(local_pawn);
+        let aim = self.offsets.aim.as_ref();
+        let local_origin = local_pawn.and_then(|pawn| self.origin(pawn));
+        let local_eye_position = local_pawn.and_then(|pawn| {
+            let origin = local_origin?;
+            let offset = self.read_field::<Vec3>(pawn, aim?.eye_offset)?;
+            let eye = origin + offset;
+            eye.is_finite().then_some(eye)
+        });
+        let local_view_angles = local_pawn
+            .and_then(|pawn| self.read_field::<Vec2>(pawn, aim?.view_angles))
+            .filter(|angles| angles.x.is_finite() && angles.y.is_finite());
+        let local_velocity =
+            local_pawn.and_then(|pawn| self.read_field::<Vec3>(pawn, aim?.velocity));
+        let local_weapon_id = players
+            .iter()
+            .find(|player| player.is_local)
+            .and_then(|player| player.weapon_id);
         let carried_c4 = local_pawn
             .and_then(|pawn| self.carried_c4(pawn, curtime))
             .or_else(|| {
@@ -2533,6 +2694,16 @@ impl<'offsets> Game<'offsets> {
             bomb: self.bomb(),
             carried_c4,
             view_matrix: self.view_matrix(),
+            local_eye_position,
+            local_view_angles,
+            local_velocity,
+            local_weapon_id,
+            grenades: if scan_grenades {
+                self.grenade_projectiles()
+            } else {
+                Vec::new()
+            },
+            collision: self.collision_bvh.clone(),
         }
     }
 }

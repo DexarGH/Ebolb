@@ -1008,6 +1008,8 @@ pub struct Config {
     pub rcs: RcsSettings,
     /// Spam the jump button to bunny hop.
     pub auto_bhop_enabled: bool,
+    /// Draw the predicted grenade trajectory, landing icon and fuse timer.
+    pub grenade_predict_enabled: bool,
 }
 
 impl Default for Config {
@@ -1035,6 +1037,7 @@ impl Default for Config {
             triggerbot: TriggerbotSettings::default(),
             rcs: RcsSettings::default(),
             auto_bhop_enabled: false,
+            grenade_predict_enabled: false,
         }
     }
 }
@@ -1088,6 +1091,11 @@ impl Config {
         self.triggerbot.serialize_into(&mut output);
         self.rcs.serialize_into(&mut output);
         let _ = writeln!(output, "misc.auto_bhop = {}", self.auto_bhop_enabled);
+        let _ = writeln!(
+            output,
+            "grenade_predict.enabled = {}",
+            self.grenade_predict_enabled
+        );
         self.night_mode.serialize_into(&mut output);
         self.world_dump.serialize_into(&mut output);
 
@@ -1200,6 +1208,7 @@ impl Config {
                 }
                 "aimbot.enabled" => config.aimbot_enabled = parse_bool(value),
                 "misc.auto_bhop" => config.auto_bhop_enabled = parse_bool(value),
+                "grenade_predict.enabled" => config.grenade_predict_enabled = parse_bool(value),
                 _ => {
                     if let Some(name) = key.strip_prefix("aimbot.") {
                         if !config.aimbot.parse(name, value) {
@@ -1285,6 +1294,7 @@ impl Config {
             }
             "aimbot.enabled" => self.aimbot_enabled = parse_bool(value),
             "misc.auto_bhop" => self.auto_bhop_enabled = parse_bool(value),
+            "grenade_predict.enabled" => self.grenade_predict_enabled = parse_bool(value),
             _ => {
                 if let Some(name) = key.strip_prefix("aimbot.") {
                     return self.aimbot.parse(name, value);
@@ -1567,6 +1577,7 @@ mod tests {
                 only_when_aimbot_inactive: false,
             },
             auto_bhop_enabled: true,
+            grenade_predict_enabled: true,
         };
 
         let (parsed, unknown) = Config::parse(&config.serialize());
@@ -1622,6 +1633,8 @@ mod tests {
         assert!(!config.night_mode.lights);
         assert!(config.set_key("misc.auto_bhop", "1"));
         assert!(config.auto_bhop_enabled);
+        assert!(config.set_key("grenade_predict.enabled", "1"));
+        assert!(config.grenade_predict_enabled);
         assert!(!config.set_key("does.not.exist", "1"));
     }
 

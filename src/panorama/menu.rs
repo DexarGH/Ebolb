@@ -565,14 +565,24 @@ fn menu_data(config: &Config) -> String {
     ];
     tabs.push(tab_js("hud", "HUD", hud));
 
-    let misc = vec![module_js(
-        "auto_bhop",
-        "Auto Bhop",
-        "Hold Space to spam bunny hops",
-        "misc.auto_bhop",
-        config.auto_bhop_enabled,
-        Vec::new(),
-    )];
+    let misc = vec![
+        module_js(
+            "auto_bhop",
+            "Auto Bhop",
+            "Hold Space to spam bunny hops",
+            "misc.auto_bhop",
+            config.auto_bhop_enabled,
+            Vec::new(),
+        ),
+        module_js(
+            "grenade_predict",
+            "Grenade Predict",
+            "Grenade trajectory, landing icon and fuse timer",
+            "grenade_predict.enabled",
+            config.grenade_predict_enabled,
+            Vec::new(),
+        ),
+    ];
     tabs.push(tab_js("misc", "Misc", misc));
 
     let aimbot = module_js(

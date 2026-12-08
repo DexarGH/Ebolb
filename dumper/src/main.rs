@@ -1,12 +1,17 @@
 //! Waits for a running CS2 process, attaches read-only, scans every signature
-//! from [`ebolb::cs2::SPECS`] against `libclient.so` and writes the resolved
-//! offsets to a dump file. It also scans [`ebolb::cs2::imgui::SPECS`] against
-//! `libscenesystem.so` and dumps the ImGui addresses the in-game menu calls
-//! (kind `imgui_address`).
+//! from [`ebolb::cs2::catalog`] and writes the resolved offsets to a dump file.
 //!
-//! The main crate's `build.rs` reads that file and embeds the values, so a
-//! `cargo build --release` uses the dumped offsets instead of resolving the
-//! signatures at runtime.
+//! The catalog covers every pattern the project resolves: `libclient.so`
+//! (runtime offsets, input, physics world, Panorama client helpers),
+//! `libscenesystem.so` (ImGui and the chams `DrawArray`), `libpanorama.so`
+//! (native HUD panels) and `libschemasystem.so` (schema system). That means one
+//! run reports everything a game update can break, instead of only the client
+//! table.
+//!
+//! The main crate's `build.rs` reads the client lines and embeds the values, so
+//! a `cargo build --release` uses the dumped offsets instead of resolving the
+//! signatures at runtime. Non-client modules are written with their own kind so
+//! the format stays unambiguous and `build.rs` skips them.
 //!
 //! ```text
 //! ebolb-dumper                     # wait for cs2 forever, write dumper/offsets.txt
@@ -24,8 +29,9 @@ use std::process::ExitCode;
 use std::thread::sleep;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use ebolb::cs2::catalog::{self, ModuleId};
+use ebolb::cs2::{Diagnostics, PatternReport, SpecEntry};
 use ebolb::build::CLIENT_MODULE;
-use ebolb::cs2::{imgui, Diagnostics, PatternReport};
 use ebolb::pattern::{MemSegment, Resolved};
 use ebolb::platform::{Module, Process, Segment};
 
@@ -54,15 +60,13 @@ impl Default for Args {
 }
 
 fn usage() -> String {
-    let imgui_module = imgui::MODULE;
     format!(
         "ebolb-dumper {} — dump CS2 offsets for the main crate\n\
          \n\
          Usage: ebolb-dumper [options]\n\
          \n\
          Without --pid the dumper waits for a process named 'cs2' to appear,\n\
-         then for '{CLIENT_MODULE}' (and '{imgui_module}' for the ImGui\n\
-         addresses) to be loaded.\n\
+         then for the modules in the signature catalog to be loaded.\n\
          \n\
          Options:\n\
          \x20 --pid <PID>       attach to a known process instead of waiting\n\
@@ -169,32 +173,32 @@ fn read_module(process: &Process, module: &Module) -> Result<Vec<(Segment, Vec<u
     Ok(buffers)
 }
 
-/// Resolves `Op::Get` pointers from the copied module image. None of the
-/// current signatures use it; `None` surfaces it as an error instead of
-/// silently reading the wrong address.
+/// Resolves `Op::Get` pointers from the copied module image.
 fn read_pointer(buffers: &[(Segment, Vec<u8>)], address: usize) -> Option<usize> {
     for (segment, bytes) in buffers {
         let Some(offset) = address.checked_sub(segment.start) else {
             continue;
         };
-        let end = offset.checked_add(std::mem::size_of::<usize>())?;
-        let value = bytes.get(offset..end)?;
+        let Some(end) = offset.checked_add(std::mem::size_of::<usize>()) else {
+            continue;
+        };
+        let Some(value) = bytes.get(offset..end) else {
+            continue;
+        };
         return Some(usize::from_le_bytes(value.try_into().ok()?));
     }
     None
 }
 
-/// ImGui addresses resolved from `libscenesystem.so`.
-struct ImguiDump {
+struct ModuleDump {
+    id: ModuleId,
     module: Module,
     diagnostics: Diagnostics,
 }
 
 struct Dump {
     pid: u32,
-    module: Module,
-    diagnostics: Diagnostics,
-    imgui: Option<ImguiDump>,
+    modules: Vec<ModuleDump>,
 }
 
 /// One attach/scan attempt. `Ok(None)` means the process exists but the client
@@ -202,70 +206,60 @@ struct Dump {
 fn try_dump(pid: u32) -> Result<Option<Dump>, String> {
     let process = Process::attach(pid)?;
 
-    let Some(module) = process.find_module(CLIENT_MODULE) else {
+    // The client module is the gate: everything else is optional and reported
+    // as "not loaded" when the game has not mapped it yet.
+    let Some(client) = process.find_module(CLIENT_MODULE) else {
         return Ok(None);
     };
 
-    let buffers = match read_module(&process, &module) {
-        Ok(buffers) => buffers,
-        Err(error) => {
-            eprintln!("note: {error}; retrying");
-            return Ok(None);
-        }
-    };
+    let mut modules = Vec::new();
+    for id in ModuleId::ALL {
+        let Some(module) = process.find_module(id.name()) else {
+            if id == ModuleId::Client {
+                return Ok(None);
+            }
+            eprintln!("note: {} is not loaded; skipping its signatures", id.name());
+            continue;
+        };
 
-    let segments: Vec<MemSegment<'_>> = buffers
-        .iter()
-        .map(|(segment, bytes)| MemSegment {
-            start: segment.start,
-            bytes,
-        })
-        .collect();
+        let buffers = match read_module(&process, &module) {
+            Ok(buffers) => buffers,
+            Err(error) => {
+                eprintln!("note: {error}; retrying");
+                return Ok(None);
+            }
+        };
 
-    let diagnostics = Diagnostics::collect(module.name(), module.base(), &segments, |address| {
-        read_pointer(&buffers, address)
-    });
-    let imgui = scan_imgui(&process);
+        let segments: Vec<MemSegment<'_>> = buffers
+            .iter()
+            .map(|(segment, bytes)| MemSegment {
+                start: segment.start,
+                bytes,
+            })
+            .collect();
+        let specs: Vec<SpecEntry> = catalog::entries_for(id)
+            .iter()
+            .map(|entry| entry.as_spec_entry())
+            .collect();
 
-    Ok(Some(Dump {
-        pid,
-        module,
-        diagnostics,
-        imgui,
-    }))
-}
+        let diagnostics =
+            Diagnostics::collect_with(module.name(), module.base(), &segments, &specs, |address| {
+                read_pointer(&buffers, address)
+            });
 
-/// Scans the Dear ImGui copy inside `libscenesystem.so`, when it is loaded.
-///
-/// Failure is not fatal: the main crate keeps constants for every ImGui
-/// address and only prefers the dumped values.
-fn scan_imgui(process: &Process) -> Option<ImguiDump> {
-    let module = process.find_module(imgui::MODULE)?;
-    let buffers = match read_module(process, &module) {
-        Ok(buffers) => buffers,
-        Err(error) => {
-            eprintln!("note: {error}; skipping the ImGui addresses");
-            return None;
-        }
-    };
+        modules.push(ModuleDump {
+            id,
+            module,
+            diagnostics,
+        });
+    }
 
-    let segments: Vec<MemSegment<'_>> = buffers
-        .iter()
-        .map(|(segment, bytes)| MemSegment {
-            start: segment.start,
-            bytes,
-        })
-        .collect();
+    if !modules.iter().any(|dump| dump.id == ModuleId::Client) {
+        let _ = client;
+        return Ok(None);
+    }
 
-    let diagnostics = Diagnostics::collect_with(
-        module.name(),
-        module.base(),
-        &segments,
-        imgui::SPECS,
-        |address| read_pointer(&buffers, address),
-    );
-
-    Some(ImguiDump { module, diagnostics })
+    Ok(Some(Dump { pid, modules }))
 }
 
 fn status(report: &PatternReport) -> String {
@@ -280,8 +274,18 @@ fn status(report: &PatternReport) -> String {
     }
 }
 
+/// Kind names used for modules that `build.rs` must not embed as client
+/// offsets. The client table keeps the historical `address`/`offset` names.
+fn module_kind_prefix(id: ModuleId) -> Option<&'static str> {
+    match id {
+        ModuleId::Client => None,
+        ModuleId::Scenesystem => Some("imgui"),
+        ModuleId::Panorama => Some("panorama"),
+        ModuleId::SchemaSystem => Some("schema"),
+    }
+}
+
 fn write_dump(path: &Path, dump: &Dump) -> std::io::Result<(usize, usize)> {
-    let base = dump.module.base();
     let dumped_at = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs())
@@ -295,110 +299,98 @@ fn write_dump(path: &Path, dump: &Dump) -> std::io::Result<(usize, usize)> {
         env!("CARGO_PKG_VERSION")
     );
     let _ = writeln!(output, "# process: cs2 (pid {})", dump.pid);
-    let _ = writeln!(output, "# module: {}", dump.module.name());
-    let _ = writeln!(output, "# module_base: {base:#x}");
+    let _ = writeln!(output, "# modules: {}", dump.modules.len());
     let _ = writeln!(output, "# dumped_at_unix: {dumped_at}");
     let _ = writeln!(output, "#");
     let _ = writeln!(
         output,
-        "# The main crate's build.rs embeds this file at compile time."
+        "# The main crate's build.rs embeds the client lines at compile time."
     );
     let _ = writeln!(output, "# Format: <name> <kind> <value>");
     let _ = writeln!(
         output,
-        "#   kind 'address' -> byte offset from the module base (RVA)"
+        "#   kind 'address'         -> byte offset from libclient.so base (RVA)"
     );
     let _ = writeln!(
         output,
-        "#   kind 'offset'  -> raw struct field offset"
+        "#   kind 'offset'          -> raw struct field offset in libclient.so"
+    );
+    let _ = writeln!(
+        output,
+        "#   kind 'imgui_address'   -> RVA from libscenesystem.so base"
+    );
+    let _ = writeln!(
+        output,
+        "#   kind 'panorama_*'      -> RVA/offset from libpanorama.so base"
+    );
+    let _ = writeln!(
+        output,
+        "#   kind 'schema_*'        -> RVA/offset from libschemasystem.so base"
     );
     let _ = writeln!(output, "#");
 
     let mut resolved = 0usize;
     let mut written = 0usize;
 
-    for report in &dump.diagnostics.reports {
-        let Some(value) = report.resolved else {
-            continue;
-        };
-        resolved += 1;
+    for module_dump in &dump.modules {
+        let base = module_dump.module.base();
+        let prefix = module_kind_prefix(module_dump.id);
 
-        let (kind, number) = match value {
-            Resolved::Address(address) => {
-                let Some(rva) = address.checked_sub(base) else {
-                    let _ = writeln!(
-                        output,
-                        "# skipped {:<24} address {address:#x} is below the module base",
-                        report.name
-                    );
-                    continue;
-                };
-                ("address", rva)
-            }
-            Resolved::Offset(offset) => ("offset", offset.max(0) as usize),
-        };
-
-        let _ = writeln!(output, "{:<24} {:<8} {number:#x}", report.name, kind);
-        written += 1;
-    }
-
-    if let Some(imgui) = &dump.imgui {
-        let imgui_base = imgui.module.base();
-        let _ = writeln!(output);
         let _ = writeln!(
             output,
-            "# ImGui addresses in {} (RVA from that module's base)",
-            imgui.module.name()
+            "# --- {} (base {base:#x}) ---",
+            module_dump.module.name()
         );
-        for report in &imgui.diagnostics.reports {
-            let Some(Resolved::Address(address)) = report.resolved else {
+
+        for report in &module_dump.diagnostics.reports {
+            let Some(value) = report.resolved else {
                 continue;
             };
-            let Some(rva) = address.checked_sub(imgui_base) else {
-                continue;
-            };
-            let _ = writeln!(
-                output,
-                "{:<24} {:<13} {rva:#x}",
-                report.name, "imgui_address"
-            );
             resolved += 1;
+
+            let (kind, number) = match value {
+                Resolved::Address(address) => {
+                    if !module_dump.module.contains(address) {
+                        let _ = writeln!(
+                            output,
+                            "# note {:<27} runtime pointer {address:#x} (not an image RVA; resolved live)",
+                            report.name
+                        );
+                        continue;
+                    }
+                    let rva = address - base;
+                    let kind = match prefix {
+                        None => "address".to_owned(),
+                        Some(prefix) => format!("{prefix}_address"),
+                    };
+                    (kind, rva)
+                }
+                Resolved::Offset(offset) => {
+                    let kind = match prefix {
+                        None => "offset".to_owned(),
+                        Some(prefix) => format!("{prefix}_offset"),
+                    };
+                    (kind, offset.max(0) as usize)
+                }
+            };
+
+            let _ = writeln!(output, "{:<28} {:<16} {number:#x}", report.name, kind);
             written += 1;
         }
-    }
 
-    let _ = writeln!(output);
-    let _ = writeln!(output, "# Signature report");
-    for report in &dump.diagnostics.reports {
-        let result = match report.resolved {
-            Some(Resolved::Address(address)) => format!("{address:#x}"),
-            Some(Resolved::Offset(offset)) => format!("+{offset:#x}"),
-            None => "-".to_owned(),
-        };
-        let _ = writeln!(
-            output,
-            "# {:<24} {:>3} match(es)  {:<18} {}",
-            report.name,
-            report.matches,
-            result,
-            status(report)
-        );
-    }
-
-    let _ = writeln!(output);
-    let _ = writeln!(output, "# Pattern bytes");
-    for report in &dump.diagnostics.reports {
-        let _ = writeln!(output, "# {:<24} {}", report.name, report.text);
-    }
-
-    if let Some(imgui) = &dump.imgui {
         let _ = writeln!(output);
+    }
+
+    let _ = writeln!(output, "# Signature report (all modules)");
+    for module_dump in &dump.modules {
         let _ = writeln!(
             output,
-            "# ImGui signature report ({})",
-            imgui.module.name()
+            "# [{}] {}/{} resolved",
+            module_dump.module.name(),
+            module_dump.diagnostics.resolved_count(),
+            module_dump.diagnostics.reports.len()
         );
-        for report in &imgui.diagnostics.reports {
+        for report in &module_dump.diagnostics.reports {
             let result = match report.resolved {
                 Some(Resolved::Address(address)) => format!("{address:#x}"),
                 Some(Resolved::Offset(offset)) => format!("+{offset:#x}"),
@@ -406,18 +398,35 @@ fn write_dump(path: &Path, dump: &Dump) -> std::io::Result<(usize, usize)> {
             };
             let _ = writeln!(
                 output,
-                "# {:<24} {:>3} match(es)  {:<18} {}",
+                "# {:<28} {:>3} match(es)  {:<18} {}",
                 report.name,
                 report.matches,
                 result,
                 status(report)
             );
         }
-        let _ = writeln!(output);
-        let _ = writeln!(output, "# ImGui pattern bytes");
-        for report in &imgui.diagnostics.reports {
-            let _ = writeln!(output, "# {:<24} {}", report.name, report.text);
+    }
+
+    let _ = writeln!(output);
+    let _ = writeln!(output, "# Pattern bytes");
+    for module_dump in &dump.modules {
+        let _ = writeln!(output, "# [{}]", module_dump.module.name());
+        for report in &module_dump.diagnostics.reports {
+            let _ = writeln!(output, "# {:<28} {}", report.name, report.text);
         }
+    }
+
+    let _ = writeln!(output);
+    let _ = writeln!(
+        output,
+        "# Schema/layout fallbacks (not read from the process; update by hand if the live schema moved)"
+    );
+    for offset in catalog::fallback_offsets() {
+        let _ = writeln!(
+            output,
+            "# fallback {:<10} {:<44} {:#x}",
+            offset.group, offset.name, offset.value
+        );
     }
 
     if let Some(parent) = path.parent() {
@@ -477,49 +486,46 @@ fn main() -> ExitCode {
             Ok(Some(dump)) => {
                 // At least one required lookup may still be missing while the
                 // game is loading into a map; report it but write the dump so
-                // partial runs are visible. The build only uses complete dumps.
-                let missing = dump.diagnostics.missing();
+                // partial runs are visible.
                 match write_dump(&args.output, &dump) {
                     Ok((written, resolved)) => {
                         println!(
                             "dumped {written}/{resolved} offset(s) from {} (pid {}) -> {}",
-                            dump.module.name(),
+                            dump.modules
+                                .iter()
+                                .map(|module| module.module.name())
+                                .collect::<Vec<_>>()
+                                .join(", "),
                             dump.pid,
                             args.output.display()
                         );
-                        if !missing.is_empty() {
-                            eprintln!("warning: unresolved patterns: {}", missing.join(", "));
-                        }
-                        for name in dump.diagnostics.duplicates() {
-                            eprintln!("warning: ambiguous pattern '{name}' matched more than once");
-                        }
-                        match &dump.imgui {
-                            Some(imgui) => {
-                                let missing = imgui.diagnostics.missing();
-                                if !missing.is_empty() {
-                                    eprintln!(
-                                        "warning: unresolved ImGui patterns: {}",
-                                        missing.join(", ")
-                                    );
-                                }
-                                for name in imgui.diagnostics.duplicates() {
-                                    eprintln!(
-                                        "warning: ambiguous ImGui pattern '{name}' matched more than once"
-                                    );
-                                }
+                        for module_dump in &dump.modules {
+                            let missing = module_dump.diagnostics.missing();
+                            if !missing.is_empty() {
+                                eprintln!(
+                                    "warning: {} unresolved patterns: {}",
+                                    module_dump.module.name(),
+                                    missing.join(", ")
+                                );
                             }
-                            None => eprintln!(
-                                "note: {} not loaded; ImGui addresses skipped",
-                                imgui::MODULE
-                            ),
+                            for name in module_dump.diagnostics.duplicates() {
+                                eprintln!(
+                                    "warning: {} ambiguous pattern '{name}' matched more than once",
+                                    module_dump.module.name()
+                                );
+                            }
                         }
+
+                        for id in ModuleId::ALL {
+                            if !dump.modules.iter().any(|module| module.id == id) {
+                                eprintln!("note: {} not loaded; its signatures were skipped", id.name());
+                            }
+                        }
+
                         return ExitCode::SUCCESS;
                     }
                     Err(error) => {
-                        eprintln!(
-                            "error: cannot write {}: {error}",
-                            args.output.display()
-                        );
+                        eprintln!("error: cannot write {}: {error}", args.output.display());
                         return ExitCode::from(1);
                     }
                 }
@@ -540,5 +546,33 @@ fn main() -> ExitCode {
                 return ExitCode::from(1);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::read_pointer;
+    use ebolb::platform::Segment;
+
+    #[test]
+    fn reads_a_pointer_from_a_later_segment() {
+        let first = Segment {
+            start: 0x1000,
+            end: 0x2000,
+            writable: false,
+            file_backed: true,
+        };
+        let second = Segment {
+            start: 0x2000,
+            end: 0x3000,
+            writable: true,
+            file_backed: false,
+        };
+        let mut second_bytes = vec![0u8; second.len()];
+        second_bytes[0x18..0x20].copy_from_slice(&0xdead_beefu64.to_le_bytes());
+        let buffers = vec![(first, vec![0u8; first.len()]), (second, second_bytes)];
+
+        assert_eq!(read_pointer(&buffers, 0x2018), Some(0xdead_beef));
+        assert_eq!(read_pointer(&buffers, 0x4018), None);
     }
 }

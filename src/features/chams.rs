@@ -190,6 +190,7 @@ mod tests {
             bomb: None,
             carried_c4: None,
             view_matrix: None,
+            ..Default::default()
         }
     }
 

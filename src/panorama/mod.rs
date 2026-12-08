@@ -8,7 +8,7 @@
 pub(crate) mod hud;
 mod menu;
 mod native;
-mod patterns;
+pub(crate) mod patterns;
 
 pub use patterns::PanoramaOffsets;
 

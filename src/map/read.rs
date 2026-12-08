@@ -22,7 +22,7 @@ const MAX_NODES: i32 = 0x100000;
 const BODY_STRIDE: usize = 88;
 
 /// `vphys_world` global: `lea r14, [rip+disp]; mov rdi, [r14]` (scan_ptr).
-const VPHYS_WORLD: PatternSpec = PatternSpec::new("4C 8D 35 ? ? ? ? 49 8B 3E E8 ? ? ? ? 48 89 C2")
+pub const VPHYS_WORLD: PatternSpec = PatternSpec::new("4C 8D 35 ? ? ? ? 49 8B 3E E8 ? ? ? ? 48 89 C2")
     .add(3)
     .abs(4)
     .get();

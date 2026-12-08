@@ -364,6 +364,62 @@ impl Bvh {
         self.nodes.len() - 1
     }
 
+    /// Nearest triangle hit by a ray, with the unit surface normal.
+    ///
+    /// `direction` is normalized by the caller; `max_t` is the maximum ray
+    /// distance. Used by grenade prediction, which needs the exact bounce
+    /// point and plane normal rather than the boolean visibility test.
+    pub fn ray_cast(&self, origin: Vec3, direction: Vec3, max_t: f32) -> Option<(f32, Vec3)> {
+        if !max_t.is_finite() || max_t <= 0.0 {
+            return None;
+        }
+        let root = self.root?;
+        let mut best: Option<(f32, Vec3)> = None;
+        self.nearest_hit(root, origin, direction, max_t, &mut best);
+        best
+    }
+
+    fn nearest_hit(
+        &self,
+        node_idx: usize,
+        origin: Vec3,
+        direction: Vec3,
+        max_t: f32,
+        best: &mut Option<(f32, Vec3)>,
+    ) {
+        let limit = best.map_or(max_t, |(distance, _)| distance.min(max_t));
+        let node = &self.nodes[node_idx];
+        if !node.aabb().ray_intersect(origin, direction, limit) {
+            return;
+        }
+        match node {
+            BvhNode::Leaf { primitives, .. } => {
+                for &index in primitives {
+                    let triangle = &self.triangles[index];
+                    let Some((distance, _, _)) = triangle.ray_intersect(origin, direction) else {
+                        continue;
+                    };
+                    if distance > limit {
+                        continue;
+                    }
+                    let normal = (triangle.v1 - triangle.v0)
+                        .cross(triangle.v2 - triangle.v0)
+                        .normalize_or_zero();
+                    if normal == Vec3::ZERO {
+                        continue;
+                    }
+                    if best.is_none_or(|(current, _)| distance < current) {
+                        *best = Some((distance, normal));
+                    }
+                }
+            }
+            BvhNode::Branch { left, right, .. } => {
+                self.nearest_hit(*left, origin, direction, max_t, best);
+                self.nearest_hit(*right, origin, direction, max_t, best);
+            }
+        }
+    }
+
     pub fn has_line_of_sight(&self, start: Vec3, end: Vec3) -> bool {
         let ray = end - start;
         let distance = ray.length();

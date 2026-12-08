@@ -1,23 +1,29 @@
 //! Prints a signature report for a running CS2 process.
 //!
-//! The tool attaches read-only to the game, scans the client module for every
-//! signature in [`ebolb::cs2::SPECS`], counts occurrences and resolves the
-//! result exactly like the injected runtime does. Use it after a game update
-//! to see which patterns broke or became ambiguous.
+//! The tool attaches read-only to the game, scans the requested module for
+//! every signature in [`ebolb::cs2::SPECS`], counts occurrences and resolves
+//! the result exactly like the injected runtime does. Use `--all` after a game
+//! update to scan every module in [`ebolb::cs2::catalog`] at once (client,
+//! scenesystem, panorama, schemasystem), and `--list` to print the complete
+//! signature catalog and fallback offsets without attaching to the game.
 //!
 //! ```text
 //! ebolb-diag --pid 12345
+//! ebolb-diag --pid 12345 --all
+//! ebolb-diag --pid 12345 --all --json
 //! ebolb-diag --pid 12345 --module libclient.so --json
 //! ebolb-diag --self --module libc.so.6
+//! ebolb-diag --list
 //! ```
 //!
-//! Exit codes: `0` all signatures resolved, `2` at least one missing,
-//! `1` usage or I/O error.
+//! Exit codes: `0` all signatures resolved, `2` at least one required
+//! signature missing, `1` usage or I/O error.
 
 use std::process::ExitCode;
 
-use ebolb::cs2::Diagnostics;
-use ebolb::pattern::MemSegment;
+use ebolb::cs2::catalog::{self, ModuleId};
+use ebolb::cs2::{Diagnostics, SpecEntry};
+use ebolb::pattern::{MemSegment, Op};
 use ebolb::platform::{Module, Process, Segment};
 
 struct Args {
@@ -26,6 +32,8 @@ struct Args {
     module: String,
     json: bool,
     cvars: bool,
+    all: bool,
+    list: bool,
 }
 
 impl Default for Args {
@@ -36,6 +44,8 @@ impl Default for Args {
             module: ebolb::build::CLIENT_MODULE.to_owned(),
             json: false,
             cvars: false,
+            all: false,
+            list: false,
         }
     }
 }
@@ -45,13 +55,17 @@ fn usage() -> String {
         "ebolb-diag — signature report for a running game process\n\
          \n\
          Usage: ebolb-diag --pid <PID> [--module <NAME>] [--json]\n\
+         \x20      ebolb-diag --pid <PID> --all [--json]\n\
          \x20      ebolb-diag --pid <PID> --cvars\n\
          \x20      ebolb-diag --self [--module <NAME>] [--json]\n\
+         \x20      ebolb-diag --list\n\
          \n\
          Options:\n\
          \x20 --pid <PID>      process id to inspect (read-only)\n\
          \x20 --self          inspect this process (smoke test / debugging)\n\
          \x20 --module <NAME> module file name (default: {})\n\
+         \x20 --all           scan every module in the signature catalog\n\
+         \x20 --list          print the signature catalog and fallback offsets\n\
          \x20 --cvars         resolve the night-mode light cvars (read-only)\n\
          \x20 --json          machine-readable output\n\
          \x20 -h, --help      show this help\n\
@@ -85,13 +99,15 @@ fn parse_args() -> Result<Option<Args>, String> {
             }
             "--json" => args.json = true,
             "--cvars" => args.cvars = true,
+            "--all" => args.all = true,
+            "--list" => args.list = true,
             "-h" | "--help" => return Ok(None),
             other => return Err(format!("unknown argument '{other}'")),
         }
     }
 
-    if args.pid.is_none() && !args.self_process {
-        return Err("specify --pid <PID> or --self".to_owned());
+    if !args.list && args.pid.is_none() && !args.self_process {
+        return Err("specify --pid <PID>, --self or --list".to_owned());
     }
 
     Ok(Some(args))
@@ -116,16 +132,21 @@ fn read_module(process: &Process, module: &Module) -> Result<Vec<(Segment, Vec<u
     Ok(buffers)
 }
 
-/// Resolves `Op::Get` pointers from the module image itself. None of the
-/// current signatures needs this; returning `None` surfaces it as an error
-/// instead of silently reading the wrong address.
+/// Resolves `Op::Get` pointers from the module image itself, so globals held in
+/// a later segment (e.g. `vphys_world`, `SchemaSystem`) are found even when an
+/// earlier segment starts below the address. A result outside every segment is
+/// `None`.
 fn read_pointer(buffers: &[(Segment, Vec<u8>)], address: usize) -> Option<usize> {
     for (segment, bytes) in buffers {
         let Some(offset) = address.checked_sub(segment.start) else {
             continue;
         };
-        let end = offset.checked_add(std::mem::size_of::<usize>())?;
-        let value = bytes.get(offset..end)?;
+        let Some(end) = offset.checked_add(std::mem::size_of::<usize>()) else {
+            continue;
+        };
+        let Some(value) = bytes.get(offset..end) else {
+            continue;
+        };
         return Some(usize::from_le_bytes(value.try_into().ok()?));
     }
     None
@@ -544,6 +565,125 @@ fn report_cvars(process: &Process) -> ExitCode {
     }
 }
 
+fn op_name(op: Op) -> &'static str {
+    match op {
+        Op::None => "address",
+        Op::Read => "offset",
+        Op::ReadI8 => "offset_i8",
+        Op::Abs(_) => "abs",
+        Op::Get => "ptr",
+        Op::AbsGet(_) => "abs_ptr",
+    }
+}
+
+/// Prints every signature and the hardcoded fallback offsets, without
+/// attaching to the game. This is the inventory used to plan a game-update
+/// pass.
+fn print_catalog() {
+    let entries = catalog::entries();
+    println!("signature catalog ({} entries)", entries.len());
+    println!(
+        "{:<20} {:<28} {:<9} {}",
+        "module", "name", "op", "pattern"
+    );
+    for module in ModuleId::ALL {
+        for entry in entries.iter().filter(|entry| entry.module == module) {
+            println!(
+                "{:<20} {:<28} {:<9} {}",
+                module.name(),
+                entry.name,
+                op_name(entry.spec.op),
+                entry.spec.text
+            );
+        }
+    }
+
+    let offsets = catalog::fallback_offsets();
+    println!();
+    println!("fallback offsets ({} entries)", offsets.len());
+    println!("{:<10} {:<44} {}", "group", "name", "value");
+    for offset in offsets {
+        println!(
+            "{:<10} {:<44} {:#x}",
+            offset.group, offset.name, offset.value
+        );
+    }
+}
+
+/// Scans every module in the catalog and reports missing/ambiguous patterns.
+fn report_all(process: &Process, json: bool) -> ExitCode {
+    let mut json_reports = Vec::new();
+    let mut missing_required = Vec::new();
+
+    for module_id in ModuleId::ALL {
+        let Some(module) = process.find_module(module_id.name()) else {
+            if json {
+                continue;
+            }
+            println!("\n{}: not loaded", module_id.name());
+            continue;
+        };
+
+        let buffers = match read_module(process, &module) {
+            Ok(buffers) => buffers,
+            Err(error) => {
+                eprintln!("error: {error}");
+                return ExitCode::from(1);
+            }
+        };
+        let segments: Vec<MemSegment<'_>> = buffers
+            .iter()
+            .map(|(segment, bytes)| MemSegment {
+                start: segment.start,
+                bytes,
+            })
+            .collect();
+
+        let entries = catalog::entries_for(module_id);
+        let specs: Vec<SpecEntry> = entries.iter().map(|entry| entry.as_spec_entry()).collect();
+        let diagnostics =
+            Diagnostics::collect_with(module.name(), module.base(), &segments, &specs, |address| {
+                read_pointer(&buffers, address)
+            });
+
+        for (entry, report) in entries.iter().zip(&diagnostics.reports) {
+            if entry.required && report.resolved.is_none() {
+                missing_required.push(format!("{}:{}", module_id.name(), entry.name));
+            }
+        }
+
+        if json {
+            json_reports.push(diagnostics.json());
+        } else {
+            println!();
+            println!("{} ({})", module.name(), module.path().display());
+            print!("{}", diagnostics.table());
+            let missing = diagnostics.missing();
+            if !missing.is_empty() {
+                println!("\nmissing: {}", missing.join(", "));
+            }
+            let duplicates = diagnostics.duplicates();
+            if !duplicates.is_empty() {
+                println!("ambiguous (multiple matches): {}", duplicates.join(", "));
+            }
+        }
+    }
+
+    if json {
+        println!("[{}]", json_reports.join(","));
+    }
+
+    if missing_required.is_empty() {
+        ExitCode::SUCCESS
+    } else {
+        eprintln!(
+            "\nrequired signatures missing: {}",
+            missing_required.join(", ")
+        );
+        ExitCode::from(2)
+    }
+}
+
 fn main() -> ExitCode {
     let args = match parse_args() {
         Ok(Some(args)) => args,
@@ -556,6 +696,11 @@ fn main() -> ExitCode {
             return ExitCode::from(1);
         }
     };
+
+    if args.list {
+        print_catalog();
+        return ExitCode::SUCCESS;
+    }
 
     let process = if args.self_process {
         match Process::current() {
@@ -577,6 +722,10 @@ fn main() -> ExitCode {
 
     if args.cvars {
         return report_cvars(&process);
+    }
+
+    if args.all {
+        return report_all(&process, args.json);
     }
 
     let Some(module) = process.find_module(&args.module) else {
@@ -635,6 +784,7 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::{find_bytes, VALUE_OFFSET};
+    use ebolb::platform::Segment;
 
     #[test]
     fn finds_needles_and_ignores_partial_matches() {
@@ -643,6 +793,28 @@ mod tests {
         assert_eq!(find_bytes(b"abcab", b"abcabc"), None);
         assert_eq!(find_bytes(b"aaaa", b"ab"), None);
         assert_eq!(find_bytes(b"", b"a"), None);
+    }
+
+    #[test]
+    fn reads_a_pointer_from_a_later_segment() {
+        let first = Segment {
+            start: 0x1000,
+            end: 0x2000,
+            writable: false,
+            file_backed: true,
+        };
+        let second = Segment {
+            start: 0x2000,
+            end: 0x3000,
+            writable: true,
+            file_backed: false,
+        };
+        let mut second_bytes = vec![0u8; second.len()];
+        second_bytes[0x18..0x20].copy_from_slice(&0xdead_beefu64.to_le_bytes());
+        let buffers = vec![(first, vec![0u8; first.len()]), (second, second_bytes)];
+
+        assert_eq!(super::read_pointer(&buffers, 0x2018), Some(0xdead_beef));
+        assert_eq!(super::read_pointer(&buffers, 0x4018), None);
     }
 
     #[test]

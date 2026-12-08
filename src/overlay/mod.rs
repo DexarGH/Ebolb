@@ -7,6 +7,7 @@
 //! runtime keeps owning persistence and the feature tick.
 
 mod esp;
+mod grenade;
 mod i18n;
 mod input;
 mod menu;
@@ -250,6 +251,7 @@ fn draw(ctx: &egui::Context) {
         hao_egui_overlay::set_scale(state.config.ui_scale);
 
         esp::draw(ctx, &state.frame, &state.config);
+        grenade::draw(ctx, &state.frame, &state.config);
 
         let dt = ctx.input(|input| input.stable_dt).clamp(0.0, 0.05);
         let target = if state.menu_open { 1.0 } else { 0.0 };

@@ -94,6 +94,45 @@ const MEM_ALLOC_OFFSET: PatternSpec =
     PatternSpec::new("04 00 00 00 49 8B 3C 24 48 8B 07 FF 50 ?").add(13).read_i8();
 const ON_DELETE_PANEL: PatternSpec =
     PatternSpec::new("48 85 F6 0F 84 ? ? ? ? 55 48 89 E5 41 56 41 55 41 54 49 89 FC");
+
+/// Signatures resolved in `libclient.so`.
+pub const CLIENT_SPECS: &[(&str, PatternSpec)] = &[
+    ("ui_engine_pointer", UI_ENGINE_POINTER),
+    ("main_menu_panel_pointer", MAIN_MENU_PANEL_POINTER),
+    ("hud_panel_pointer", HUD_PANEL_POINTER),
+    ("get_attribute_string", GET_ATTRIBUTE_STRING),
+    ("set_attribute_string", SET_ATTRIBUTE_STRING),
+    ("panel_constructor", PANEL_CONSTRUCTOR),
+    ("set_visible", SET_VISIBLE),
+    ("set_parent", SET_PARENT),
+    ("set_label_text", SET_LABEL_TEXT),
+    ("label_constructor", LABEL_CONSTRUCTOR),
+    ("label_size", LABEL_SIZE),
+    ("set_image", SET_IMAGE),
+    ("image_constructor", IMAGE_CONSTRUCTOR),
+    ("image_size", IMAGE_SIZE),
+    ("image_properties", IMAGE_PROPERTIES),
+    ("mem_alloc_offset", MEM_ALLOC_OFFSET),
+];
+
+/// Signatures resolved in `libpanorama.so`.
+pub const PANORAMA_SPECS: &[(&str, PatternSpec)] = &[
+    ("run_script", RUN_SCRIPT),
+    ("make_symbol", MAKE_SYMBOL),
+    ("panel_flags", PANEL_FLAGS),
+    ("child_panels_vector", CHILD_PANELS_VECTOR),
+    ("panel_style", PANEL_STYLE),
+    ("parent_window", PARENT_WINDOW),
+    ("panel_id", PANEL_ID),
+    ("panel_handle", PANEL_HANDLE),
+    ("set_style_property", SET_STYLE_PROPERTY),
+    ("style_symbols", STYLE_SYMBOLS),
+    ("style_symbol_constructor", STYLE_SYMBOL_CONSTRUCTOR),
+    ("get_panel_from_handle", GET_PANEL_FROM_HANDLE),
+    ("ui_scale_factor", UI_SCALE_FACTOR),
+    ("on_delete_panel", ON_DELETE_PANEL),
+];
+
 /// Style-property indices. The order matches [`STYLE_TYPE_NAMES`].
 pub const STYLE_WIDTH: usize = 0;
 pub const STYLE_HEIGHT: usize = 1;

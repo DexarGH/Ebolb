@@ -49,10 +49,10 @@ static LIVE_THREADS: AtomicUsize = AtomicUsize::new(0);
 /// Number of `on_game_frame` calls currently on the stack.
 static IN_HOOK: AtomicUsize = AtomicUsize::new(0);
 
-struct LiveThread;
+pub(crate) struct LiveThread;
 
 impl LiveThread {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         LIVE_THREADS.fetch_add(1, Ordering::SeqCst);
         Self
     }
@@ -175,6 +175,9 @@ impl Shared {
                         self.loaded_mesh_path.clear();
                         self.mesh_retry_at = now;
                     }
+                    // Server convars are registered when the map loads, which
+                    // can be later than the first startup attempt.
+                    crate::cs2::cvar::retry_grenade_camera();
                     self.map_name = map;
                 }
             }
@@ -210,6 +213,21 @@ impl Shared {
                     }
                     self.loaded_mesh_path = configured_path;
                 }
+                // The live physics world can be unavailable (new game build,
+                // signature drift) and the configured mesh may be missing.
+                // Retry the map file fallback as well, otherwise grenade
+                // prediction has no walls at all.
+                if self.collision_bvh.is_none() {
+                    if let Some(mesh) = crate::map::autodetect::auto_load_mesh() {
+                        logging::info(format!(
+                            "auto-loaded collision mesh fallback: {} triangles",
+                            mesh.len()
+                        ));
+                        self.collision_bvh =
+                            Some(Arc::new(crate::parser::bvh::Bvh::from_mesh(&mesh)));
+                        self.loaded_mesh_path = "<auto>".to_string();
+                    }
+                }
             }
         }
 
@@ -221,7 +239,7 @@ impl Shared {
             game_thread,
             collision_bvh,
         };
-        let snapshot = unsafe { game.snapshot() };
+        let snapshot = unsafe { game.snapshot(settings.grenade_predict_enabled) };
 
         self.frame.clear();
         for feature in &mut self.features {
@@ -1238,6 +1256,7 @@ fn run() {
     }
 
     logging::info(format!("offsets ready: {}", offsets.summary()));
+    crate::cs2::cvar::enable_grenade_camera();
 
     let scenesystem_ready = wait_for_module("libscenesystem.so", Duration::from_secs(20)).is_some();
     let materialsystem_ready =

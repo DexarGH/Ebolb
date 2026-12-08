@@ -95,7 +95,10 @@ cargo build --release
 | Command | Description |
 |---------|-------------|
 | `./inject.sh` | Найти `cs2` через `pidof` и `dlopen` библиотеку |
-| `./target/release/ebolb-diag --pid <pid>` | Отчёт по 23 сигнатурам чужого процесса |
+| `./target/release/ebolb-diag --pid <pid>` | Отчёт по всем клиентским сигнатурам чужого процесса |
+| `./target/release/ebolb-diag --pid <pid> --all` | Скан всех модулей каталога (client, scenesystem, panorama, schemasystem) |
+| `./target/release/ebolb-diag --pid <pid> --all --json` | То же, но JSON для скриптов |
+| `./target/release/ebolb-diag --list` | Полный каталог сигнатур и fallback-оффсетов без подключения к игре |
 | `./target/release/ebolb-diag --pid <pid> --json` | То же, но JSON для скриптов |
 | `EBOLB_DIAG=1 ./target/release/ebolb-diag --self --module libc.so.6` | Smoke-test механизма чтения |
 
@@ -105,7 +108,7 @@ cargo build --release
 
 ## Offsets Dumper
 
-`dumper/` — отдельный крейт: ждёт `cs2`, прогоняет все сигнатуры и пишет `dumper/offsets.txt` (RVA-адреса).
+`dumper/` — отдельный крейт: ждёт `cs2`, прогоняет все сигнатуры из `cs2::catalog` по всем загруженным модулям и пишет `dumper/offsets.txt` (RVA-адреса и отчёт по сигнатурам каждого модуля).
 
 ```bash
 cd dumper
