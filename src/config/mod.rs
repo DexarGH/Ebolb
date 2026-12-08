@@ -720,6 +720,38 @@ impl TriggerbotHeadMode {
     }
 }
 
+/// What the triggerbot does in the gap between two shots.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TriggerbotAfterShotMode {
+    /// No extra wait: fire again as soon as the shot/reaction delay allows.
+    #[default]
+    Off,
+    /// Block firing for a fixed delay after every shot.
+    Constant,
+    /// Block firing until the recoil from the previous shot has settled, so
+    /// high-recoil pistols are not sprayed while the punch still kicks.
+    Smart,
+}
+
+impl TriggerbotAfterShotMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Constant => "constant",
+            Self::Smart => "smart",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "off" | "no" | "false" | "0" | "disabled" | "spam" => Some(Self::Off),
+            "constant" | "fixed" | "delay" | "static" => Some(Self::Constant),
+            "smart" | "auto" | "recoil" | "reset" => Some(Self::Smart),
+            _ => None,
+        }
+    }
+}
+
 /// Internal triggerbot ported from deadlocked. Instead of pressing an evdev
 /// mouse button it asks the `CreateMove` hook to set `IN_ATTACK` on the current
 /// `CUserCmd`.
@@ -742,6 +774,11 @@ pub struct TriggerbotSettings {
     pub delay_max_ms: u64,
     /// How long `IN_ATTACK` stays down, in milliseconds.
     pub shot_duration_ms: u64,
+    /// Extra wait applied after each shot before the next one may start.
+    pub after_shot_mode: TriggerbotAfterShotMode,
+    /// Fixed after-shot delay used by [`TriggerbotAfterShotMode::Constant`],
+    /// in milliseconds.
+    pub after_shot_delay_ms: u64,
 }
 
 impl Default for TriggerbotSettings {
@@ -760,6 +797,8 @@ impl Default for TriggerbotSettings {
             delay_min_ms: 100,
             delay_max_ms: 200,
             shot_duration_ms: 200,
+            after_shot_mode: TriggerbotAfterShotMode::Off,
+            after_shot_delay_ms: 250,
         }
     }
 }
@@ -796,6 +835,16 @@ impl TriggerbotSettings {
             output,
             "triggerbot.shot_duration_ms = {}",
             self.shot_duration_ms
+        );
+        let _ = writeln!(
+            output,
+            "triggerbot.after_shot_mode = {}",
+            self.after_shot_mode.as_str()
+        );
+        let _ = writeln!(
+            output,
+            "triggerbot.after_shot_delay_ms = {}",
+            self.after_shot_delay_ms
         );
     }
 
@@ -847,6 +896,16 @@ impl TriggerbotSettings {
             "shot_duration_ms" => {
                 if let Ok(duration) = value.trim().parse::<u64>() {
                     self.shot_duration_ms = duration.min(5_000);
+                }
+            }
+            "after_shot_mode" => {
+                if let Some(mode) = TriggerbotAfterShotMode::parse(value) {
+                    self.after_shot_mode = mode;
+                }
+            }
+            "after_shot_delay_ms" => {
+                if let Ok(duration) = value.trim().parse::<u64>() {
+                    self.after_shot_delay_ms = duration.min(5_000);
                 }
             }
             _ => return false,
@@ -1751,6 +1810,37 @@ mod tests {
         let (config, unknown) = Config::parse("triggerbot.head_only = yes\n");
         assert!(unknown.is_empty());
         assert_eq!(config.triggerbot.head_mode, TriggerbotHeadMode::On);
+    }
+
+    #[test]
+    fn triggerbot_after_shot_mode_roundtrip() {
+        for mode in [
+            TriggerbotAfterShotMode::Off,
+            TriggerbotAfterShotMode::Constant,
+            TriggerbotAfterShotMode::Smart,
+        ] {
+            assert_eq!(TriggerbotAfterShotMode::parse(mode.as_str()), Some(mode));
+        }
+        assert_eq!(
+            TriggerbotAfterShotMode::parse("spam"),
+            Some(TriggerbotAfterShotMode::Off)
+        );
+        assert_eq!(
+            TriggerbotAfterShotMode::parse("recoil"),
+            Some(TriggerbotAfterShotMode::Smart)
+        );
+        assert_eq!(TriggerbotAfterShotMode::parse("bogus"), None);
+
+        let (config, unknown) = Config::parse(
+            "triggerbot.after_shot_mode = constant\n\
+             triggerbot.after_shot_delay_ms = 400\n",
+        );
+        assert!(unknown.is_empty());
+        assert_eq!(
+            config.triggerbot.after_shot_mode,
+            TriggerbotAfterShotMode::Constant
+        );
+        assert_eq!(config.triggerbot.after_shot_delay_ms, 400);
     }
 
     #[test]

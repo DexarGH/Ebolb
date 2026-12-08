@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::build::CLIENT_MODULE;
-use crate::config::{TriggerbotHeadMode, TriggerbotSettings};
+use crate::config::{TriggerbotAfterShotMode, TriggerbotHeadMode, TriggerbotSettings};
 use crate::cs2::input::InputOffsets;
 use crate::cs2::{patterns, schema::AimOffsets};
 use crate::features::aimbot::angles_to_fov;
@@ -42,10 +42,32 @@ const MICRO_ADJUST_FOV: f32 = 3.0;
 /// Angular window, in degrees, in which the head counts as realistically
 /// reachable for the `smart` mode. Beyond it the body is accepted instead.
 const SMART_HEAD_WINDOW: f32 = 1.5;
+/// Punch magnitude, in degrees, at or below which the recoil is considered to
+/// have settled for the `smart` after-shot mode.
+const RECOIL_RESET_EPSILON: f32 = 0.02;
+/// Safety cap so `smart` never blocks forever when the punch read is stale or
+/// the weapon exposes no recoil at all.
+const RECOIL_RESET_TIMEOUT: Duration = Duration::from_millis(1_000);
 
 type CreateMove = unsafe extern "C" fn(*mut c_void, i32, bool) -> bool;
 type GetCurrentSequence = unsafe extern "C" fn(usize) -> i32;
 type GetCUserCmd = unsafe extern "C" fn(usize, i32) -> usize;
+
+/// Gate that blocks the next shot after a fired one. Kept separate from the
+/// per-shot fields so losing the target (which calls `reset_shot`) does not
+/// restart the recoil recovery from scratch.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum AfterShotGate {
+    /// No wait: the next shot may start immediately.
+    #[default]
+    Ready,
+    /// `constant` mode: blocked until this instant.
+    Until(Instant),
+    /// `smart` mode: blocked until the recoil punch settles. `seen` becomes
+    /// true once the punch is observed rising, so a stale zero read right after
+    /// the shot does not immediately unblock firing. `fired_at` bounds the wait.
+    Recoil { fired_at: Instant, seen: bool },
+}
 
 static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 /// Vtable slot that `install` patched, kept so `uninstall` can restore it.
@@ -79,6 +101,8 @@ pub struct TriggerbotState {
     /// visibility onset as its delay origin. Later shots fall back to a fresh
     /// delay so a visible target is not sprayed continuously.
     reaction_delay_consumed: bool,
+    /// After-shot gate (see [`AfterShotGate`]).
+    after_shot: AfterShotGate,
 }
 
 impl Default for TriggerbotState {
@@ -92,6 +116,7 @@ impl Default for TriggerbotState {
             visible_target: None,
             visible_since: None,
             reaction_delay_consumed: false,
+            after_shot: AfterShotGate::Ready,
         }
     }
 }
@@ -100,6 +125,7 @@ impl TriggerbotState {
     pub fn reset(&mut self) {
         self.reset_shot();
         self.clear_visibility();
+        self.after_shot = AfterShotGate::Ready;
     }
 
     /// Clears the firing state but keeps the visibility tracking, so the delay
@@ -125,6 +151,66 @@ impl TriggerbotState {
     /// True while the hook should keep `IN_ATTACK` down.
     pub fn is_firing(&self) -> bool {
         self.mouse_down
+    }
+
+    /// Arms the after-shot gate when a shot is fired. `fired_at` is when
+    /// `IN_ATTACK` went down and `shot_end` is when it will be released.
+    fn begin_after_shot(
+        &mut self,
+        settings: &TriggerbotSettings,
+        fired_at: Instant,
+        shot_end: Instant,
+    ) {
+        self.after_shot = match settings.after_shot_mode {
+            TriggerbotAfterShotMode::Off => AfterShotGate::Ready,
+            TriggerbotAfterShotMode::Constant => {
+                AfterShotGate::Until(shot_end + Duration::from_millis(settings.after_shot_delay_ms))
+            }
+            TriggerbotAfterShotMode::Smart => AfterShotGate::Recoil {
+                fired_at,
+                seen: false,
+            },
+        };
+    }
+
+    /// Returns whether the after-shot gate permits starting a new shot, and
+    /// advances the gate as timers expire and the recoil settles.
+    fn after_shot_ready(&mut self, now: Instant, punch: f32) -> bool {
+        match self.after_shot {
+            AfterShotGate::Ready => true,
+            AfterShotGate::Until(until) => {
+                if now >= until {
+                    self.after_shot = AfterShotGate::Ready;
+                    true
+                } else {
+                    false
+                }
+            }
+            AfterShotGate::Recoil { fired_at, seen } => {
+                // Require the punch to rise first: the cache can briefly read
+                // zero right after the shot, and that must not open the gate.
+                let seen = seen || punch > RECOIL_RESET_EPSILON;
+                let settled = seen && punch <= RECOIL_RESET_EPSILON;
+                let timed_out = now.saturating_duration_since(fired_at) >= RECOIL_RESET_TIMEOUT;
+                if settled || timed_out {
+                    self.after_shot = AfterShotGate::Ready;
+                    true
+                } else {
+                    self.after_shot = AfterShotGate::Recoil { fired_at, seen };
+                    false
+                }
+            }
+        }
+    }
+
+    /// Holds `IN_ATTACK` for one shot and arms the after-shot gate.
+    fn start_shot(&mut self, settings: &TriggerbotSettings, now: Instant) {
+        self.shot_duration = Duration::from_millis(settings.shot_duration_ms);
+        self.mouse_down = true;
+        self.shot_start = None;
+        let shot_end = now + self.shot_duration;
+        self.shot_end = Some(shot_end);
+        self.begin_after_shot(settings, now, shot_end);
     }
 }
 
@@ -354,9 +440,7 @@ impl Game<'_> {
         // Advance the previous shot before looking for a target, so a held
         // button is released even when the crosshair leaves the enemy.
         if state.shot_start.is_some_and(|shot_start| now >= shot_start) {
-            state.mouse_down = true;
-            state.shot_start = None;
-            state.shot_end = Some(now + state.shot_duration);
+            state.start_shot(settings, now);
         }
         if state.shot_end.is_some_and(|shot_end| now >= shot_end) {
             state.mouse_down = false;
@@ -380,6 +464,12 @@ impl Game<'_> {
             state.reset_shot();
             return false;
         }
+
+        // Advance the after-shot gate every tick, including while the shot is
+        // still held, so `smart` can observe the recoil rise and settle even
+        // when it recovers before `IN_ATTACK` is released.
+        let after_shot_ready =
+            state.after_shot_ready(now, self.aim_punch(local_pawn, aim).length());
 
         let Some(target) = self.crosshair_target(local_pawn, aim) else {
             state.reset_shot();
@@ -420,6 +510,11 @@ impl Game<'_> {
         };
 
         if state.shot_start.is_none() && state.shot_end.is_none() {
+            // Wait out the after-shot window before scheduling the next shot.
+            // `smart` keeps returning false here until the punch settles.
+            if !after_shot_ready {
+                return false;
+            }
             state.shot_duration = Duration::from_millis(settings.shot_duration_ms);
             // The first shot of this visibility window is measured from the
             // moment the enemy became visible, so it can fire immediately if
@@ -433,8 +528,7 @@ impl Game<'_> {
             let fire_at = origin + sample_delay(settings.delay_min_ms, settings.delay_max_ms);
             state.reaction_delay_consumed = true;
             if now >= fire_at {
-                state.mouse_down = true;
-                state.shot_end = Some(now + state.shot_duration);
+                state.start_shot(settings, now);
             } else {
                 state.shot_start = Some(fire_at);
             }
@@ -864,5 +958,45 @@ mod tests {
         assert!(state.visible_target.is_none());
         assert!(state.visible_since.is_none());
         assert!(!state.reaction_delay_consumed);
+    }
+
+    #[test]
+    fn constant_after_shot_blocks_until_delay() {
+        let settings = TriggerbotSettings {
+            after_shot_mode: TriggerbotAfterShotMode::Constant,
+            after_shot_delay_ms: 300,
+            ..TriggerbotSettings::default()
+        };
+        let mut state = TriggerbotState::default();
+        let now = Instant::now();
+        let shot_end = now + Duration::from_millis(100);
+        state.begin_after_shot(&settings, now, shot_end);
+        assert!(!state.after_shot_ready(shot_end, 0.0));
+        assert!(!state.after_shot_ready(shot_end + Duration::from_millis(200), 0.0));
+        assert!(state.after_shot_ready(shot_end + Duration::from_millis(300), 0.0));
+    }
+
+    #[test]
+    fn smart_after_shot_waits_for_recoil_to_settle() {
+        let settings = TriggerbotSettings {
+            after_shot_mode: TriggerbotAfterShotMode::Smart,
+            ..TriggerbotSettings::default()
+        };
+        let mut state = TriggerbotState::default();
+        let now = Instant::now();
+        state.begin_after_shot(&settings, now, now);
+        // A stale zero right after the shot must not open the gate.
+        assert!(!state.after_shot_ready(now, 0.0));
+        assert!(!state.after_shot_ready(now, 1.5));
+        assert!(!state.after_shot_ready(now, 0.5));
+        assert!(state.after_shot_ready(now, 0.0));
+    }
+
+    #[test]
+    fn off_after_shot_never_blocks() {
+        let mut state = TriggerbotState::default();
+        let now = Instant::now();
+        state.begin_after_shot(&TriggerbotSettings::default(), now, now);
+        assert!(state.after_shot_ready(now, 0.0));
     }
 }

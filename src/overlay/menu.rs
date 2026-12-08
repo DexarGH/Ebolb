@@ -33,6 +33,8 @@ const PICKER_WIDTH: f32 = PICKER_SV + 10.0 + PICKER_COLUMN_WIDTH;
 const PICKER_HEIGHT: f32 = PICKER_SV + 8.0 + PICKER_HUE_HEIGHT;
 const TARGETING_MODES: &[(&str, &str)] = &[("fov", "FOV"), ("distance", "Distance")];
 const HEAD_MODES: &[(&str, &str)] = &[("off", "Off"), ("on", "On"), ("smart", "Smart")];
+const AFTER_SHOT_MODES: &[(&str, &str)] =
+    &[("off", "Off"), ("constant", "Constant"), ("smart", "Smart")];
 const COLOR_MODES: &[(&str, &str)] = &[
     ("player", "Player"),
     ("team", "Team"),
@@ -2151,6 +2153,22 @@ fn build(config: &Config) -> Vec<Tab> {
                             "Shot Duration",
                             "triggerbot.shot_duration_ms",
                             config.triggerbot.shot_duration_ms as f32,
+                            0.0,
+                            5000.0,
+                            10.0,
+                            0,
+                            "ms",
+                        ),
+                        choice(
+                            "After Shot",
+                            "triggerbot.after_shot_mode",
+                            config.triggerbot.after_shot_mode.as_str(),
+                            AFTER_SHOT_MODES,
+                        ),
+                        number(
+                            "After Shot Delay",
+                            "triggerbot.after_shot_delay_ms",
+                            config.triggerbot.after_shot_delay_ms as f32,
                             0.0,
                             5000.0,
                             10.0,
