@@ -187,8 +187,12 @@ fn ru(text: &str) -> Option<&'static str> {
 mod tests {
     use super::*;
 
+    /// The active language is process-global, so these tests must not overlap.
+    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn english_is_the_identity() {
+        let _guard = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
         set_language(UiLanguage::English);
         assert_eq!(tr("Settings"), "Settings");
         assert_eq!(tr_owned("Mouse 5"), "Mouse 5");
@@ -196,6 +200,7 @@ mod tests {
 
     #[test]
     fn russian_translates_known_labels() {
+        let _guard = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
         set_language(UiLanguage::Russian);
         assert_eq!(tr("Settings"), "Настройки");
         assert_eq!(tr("Only enemies"), "Только враги");

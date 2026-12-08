@@ -86,18 +86,7 @@ fn draw_icon(painter: &egui::Painter, center: Pos2, radius: f32, kind: GrenadeKi
     };
     let size = radius * 1.05;
     let rect = Rect::from_center_size(center, Vec2::new(size, size / icon.aspect));
-    for part in icon.parts {
-        let points: Vec<Pos2> = part
-            .iter()
-            .map(|[x, y]| {
-                Pos2::new(
-                    rect.left() + x * rect.width(),
-                    rect.top() + y * rect.height(),
-                )
-            })
-            .collect();
-        painter.add(Shape::convex_polygon(points, Color32::WHITE, Stroke::NONE));
-    }
+    weapons::paint(painter, rect, icon, Color32::WHITE);
 }
 
 fn draw_ring(

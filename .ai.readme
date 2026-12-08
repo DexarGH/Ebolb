@@ -2,6 +2,14 @@
 
 Read this before changing anything. It is the compressed state of the rewrite.
 
+## Working tree ownership
+
+`typoi` is the only developer of this repository. Every uncommitted change and
+every new file in the working tree belongs to this project; there is no
+third-party or "foreign" work to preserve. When asked to commit, stage the
+whole working tree — do not split out or temporarily revert files to protect
+"someone else's" changes.
+
 ## Verified state (2026-12-03)
 
 - `cargo test --all-targets` → **99/99 pass**.

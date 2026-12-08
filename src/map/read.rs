@@ -22,10 +22,11 @@ const MAX_NODES: i32 = 0x100000;
 const BODY_STRIDE: usize = 88;
 
 /// `vphys_world` global: `lea r14, [rip+disp]; mov rdi, [r14]` (scan_ptr).
-pub const VPHYS_WORLD: PatternSpec = PatternSpec::new("4C 8D 35 ? ? ? ? 49 8B 3E E8 ? ? ? ? 48 89 C2")
-    .add(3)
-    .abs(4)
-    .get();
+pub const VPHYS_WORLD: PatternSpec =
+    PatternSpec::new("4C 8D 35 ? ? ? ? 49 8B 3E E8 ? ? ? ? 48 89 C2")
+        .add(3)
+        .abs(4)
+        .get();
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -65,27 +66,48 @@ struct Tri {
 /// loaded, when a signature no longer matches, or when the schema moved.
 pub fn read_bvh() -> Option<Bvh> {
     let offsets = schema::resolve_physics_offsets();
-    let client = platform::find_module(CLIENT_MODULE)?;
+    let Some(client) = platform::find_module(CLIENT_MODULE) else {
+        crate::logging::debug("read_bvh: client module not found");
+        return None;
+    };
     let world = match pattern::resolve(&client, &VPHYS_WORLD) {
         Ok(Resolved::Address(address)) if address != 0 => address,
-        _ => return None,
+        _ => {
+            crate::logging::debug("read_bvh: vphys_world signature did not resolve");
+            return None;
+        }
     };
 
     let reader = Reader::new();
-    let inner = reader.pointer(world + 0x30)?;
-    let bodies = reader.pointer(inner + 0x118)?;
-    let body_count: i32 = reader.read(bodies + 0x268)?;
+    let Some(inner) = reader.pointer(world + 0x30) else {
+        crate::logging::debug(format!("read_bvh: world {world:#x} has no +0x30 pointer"));
+        return None;
+    };
+    let Some(bodies) = reader.pointer(inner + 0x118) else {
+        crate::logging::debug(format!("read_bvh: inner {inner:#x} has no +0x118 pointer"));
+        return None;
+    };
+    let Some(body_count) = reader.read::<i32>(bodies + 0x268) else {
+        crate::logging::debug(format!("read_bvh: bodies {bodies:#x} has no +0x268 count"));
+        return None;
+    };
     if body_count <= 0 {
+        crate::logging::debug(format!("read_bvh: body count is {body_count}"));
         return None;
     }
 
     let mut triangles = Vec::new();
     let mut seen_shapes = HashSet::new();
+    let mut kept_bodies = 0usize;
+    let mut shapes = 0usize;
     for body_index in 0..body_count as usize {
-        let body = bodies.checked_add(body_index.checked_mul(BODY_STRIDE)?)?;
+        let Some(body) = bodies.checked_add(body_index.checked_mul(BODY_STRIDE)?) else {
+            break;
+        };
         if reader.read::<u32>(body + 0x40).unwrap_or(0) != 2 {
             continue;
         }
+        kept_bodies += 1;
 
         let root: i32 = match reader.read(body) {
             Some(root) => root,
@@ -126,6 +148,7 @@ pub fn read_bvh() -> Option<Bvh> {
         }
 
         for shape in leaves {
+            shapes += 1;
             if seen_shapes.insert(shape) {
                 process_shape(&reader, shape, offsets, &mut triangles);
             }
@@ -133,9 +156,17 @@ pub fn read_bvh() -> Option<Bvh> {
     }
 
     if triangles.is_empty() {
+        crate::logging::debug(format!(
+            "read_bvh: {body_count} bodies, {kept_bodies} collision bodies, {shapes} leaves, no triangles"
+        ));
         return None;
     }
 
+    crate::logging::debug(format!(
+        "read_bvh: {body_count} bodies, {kept_bodies} collision bodies, {shapes} leaves, {} triangles, offsets {:?}",
+        triangles.len(),
+        offsets
+    ));
     let mut bvh = Bvh::new();
     bvh.set(triangles, vec![SurfaceMaterial::default()]);
     bvh.build();

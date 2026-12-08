@@ -169,8 +169,16 @@ impl Shared {
             self.map_check_at = now + Duration::from_secs(1);
             if let Some(map) = self.offsets.current_map() {
                 if !map.is_empty() && map != self.map_name {
-                    if !self.map_name.is_empty() {
-                        logging::info(format!("map changed to {map}; rebuilding collision BVH"));
+                    let first_map = self.map_name.is_empty();
+                    // The startup fallback may have guessed a map before the
+                    // engine exposed its name. Once the real name is known,
+                    // drop that guess and load the requested map instead.
+                    if !first_map || self.loaded_mesh_path == "<auto>" {
+                        if !first_map {
+                            logging::info(format!(
+                                "map changed to {map}; rebuilding collision BVH"
+                            ));
+                        }
                         self.collision_bvh = None;
                         self.loaded_mesh_path.clear();
                         self.mesh_retry_at = now;
@@ -181,6 +189,9 @@ impl Shared {
                     self.map_name = map;
                 }
             }
+            // The server resets replicated practice convars on map load;
+            // keep the PiP preview enabled while it is found.
+            crate::cs2::cvar::enable_grenade_camera();
         }
         if !game_thread && self.loaded_mesh_path != "<live>" && now >= self.mesh_retry_at {
             self.mesh_retry_at = now + Duration::from_secs(5);
@@ -218,7 +229,9 @@ impl Shared {
                 // Retry the map file fallback as well, otherwise grenade
                 // prediction has no walls at all.
                 if self.collision_bvh.is_none() {
-                    if let Some(mesh) = crate::map::autodetect::auto_load_mesh() {
+                    if let Some(mesh) =
+                        crate::map::autodetect::auto_load_mesh_for(Some(&self.map_name))
+                    {
                         logging::info(format!(
                             "auto-loaded collision mesh fallback: {} triangles",
                             mesh.len()

@@ -7,7 +7,7 @@ use crate::geometry::triangle::Triangle;
 use crate::map::bsp::*;
 
 /// Load a collision mesh from a file path. Supports Source 1 BSP (visual faces
-/// as a proxy for collision), Wavefront OBJ and VPK (extracts first .bsp).
+/// as a proxy for collision), Wavefront OBJ and CS2 VPK (world physics mesh).
 pub fn load_mesh(path: &str) -> Option<Mesh> {
     if path.is_empty() {
         return None;
@@ -141,6 +141,66 @@ fn load_obj(path: &str) -> Option<Mesh> {
 }
 
 fn load_vpk(path: &str) -> Option<Mesh> {
+    if let Some(mesh) = load_vpk_physics(path) {
+        return Some(mesh);
+    }
+    load_vpk_bsp(path)
+}
+
+/// Read CS2's `world_physics.vmdl_c` from a map VPK and convert every mesh
+/// triangle to a collision triangle. `heatel` understands VPK v1/v2, the CS2
+/// resource header and the `PHYS` block, so this works for maps that have no
+/// prebuilt `.bvh` cache (notably `de_cbble`).
+fn load_vpk_physics(path: &str) -> Option<Mesh> {
+    let p = Path::new(path);
+    let parent = p.parent().unwrap_or(Path::new("."));
+    let file_name = p.file_name()?.to_str()?;
+    let map = p.file_stem()?.to_str()?;
+    let source = heatel::DirSource::new(parent);
+    let vpk = heatel::Vpk::open(&source, file_name).ok()?;
+    let entry = format!("maps/{map}/world_physics.vmdl_c");
+    let bytes = vpk.read_file(&source, &entry).ok()?;
+    let resource = heatel::Resource::parse(&bytes).ok()?;
+    let mut budget = heatel::Budget::new(512 << 20);
+    let physics = heatel::physics::Physics::read(&resource, &mut budget).ok()?;
+
+    let mut mesh = Mesh::new();
+    for part in &physics.meshes {
+        for tri in &part.triangles {
+            let Some(&a) = part.vertices.get(tri[0] as usize) else {
+                continue;
+            };
+            let Some(&b) = part.vertices.get(tri[1] as usize) else {
+                continue;
+            };
+            let Some(&c) = part.vertices.get(tri[2] as usize) else {
+                continue;
+            };
+            mesh.push(Triangle::new(
+                Vec3::new(a[0] as f64, a[1] as f64, a[2] as f64),
+                Vec3::new(b[0] as f64, b[1] as f64, b[2] as f64),
+                Vec3::new(c[0] as f64, c[1] as f64, c[2] as f64),
+            ));
+        }
+    }
+    if mesh.is_empty() {
+        crate::logging::warn(format!(
+            "world_physics for {map} has no mesh triangles ({} hulls)",
+            physics.hulls.len()
+        ));
+        None
+    } else {
+        crate::logging::info(format!(
+            "parsed world_physics from {}: {} meshes, {} triangles",
+            p.display(),
+            physics.meshes.len(),
+            mesh.len()
+        ));
+        Some(mesh)
+    }
+}
+
+fn load_vpk_bsp(path: &str) -> Option<Mesh> {
     let data = fs::read(path).ok()?;
     // VPK v1/v2 header
     let sig = u32::from_le_bytes(data[0..4].try_into().ok()?);

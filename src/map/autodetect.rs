@@ -16,7 +16,13 @@ pub fn current_map_path() -> Option<PathBuf> {
         };
         if path.ends_with(".bsp") || path.ends_with(".vpk") {
             let p = PathBuf::from(path);
-            if p.exists() {
+            // Only map files: `pak01_dir.vpk` and other content archives are
+            // also `.vpk`, and scanning them as a map is pointless and slow.
+            let in_maps_dir = p
+                .parent()
+                .and_then(|dir| dir.file_name())
+                .is_some_and(|name| name == "maps");
+            if in_maps_dir && p.exists() {
                 crate::logging::info(format!("current map from /proc/self/maps: {}", p.display()));
                 return Some(p);
             }
@@ -70,35 +76,46 @@ pub fn find_maps_dir(install: &Path) -> Option<PathBuf> {
     None
 }
 
-/// Automatic mesh loading: prefer the map file already mapped by the engine;
-/// fall back to scanning the install's maps directory, selecting the map whose
-/// bounds contain `hint` (the local player's origin) when provided.
-pub fn auto_load_mesh() -> Option<Mesh> {
+/// Automatic mesh loading. `current_map` is the engine's map name when it is
+/// already known; it is preferred over heuristics so a map change cannot pick
+/// a stale VPK from `/proc/self/maps` or the newest file in the maps folder.
+pub fn auto_load_mesh_for(current_map: Option<&str>) -> Option<Mesh> {
+    let hint = current_map.filter(|name| !name.is_empty());
+    // A real map name is authoritative: never substitute another map's
+    // geometry when its file is missing.
+    let explicit_map = hint.is_some();
     // 1. The engine has the current map memory-mapped.
     if let Some(p) = current_map_path() {
-        if let Some(m) = load::load_mesh(p.to_str()?) {
-            return Some(m);
+        let matches_hint = hint.is_none_or(|name| {
+            p.file_stem()
+                .and_then(|stem| stem.to_str())
+                .is_some_and(|stem| stem.eq_ignore_ascii_case(name))
+        });
+        if matches_hint {
+            if let Some(m) = load::load_mesh(p.to_str()?) {
+                return Some(m);
+            }
         }
     }
-    // 2. Fall back: find install, pick the most recently modified .bsp/.vpk.
-    // Try to honour an explicit map name from the process command line.
-    if let Some(name) = map_name_from_cmdline() {
+    // 2. Load the map named by the engine (or the command line).
+    let name = hint.map(str::to_owned).or_else(map_name_from_cmdline);
+    if let Some(name) = name {
         if let Some(install) = game_install_from_self() {
             if let Some(maps_dir) = find_maps_dir(&install) {
                 for ext in ["vpk", "bsp"] {
                     let p = maps_dir.join(format!("{}.{}", name, ext));
                     if p.exists() {
                         if let Some(m) = load::load_mesh(p.to_str()?) {
-                            crate::logging::info(format!(
-                                "loaded map from cmdline hint: {}",
-                                p.display()
-                            ));
+                            crate::logging::info(format!("loaded map {name}: {}", p.display()));
                             return Some(m);
                         }
                     }
                 }
             }
         }
+    }
+    if explicit_map {
+        return None;
     }
     if let Some(install) = game_install_from_self() {
         if let Some(maps_dir) = find_maps_dir(&install) {
@@ -132,4 +149,9 @@ pub fn auto_load_mesh() -> Option<Mesh> {
         }
     }
     None
+}
+
+/// Startup fallback when the engine map name is not readable yet.
+pub fn auto_load_mesh() -> Option<Mesh> {
+    auto_load_mesh_for(None)
 }

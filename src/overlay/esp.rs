@@ -156,18 +156,7 @@ fn draw_weapon(painter: &Painter, center_x: f32, center_y: f32, width: f32, play
 }
 
 fn draw_parts(painter: &Painter, rect: Rect, icon: &weapons::Icon, color: Color32) {
-    for part in icon.parts {
-        let points: Vec<Pos2> = part
-            .iter()
-            .map(|[x, y]| {
-                Pos2::new(
-                    rect.left() + x * rect.width(),
-                    rect.top() + y * rect.height(),
-                )
-            })
-            .collect();
-        painter.add(egui::Shape::convex_polygon(points, color, Stroke::NONE));
-    }
+    weapons::paint(painter, rect, icon, color);
 }
 
 fn color(rgba: [u8; 4]) -> Color32 {
