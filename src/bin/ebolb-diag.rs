@@ -582,10 +582,7 @@ fn op_name(op: Op) -> &'static str {
 fn print_catalog() {
     let entries = catalog::entries();
     println!("signature catalog ({} entries)", entries.len());
-    println!(
-        "{:<20} {:<28} {:<9} {}",
-        "module", "name", "op", "pattern"
-    );
+    println!("{:<20} {:<28} {:<9} {}", "module", "name", "op", "pattern");
     for module in ModuleId::ALL {
         for entry in entries.iter().filter(|entry| entry.module == module) {
             println!(

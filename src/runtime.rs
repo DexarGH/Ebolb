@@ -1239,6 +1239,12 @@ fn run() {
         }
     }
 
+    offsets.game_info = crate::cs2::schema::resolve_game_info_offsets();
+    match &offsets.game_info {
+        Some(game_info) => logging::info(format!("game info offsets: ping=+{:#x}", game_info.ping)),
+        None => logging::warn("game info offsets: ping schema unavailable; showing --"),
+    }
+
     // The day/night transition also writes map entities (`env_sky`,
     // `light_environment`, gradient fog and dynamic lights). These are pure
     // schema fields, so always keep a usable layout.

@@ -42,15 +42,15 @@ const PANEL_FLAGS: PatternSpec = PatternSpec::new("3E 41 F6 87 ? ? ? ?").add(4).
 const PANEL_CONSTRUCTOR: PatternSpec = PatternSpec::new(
     "55 48 89 E5 41 55 49 89 FD BF ? ? ? ? 41 54 49 89 F4 53 48 83 EC ? E8 ? ? ? ? 4C 89 E9",
 );
-const SET_VISIBLE: PatternSpec =
-    PatternSpec::new("48 8B 07 FF 90 ? ? ? ? 4C 89 F6 48 89 DF E8")
-        .add(5)
-        .read();
+const SET_VISIBLE: PatternSpec = PatternSpec::new("48 8B 07 FF 90 ? ? ? ? 4C 89 F6 48 89 DF E8")
+    .add(5)
+    .read();
 const SET_PARENT: PatternSpec = PatternSpec::new("48 8B 90 ? ? ? ? 48 85 F6 74 16")
     .add(3)
     .read();
-const CHILD_PANELS_VECTOR: PatternSpec =
-    PatternSpec::new("A8 ? 0F 85 ? ? ? ? 8B ? ? 85 D2").add(10).read_i8();
+const CHILD_PANELS_VECTOR: PatternSpec = PatternSpec::new("A8 ? 0F 85 ? ? ? ? 8B ? ? 85 D2")
+    .add(10)
+    .read_i8();
 const PANEL_STYLE: PatternSpec = PatternSpec::new("67 ? 53 48 83").add(1).read_i8();
 const PARENT_WINDOW: PatternSpec = PatternSpec::new("? 48 85 D2 74 ? 48 89 53").read_i8();
 const PANEL_ID: PatternSpec = PatternSpec::new("50 ? ? 83 ? ? 00 0F 84 ? ? ? ? ? 8D")
@@ -58,8 +58,9 @@ const PANEL_ID: PatternSpec = PatternSpec::new("50 ? ? 83 ? ? 00 0F 84 ? ? ? ? ?
     .read_i8();
 const PANEL_HANDLE: PatternSpec = PatternSpec::new("48 8B 86 ? ? ? ? C3").add(3).read();
 
-const SET_LABEL_TEXT: PatternSpec =
-    PatternSpec::new("0F 85 ? ? ? ? 45 31 C0 31 C9 E8 ? ? ? ?").add(12).abs(4);
+const SET_LABEL_TEXT: PatternSpec = PatternSpec::new("0F 85 ? ? ? ? 45 31 C0 31 C9 E8 ? ? ? ?")
+    .add(12)
+    .abs(4);
 const LABEL_CONSTRUCTOR: PatternSpec =
     PatternSpec::new("EC ? E8 ? ? ? ? 48 8D 15 ? ? ? ? 48 89 DE 48 89 C7 49 89 C4 E8 ? ? ? ?")
         .add(24)
@@ -81,17 +82,16 @@ const IMAGE_SIZE: PatternSpec =
 const IMAGE_PROPERTIES: PatternSpec =
     PatternSpec::new("? 48 85 D2 48 0F 44 D0 48 85 F6 48 0F 44 F0 E8 ? ? ? ? E9").read_i8();
 
-const SET_STYLE_PROPERTY: PatternSpec =
-    PatternSpec::new("DF 31 D2 E8 ? ? ? ? 48 8B").add(4).abs(4);
-const STYLE_SYMBOLS: PatternSpec =
-    PatternSpec::new("4C 8D 3D ? ? ? ? 44 0F").add(3).abs(4);
+const SET_STYLE_PROPERTY: PatternSpec = PatternSpec::new("DF 31 D2 E8 ? ? ? ? 48 8B").add(4).abs(4);
+const STYLE_SYMBOLS: PatternSpec = PatternSpec::new("4C 8D 3D ? ? ? ? 44 0F").add(3).abs(4);
 const STYLE_SYMBOL_CONSTRUCTOR: PatternSpec = PatternSpec::new(
     "55 48 89 E5 41 57 41 56 41 55 41 89 D5 41 54 49 89 FC 53 48 89 F3 48 83 EC 48 C6 07 FF",
 );
 const GET_PANEL_FROM_HANDLE: PatternSpec = PatternSpec::new("8B 16 31 C9");
 const UI_SCALE_FACTOR: PatternSpec = PatternSpec::new("F3 0F 11 47 ? 66 83").add(4).read_i8();
-const MEM_ALLOC_OFFSET: PatternSpec =
-    PatternSpec::new("04 00 00 00 49 8B 3C 24 48 8B 07 FF 50 ?").add(13).read_i8();
+const MEM_ALLOC_OFFSET: PatternSpec = PatternSpec::new("04 00 00 00 49 8B 3C 24 48 8B 07 FF 50 ?")
+    .add(13)
+    .read_i8();
 const ON_DELETE_PANEL: PatternSpec =
     PatternSpec::new("48 85 F6 0F 84 ? ? ? ? 55 48 89 E5 41 56 41 55 41 54 49 89 FC");
 
@@ -269,8 +269,8 @@ impl NativeOffsets {
     fn resolve(client: &Module, panorama: &Module) -> Result<Self, String> {
         let mut style_vmts = [0usize; STYLE_COUNT];
         for (index, name) in STYLE_TYPE_NAMES.iter().enumerate() {
-            style_vmts[index] = find_vmt(panorama, name)
-                .ok_or_else(|| format!("VMT for {name} not found"))?;
+            style_vmts[index] =
+                find_vmt(panorama, name).ok_or_else(|| format!("VMT for {name} not found"))?;
         }
 
         Ok(Self {
@@ -286,11 +286,7 @@ impl NativeOffsets {
                 &SET_STYLE_PROPERTY,
                 "SetPanelStylePropertyFunctionPointer",
             )?,
-            style_symbols_map: address(
-                panorama,
-                &STYLE_SYMBOLS,
-                "PointerToStylePropertySymbols",
-            )?,
+            style_symbols_map: address(panorama, &STYLE_SYMBOLS, "PointerToStylePropertySymbols")?,
             style_symbol_constructor: address(
                 panorama,
                 &STYLE_SYMBOL_CONSTRUCTOR,
@@ -314,11 +310,7 @@ impl NativeOffsets {
             mem_alloc_offset: offset_i8(client, &MEM_ALLOC_OFFSET, "OffsetAllocVirtualMethod")?,
             run_script: address(panorama, &RUN_SCRIPT, "RunScript")?,
             panel_flags: offset(panorama, &PANEL_FLAGS, "OffsetToPanelFlags")?,
-            on_delete_panel: address(
-                panorama,
-                &ON_DELETE_PANEL,
-                "OnDeletePanelFunctionPointer",
-            )?,
+            on_delete_panel: address(panorama, &ON_DELETE_PANEL, "OnDeletePanelFunctionPointer")?,
         })
     }
 }
@@ -373,7 +365,10 @@ fn find_vmt(module: &Module, type_name: &str) -> Option<usize> {
             if reference % std::mem::align_of::<usize>() != 0 || reference < 8 {
                 continue;
             }
-            let descriptor_rva = data_rel_ro.addr.checked_add(reference as u64)?.checked_sub(8)?;
+            let descriptor_rva = data_rel_ro
+                .addr
+                .checked_add(reference as u64)?
+                .checked_sub(8)?;
             let descriptor_pointer = u64::to_le_bytes(descriptor_rva);
 
             for candidate in find_all(dr, &descriptor_pointer) {
@@ -382,7 +377,10 @@ fn find_vmt(module: &Module, type_name: &str) -> Option<usize> {
                 }
                 let offset_from_top = read_u64(dr, candidate - 8)?;
                 if offset_from_top == 0 {
-                    let vmt_rva = data_rel_ro.addr.checked_add(candidate as u64)?.checked_add(8)?;
+                    let vmt_rva = data_rel_ro
+                        .addr
+                        .checked_add(candidate as u64)?
+                        .checked_add(8)?;
                     return usize::try_from(base as u64 + vmt_rva).ok();
                 }
             }
@@ -466,15 +464,21 @@ fn find_all(haystack: &[u8], needle: &[u8]) -> Vec<usize> {
 }
 
 fn read_u16(bytes: &[u8], offset: usize) -> Option<u16> {
-    Some(u16::from_le_bytes(bytes.get(offset..offset + 2)?.try_into().ok()?))
+    Some(u16::from_le_bytes(
+        bytes.get(offset..offset + 2)?.try_into().ok()?,
+    ))
 }
 
 fn read_u32(bytes: &[u8], offset: usize) -> Option<u32> {
-    Some(u32::from_le_bytes(bytes.get(offset..offset + 4)?.try_into().ok()?))
+    Some(u32::from_le_bytes(
+        bytes.get(offset..offset + 4)?.try_into().ok()?,
+    ))
 }
 
 fn read_u64(bytes: &[u8], offset: usize) -> Option<u64> {
-    Some(u64::from_le_bytes(bytes.get(offset..offset + 8)?.try_into().ok()?))
+    Some(u64::from_le_bytes(
+        bytes.get(offset..offset + 8)?.try_into().ok()?,
+    ))
 }
 
 #[cfg(test)]
@@ -486,11 +490,7 @@ mod tests {
         let Ok(path) = std::env::var("EBOLB_PANORAMA_SO") else {
             return;
         };
-        let module = Module::new(
-            "libpanorama.so".to_owned(),
-            path.into(),
-            Vec::new(),
-        );
+        let module = Module::new("libpanorama.so".to_owned(), path.into(), Vec::new());
         for name in STYLE_TYPE_NAMES {
             assert!(find_vmt(&module, name).is_some(), "missing VMT for {name}");
         }

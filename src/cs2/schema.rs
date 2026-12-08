@@ -28,10 +28,11 @@ pub const PHYSICS_MODULE: &str = "libvphysics2.so";
 
 /// `mov rax, [rip+disp32]; lea rdx, [rip+disp32]; mov r9, r13` — the global
 /// `SchemaSystem*` loader.
-pub const SCHEMA_SYSTEM: PatternSpec = PatternSpec::new("48 8B 05 ? ? ? ? 48 8D 15 ? ? ? ? 4C 89 E9")
-    .add(3)
-    .abs(4)
-    .get();
+pub const SCHEMA_SYSTEM: PatternSpec =
+    PatternSpec::new("48 8B 05 ? ? ? ? 48 8D 15 ? ? ? ? 4C 89 E9")
+        .add(3)
+        .abs(4)
+        .get();
 
 const MAX_SCOPES: i32 = 4096;
 const MAX_CLASSES: usize = 0x10000;
@@ -262,6 +263,23 @@ impl SpectatorOffsets {
             observer_original_controller: field("C_CSObserverPawn", "m_hOriginalController"),
             observer_pawn: field("CCSPlayerController", "m_hObserverPawn"),
             pawn_is_alive: field("CCSPlayerController", "m_bPawnIsAlive"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GameInfoOffsets {
+    pub ping: i32,
+}
+
+impl GameInfoOffsets {
+    fn is_ready(&self) -> bool {
+        self.ping > 0
+    }
+
+    fn from_scope(scope: &ModuleScope) -> Self {
+        Self {
+            ping: scope.offset("CCSPlayerController", "m_iPing").unwrap_or(0),
         }
     }
 }
@@ -1059,6 +1077,19 @@ pub fn resolve_spectator_offsets() -> Option<SpectatorOffsets> {
     let schema = Schema::new(&Reader::new(), schema_system)?;
     let client = schema.library(CLIENT_MODULE)?;
     let offsets = SpectatorOffsets::from_scope(client);
+    offsets.is_ready().then_some(offsets)
+}
+
+pub fn resolve_game_info_offsets() -> Option<GameInfoOffsets> {
+    let module = platform::find_module(SCHEMA_MODULE)?;
+    let schema_system = match pattern::resolve(&module, &SCHEMA_SYSTEM) {
+        Ok(Resolved::Address(address)) if address != 0 => address,
+        _ => return None,
+    };
+
+    let schema = Schema::new(&Reader::new(), schema_system)?;
+    let client = schema.library(CLIENT_MODULE)?;
+    let offsets = GameInfoOffsets::from_scope(client);
     offsets.is_ready().then_some(offsets)
 }
 

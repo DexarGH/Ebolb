@@ -17,9 +17,9 @@ use std::mem::{size_of, transmute};
 
 use crate::config::Config;
 use crate::features::Frame;
-use native::NativeHud;
 use crate::logging;
 use crate::platform;
+use native::NativeHud;
 
 type RunScriptFn = unsafe extern "C" fn(
     engine: *mut c_void,

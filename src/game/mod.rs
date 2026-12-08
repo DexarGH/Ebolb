@@ -255,6 +255,7 @@ pub struct Snapshot {
     pub in_game: bool,
     pub local_pawn: Option<usize>,
     pub local_team: Option<u8>,
+    pub local_ping: Option<u32>,
     pub players: Vec<Player>,
     pub spectators: Vec<Spectator>,
     pub bomb: Option<Bomb>,
@@ -2644,6 +2645,11 @@ impl<'offsets> Game<'offsets> {
         let local_pawn = self.local_pawn();
         let local_team =
             local_pawn.and_then(|pawn| platform::read::<u8>(add(pawn, self.offsets.team)?));
+        let local_ping = self.offsets.game_info.as_ref().and_then(|game_info| {
+            let controller = self.local_controller()?;
+            let address = add(controller, game_info.ping)?;
+            platform::read::<u32>(address)
+        });
         let (players, spectators) = self.players(local_pawn);
         let aim = self.offsets.aim.as_ref();
         let local_origin = local_pawn.and_then(|pawn| self.origin(pawn));
@@ -2689,6 +2695,7 @@ impl<'offsets> Game<'offsets> {
             in_game: curtime > 0.0 && (local_pawn.is_some() || !players.is_empty()),
             local_pawn,
             local_team,
+            local_ping,
             players,
             spectators,
             bomb: self.bomb(),

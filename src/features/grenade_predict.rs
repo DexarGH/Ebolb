@@ -399,7 +399,11 @@ mod tests {
         assert!(
             prediction.points.iter().all(|point| point.x < 50.1),
             "path passed the wall: {:?}",
-            prediction.points.iter().map(|p| p.x).fold(f32::MIN, f32::max)
+            prediction
+                .points
+                .iter()
+                .map(|p| p.x)
+                .fold(f32::MIN, f32::max)
         );
     }
 

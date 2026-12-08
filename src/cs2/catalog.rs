@@ -163,10 +163,7 @@ pub fn entries_for(module: ModuleId) -> Vec<CatalogEntry> {
 
 /// `CCSGOInput` / `CreateMove` signatures used by the triggerbot and bhop.
 const INPUT_SPECS: &[(&str, PatternSpec)] = &[
-    (
-        "ccsgo_input_create_move",
-        patterns::CCSGO_INPUT_CREATE_MOVE,
-    ),
+    ("ccsgo_input_create_move", patterns::CCSGO_INPUT_CREATE_MOVE),
     ("get_current_sequence", patterns::GET_CURRENT_SEQUENCE),
     ("get_cuser_cmd", patterns::GET_CUSER_CMD),
 ];
@@ -244,10 +241,7 @@ pub fn fallback_offsets() -> Vec<FallbackOffset> {
     let world = schema::fallback_world_offsets();
     for (name, value) in [
         ("m_pCameraServices", world.camera_services),
-        (
-            "m_hActivePostProcessingVolume",
-            world.active_pp_volume,
-        ),
+        ("m_hActivePostProcessingVolume", world.active_pp_volume),
         ("m_hTonemapController", world.tonemap_controller),
         ("m_flMinExposure", world.pp_min_exposure),
         ("m_flMaxExposure", world.pp_max_exposure),
@@ -286,11 +280,26 @@ pub fn fallback_offsets() -> Vec<FallbackOffset> {
         ("C_EnvSky::m_flBrightnessScale", lighting.sky.brightness),
         ("C_EnvSky::m_bStartDisabled", lighting.sky.start_disabled),
         ("C_EnvSky::m_bEnabled", lighting.sky.enabled),
-        ("C_GlobalLight::m_SpotLightAngles", lighting.global_light.angles),
-        ("C_GlobalLight::m_LightColor", lighting.global_light.light_color),
-        ("C_GlobalLight::m_AmbientColor1", lighting.global_light.ambient1),
-        ("C_GlobalLight::m_AmbientColor2", lighting.global_light.ambient2),
-        ("C_GlobalLight::m_AmbientColor3", lighting.global_light.ambient3),
+        (
+            "C_GlobalLight::m_SpotLightAngles",
+            lighting.global_light.angles,
+        ),
+        (
+            "C_GlobalLight::m_LightColor",
+            lighting.global_light.light_color,
+        ),
+        (
+            "C_GlobalLight::m_AmbientColor1",
+            lighting.global_light.ambient1,
+        ),
+        (
+            "C_GlobalLight::m_AmbientColor2",
+            lighting.global_light.ambient2,
+        ),
+        (
+            "C_GlobalLight::m_AmbientColor3",
+            lighting.global_light.ambient3,
+        ),
         (
             "C_GlobalLight::m_flAmbientScale1",
             lighting.global_light.ambient_scale1,
@@ -321,7 +330,10 @@ pub fn fallback_offsets() -> Vec<FallbackOffset> {
         ),
         ("C_GradientFog::m_fogColor", lighting.fog.color),
         ("C_GradientFog::m_flFogStrength", lighting.fog.strength),
-        ("C_GradientFog::m_bStartDisabled", lighting.fog.start_disabled),
+        (
+            "C_GradientFog::m_bStartDisabled",
+            lighting.fog.start_disabled,
+        ),
         ("C_GradientFog::m_bIsEnabled", lighting.fog.enabled),
         (
             "C_GradientFog::m_flFogStartDistance",
@@ -335,10 +347,16 @@ pub fn fallback_offsets() -> Vec<FallbackOffset> {
             "C_GradientFog::m_bHeightFogEnabled",
             lighting.fog.height_fog_enabled,
         ),
-        ("C_GradientFog::m_flFogStartHeight", lighting.fog.start_height),
+        (
+            "C_GradientFog::m_flFogStartHeight",
+            lighting.fog.start_height,
+        ),
         ("C_GradientFog::m_flFogEndHeight", lighting.fog.end_height),
         ("C_GradientFog::m_flFogMaxOpacity", lighting.fog.max_opacity),
-        ("C_GradientFog::m_flFogFalloffExponent", lighting.fog.falloff),
+        (
+            "C_GradientFog::m_flFogFalloffExponent",
+            lighting.fog.falloff,
+        ),
         (
             "C_GradientFog::m_flFogVerticalExponent",
             lighting.fog.vertical_exponent,
@@ -368,14 +386,20 @@ pub fn fallback_offsets() -> Vec<FallbackOffset> {
             "C_EnvCubemapFog::m_flFogHeightExponent",
             lighting.cubemap_fog.height_exponent,
         ),
-        ("C_EnvCubemapFog::m_flLODBias", lighting.cubemap_fog.lod_bias),
+        (
+            "C_EnvCubemapFog::m_flLODBias",
+            lighting.cubemap_fog.lod_bias,
+        ),
         ("C_EnvCubemapFog::m_bActive", lighting.cubemap_fog.active),
         (
             "C_EnvCubemapFog::m_flFogMaxOpacity",
             lighting.cubemap_fog.max_opacity,
         ),
         ("C_BarnLight::m_bEnabled", lighting.barn_light.enabled),
-        ("C_BarnLight::m_flBrightness", lighting.barn_light.brightness),
+        (
+            "C_BarnLight::m_flBrightness",
+            lighting.barn_light.brightness,
+        ),
         (
             "C_BarnLight::m_flBrightnessScale",
             lighting.barn_light.brightness_scale,
@@ -388,7 +412,10 @@ pub fn fallback_offsets() -> Vec<FallbackOffset> {
             "C_BarnLight::m_flFogStrength",
             lighting.barn_light.fog_strength,
         ),
-        ("C_EnvCombinedLightProbeVolume::m_Entity_Color", lighting.probe.color),
+        (
+            "C_EnvCombinedLightProbeVolume::m_Entity_Color",
+            lighting.probe.color,
+        ),
         (
             "C_EnvCombinedLightProbeVolume::m_Entity_flBrightness",
             lighting.probe.brightness,

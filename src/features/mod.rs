@@ -8,6 +8,7 @@ pub mod aimbot;
 mod bomb_timer;
 mod chams;
 mod esp;
+mod game_info;
 mod grenade_predict;
 mod night_mode;
 mod plant_alert;
@@ -17,6 +18,7 @@ pub use aimbot::{angle_delta, angles_from_vector, angles_to_fov, distance_scale,
 pub use bomb_timer::BombTimer;
 pub use chams::{hsb_to_rgb, Chams, ChamsColor, ChamsPass, ChamsTarget};
 pub use esp::{Esp, FovCircle};
+pub use game_info::GameInfo;
 pub use grenade_predict::GrenadePredict;
 pub use night_mode::NightMode;
 pub use plant_alert::BombPlantAlert;
@@ -117,6 +119,17 @@ pub struct Frame {
     pub night_mode: Option<NightModeView>,
     pub fov_circle: Option<FovCircleView>,
     pub grenade_predictions: Vec<GrenadePredictionView>,
+    pub game_info: Option<GameInfoView>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct GameInfoView {
+    pub ping_ms: Option<u32>,
+    pub loss_percent: Option<f32>,
+    pub fps: f32,
+    pub cpu_percent: f32,
+    pub gpu_percent: Option<f32>,
+    pub memory_mb: f32,
 }
 
 impl Frame {
@@ -129,6 +142,7 @@ impl Frame {
         self.night_mode = None;
         self.fov_circle = None;
         self.grenade_predictions.clear();
+        self.game_info = None;
     }
 }
 
@@ -148,6 +162,7 @@ pub fn default_features() -> Vec<Box<dyn Feature>> {
         Box::new(NightMode::default()),
         Box::new(FovCircle::default()),
         Box::new(GrenadePredict::default()),
+        Box::new(GameInfo::default()),
     ]
 }
 

@@ -65,12 +65,23 @@ const DEFUSE_STYLE_SCRIPT: &str = r#"(function(){
 type CreatePanelFn = unsafe extern "C" fn(id: *const c_char, parent: usize) -> usize;
 type LabelConstructorFn = unsafe extern "C" fn(thisptr: usize, parent: usize, id: *const c_char);
 type ImageConstructorFn = unsafe extern "C" fn(thisptr: usize, parent: usize, id: *const c_char);
-type SetLabelTextFn =
-    unsafe extern "C" fn(thisptr: usize, value: *const c_char, kind: i32, trusted: bool, unknown: bool);
-type SetImageFn =
-    unsafe extern "C" fn(thisptr: usize, url: *const c_char, fallback: *const c_char, properties: usize);
-type SetStylePropertyFn = unsafe extern "C" fn(style: usize, property: *mut RawProperty, transition: bool);
-type GetPanelFromHandleFn = unsafe extern "C" fn(engine: usize, handle: *const PanelHandle) -> usize;
+type SetLabelTextFn = unsafe extern "C" fn(
+    thisptr: usize,
+    value: *const c_char,
+    kind: i32,
+    trusted: bool,
+    unknown: bool,
+);
+type SetImageFn = unsafe extern "C" fn(
+    thisptr: usize,
+    url: *const c_char,
+    fallback: *const c_char,
+    properties: usize,
+);
+type SetStylePropertyFn =
+    unsafe extern "C" fn(style: usize, property: *mut RawProperty, transition: bool);
+type GetPanelFromHandleFn =
+    unsafe extern "C" fn(engine: usize, handle: *const PanelHandle) -> usize;
 type SetVisibleFn = unsafe extern "C" fn(thisptr: usize, visible: bool);
 type SetParentFn = unsafe extern "C" fn(thisptr: usize, parent: usize);
 type AllocFn = unsafe extern "C" fn(thisptr: usize, size: usize) -> usize;
@@ -98,18 +109,13 @@ struct Allocator {
 
 impl Allocator {
     fn load(offsets: &NativeOffsets) -> Option<Self> {
-        let mut handle = unsafe {
-            libc::dlopen(
-                c"libtier0.so".as_ptr(),
-                libc::RTLD_LAZY | libc::RTLD_NOLOAD,
-            )
-        };
+        let mut handle =
+            unsafe { libc::dlopen(c"libtier0.so".as_ptr(), libc::RTLD_LAZY | libc::RTLD_NOLOAD) };
         if handle.is_null() {
             if let Some(module) = platform::find_module("libtier0.so") {
                 if let Ok(path) = CString::new(module.path().to_string_lossy().as_bytes()) {
-                    handle = unsafe {
-                        libc::dlopen(path.as_ptr(), libc::RTLD_LAZY | libc::RTLD_NOLOAD)
-                    };
+                    handle =
+                        unsafe { libc::dlopen(path.as_ptr(), libc::RTLD_LAZY | libc::RTLD_NOLOAD) };
                 }
             }
         }
@@ -275,13 +281,7 @@ impl NativeHud {
 
     /// Updates the native panels. Returns `false` while the native path is not
     /// usable, so the caller can keep the JS panels as a fallback.
-    pub fn update(
-        &mut self,
-        engine: usize,
-        hud: usize,
-        frame: &Frame,
-        in_game: bool,
-    ) -> bool {
+    pub fn update(&mut self, engine: usize, hud: usize, frame: &Frame, in_game: bool) -> bool {
         if !self.ensure_symbols() {
             let message = self
                 .symbols_error
@@ -446,7 +446,8 @@ impl NativeHud {
             unsafe { transmute(self.offsets.style_symbol_constructor) };
         let mut symbols = [0xFFu8; STYLE_COUNT];
         for (index, name) in STYLE_SYMBOL_NAMES.iter().enumerate() {
-            let name_c = CString::new(*name).map_err(|_| format!("{name} is not a valid C string"))?;
+            let name_c =
+                CString::new(*name).map_err(|_| format!("{name} is not a valid C string"))?;
             let mut symbol = 0xFFu8;
             unsafe { constructor(&mut symbol, name_c.as_ptr(), true) };
             if symbol == 0xFF {
@@ -828,7 +829,8 @@ impl NativeHud {
         if !handle.is_valid() || engine == 0 {
             return None;
         }
-        let function: GetPanelFromHandleFn = unsafe { transmute(self.offsets.get_panel_from_handle) };
+        let function: GetPanelFromHandleFn =
+            unsafe { transmute(self.offsets.get_panel_from_handle) };
         let panel = unsafe { function(engine, &handle) };
         (panel != 0).then_some(panel)
     }
@@ -951,13 +953,7 @@ impl NativeHud {
         self.set_image_svg_impl(panel, url, texture_height, None);
     }
 
-    fn set_image_svg_colored(
-        &self,
-        panel: usize,
-        url: &CStr,
-        texture_height: i32,
-        fill: [u8; 4],
-    ) {
+    fn set_image_svg_colored(&self, panel: usize, url: &CStr, texture_height: i32, fill: [u8; 4]) {
         self.set_image_svg_impl(panel, url, texture_height, Some(fill));
     }
 
@@ -1022,7 +1018,10 @@ impl NativeHud {
 
     fn property(&self, index: usize) -> Option<RawProperty> {
         let symbols = self.symbols.as_ref()?;
-        Some(RawProperty::new(self.offsets.style_vmts[index], symbols[index]))
+        Some(RawProperty::new(
+            self.offsets.style_vmts[index],
+            symbols[index],
+        ))
     }
 
     fn set_width_percent(&self, panel: usize, value: f32) {
@@ -1085,7 +1084,11 @@ impl NativeHud {
             return;
         };
         unsafe {
-            std::ptr::copy_nonoverlapping(FONT_FAMILY.as_ptr(), family as *mut u8, FONT_FAMILY.len());
+            std::ptr::copy_nonoverlapping(
+                FONT_FAMILY.as_ptr(),
+                family as *mut u8,
+                FONT_FAMILY.len(),
+            );
             std::ptr::write((family + FONT_FAMILY.len()) as *mut u8, 0);
         }
 
@@ -1174,13 +1177,7 @@ impl NativeHud {
         );
         let function: RunScriptFn = unsafe { transmute(self.offsets.run_script) };
         unsafe {
-            function(
-                engine,
-                context,
-                script.as_ptr(),
-                c"".as_ptr(),
-                1,
-            );
+            function(engine, context, script.as_ptr(), c"".as_ptr(), 1);
         }
     }
 }
@@ -1221,9 +1218,12 @@ fn read_style_symbols(map: usize) -> Result<[u8; STYLE_COUNT], String> {
         let Some(name) = platform::read_cstring(key, 256) else {
             continue;
         };
-        if let Some(target) = STYLE_SYMBOL_NAMES.iter().position(|candidate| *candidate == name) {
-            symbols[target] =
-                read_value::<u8>(node + 24).ok_or_else(|| format!("cannot read value at {node:#x}"))?;
+        if let Some(target) = STYLE_SYMBOL_NAMES
+            .iter()
+            .position(|candidate| *candidate == name)
+        {
+            symbols[target] = read_value::<u8>(node + 24)
+                .ok_or_else(|| format!("cannot read value at {node:#x}"))?;
         }
     }
 
@@ -1264,8 +1264,14 @@ mod tests {
 
     #[test]
     fn plant_colours_match_osiris() {
-        assert_eq!(plant_colors(Some(true)), ([0, 77, 0, 127], [0, 180, 0, 255]));
-        assert_eq!(plant_colors(Some(false)), ([77, 0, 0, 127], [255, 0, 0, 255]));
+        assert_eq!(
+            plant_colors(Some(true)),
+            ([0, 77, 0, 127], [0, 180, 0, 255])
+        );
+        assert_eq!(
+            plant_colors(Some(false)),
+            ([77, 0, 0, 127], [255, 0, 0, 255])
+        );
         assert_eq!(plant_colors(None), ([0, 0, 0, 127], [255, 255, 255, 255]));
     }
 

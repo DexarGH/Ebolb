@@ -342,6 +342,8 @@ pub struct Offsets {
     pub world: Option<schema::WorldOffsets>,
     /// Schema-derived observer/name fields for the spectator list.
     pub spectators: Option<schema::SpectatorOffsets>,
+    /// Schema-derived controller fields for the game-info HUD.
+    pub game_info: Option<schema::GameInfoOffsets>,
     /// Schema-derived entity fields for the actual day/night transition.
     pub lighting: Option<schema::LightingOffsets>,
     /// Live `CCSGOInput` object, found through RTTI. `None` means the aimbot
@@ -499,6 +501,7 @@ impl Offsets {
             aim: None,
             world: None,
             spectators: None,
+            game_info: None,
             lighting: None,
             input: None,
         })
@@ -739,10 +742,7 @@ impl Offsets {
         // `view_render` only enables the game-thread hook; the player-color
         // pair only refines `player_or_team`. Without them the runtime still
         // runs, falling back to polling and team colors respectively.
-        resolver
-            .missing
-            .names
-            .retain(|name| !is_optional(name));
+        resolver.missing.names.retain(|name| !is_optional(name));
 
         if !resolver.missing.is_empty() {
             return Err(resolver.missing);
@@ -792,6 +792,7 @@ impl Offsets {
             aim: None,
             world: None,
             spectators: None,
+            game_info: None,
             lighting: None,
             input: None,
         })

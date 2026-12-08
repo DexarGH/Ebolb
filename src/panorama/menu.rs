@@ -541,6 +541,14 @@ fn menu_data(config: &Config) -> String {
 
     let hud = vec![
         module_js(
+            "game_info",
+            "Game Info",
+            "Ping, FPS, CPU, GPU and memory",
+            "game_info.enabled",
+            config.game_info_enabled,
+            Vec::new(),
+        ),
+        module_js(
             "spectator_list",
             "Spectator List",
             "Players currently spectating you",

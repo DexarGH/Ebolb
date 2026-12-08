@@ -1931,6 +1931,13 @@ fn build(config: &Config) -> Vec<Tab> {
                     ],
                 ),
                 module(
+                    "Game Info",
+                    "Ping, FPS, CPU, GPU and memory",
+                    "game_info.enabled",
+                    config.game_info_enabled,
+                    Vec::new(),
+                ),
+                module(
                     "Spectator List",
                     "Players currently spectating you",
                     "spectator_list.enabled",
@@ -2679,6 +2686,18 @@ mod tests {
         for expected in ["ESP", "World", "HUD", "Misc", "Combat"] {
             assert!(labels.contains(&expected), "missing tab {expected}");
         }
+    }
+
+    #[test]
+    fn hud_tab_has_game_info() {
+        let tabs = build(&Config::default());
+        let hud = tabs.iter().find(|tab| tab.label == "HUD").unwrap();
+        assert!(
+            hud.modules
+                .iter()
+                .any(|module| module.key == "game_info.enabled"),
+            "HUD tab is missing Game Info"
+        );
     }
 }
 

@@ -42,7 +42,7 @@ pub const CREATE_SCRIPT: &str = r##"(function(){
   var bombHost = score || host;
   try { hud.SetAttributeString('vk_hud_diag', 'team=' + (team ? 1 : 0) + ' score=' + (score ? 1 : 0) + ' status=' + (bombStatus ? 1 : 0) + ' planted=' + (planted ? 1 : 0)); } catch (e) {}
   var root = find(host, 'VK_HUD_ROOT');
-  if (root && find(root, 'VK_FovCircle') && find(root, 'VK_Spectators') && find(bombHost, 'VK_BombTimer') && find(bombHost, 'VK_PlantAlert')) {
+  if (root && find(root, 'VK_FovCircle') && find(root, 'VK_Spectators') && find(root, 'VK_GameInfo') && find(bombHost, 'VK_BombTimer') && find(bombHost, 'VK_PlantAlert')) {
     hud.SetAttributeString('vk_hud_ready', '1');
     return;
   }
@@ -179,6 +179,45 @@ pub const CREATE_SCRIPT: &str = r##"(function(){
   });
   fov.visible = false;
 
+  var info = $.CreatePanel('Panel', root, 'VK_GameInfo', {
+    hittest: false,
+    style: 'width:360px; height:154px; horizontal-align:center; vertical-align:bottom; margin-bottom:25px; flow-children:none; z-index:30;'
+  });
+  info.visible = false;
+  var mkBlock = function (id, align, vAlign, ml, mr, mt, mb, flow) {
+    return $.CreatePanel('Panel', info, id, {
+      hittest: false,
+      style: 'width:fit-children; height:fit-children; horizontal-align:' + align + '; vertical-align:' + vAlign + '; margin-left:' + ml + 'px; margin-right:' + mr + 'px; margin-top:' + mt + 'px; margin-bottom:' + mb + 'px; flow-children:' + (flow || 'down') + ';'
+    });
+  };
+  var mkLine = function (parent, id, text, style) {
+    return $.CreatePanel('Label', parent, id, {
+      hittest: false,
+      text: text,
+      style: style
+    });
+  };
+  var mkMetric = function (parent, id, titleId, text, valueId, gap, valueStyle) {
+    var metric = $.CreatePanel('Panel', parent, id, {
+      hittest: false,
+      style: 'width:fit-children; height:fit-children; flow-children:right; margin-right:' + gap + 'px;'
+    });
+    mkLine(metric, titleId, text, title + 'margin-right:3px;');
+    mkLine(metric, valueId, '--', valueStyle || value);
+  };
+  var title = 'width:auto; font-family:Stratum2 Bold TF, "Arial Unicode MS"; font-size:9px; letter-spacing:1.2px; color:#8ea0adff; text-shadow:0px 1px 2px 2 #000000ff; white-space:nowrap; vertical-align:center;';
+  var value = 'width:auto; font-family:Stratum2 Bold TF, "Arial Unicode MS"; font-size:17px; color:#f4f8fbff; text-shadow:0px 1px 2px 2 #000000ff; white-space:nowrap; vertical-align:center;';
+  var tl = mkBlock('VK_GI_TopLeft', 'left', 'top', 18, 0, 104, 0, 'right');
+  mkMetric(tl, 'VK_GI_PingMetric', 'VK_GI_PingTitle', 'PING', 'VK_GI_Ping', 4);
+  mkMetric(tl, 'VK_GI_LossMetric', 'VK_GI_LossTitle', 'LOSS', 'VK_GI_Loss', 0);
+  var tr = mkBlock('VK_GI_TopRight', 'right', 'top', 0, 18, 104, 0, 'right');
+  mkMetric(tr, 'VK_GI_FpsMetric', 'VK_GI_FpsTitle', 'FPS', 'VK_GI_Fps', 4);
+  mkMetric(tr, 'VK_GI_GpuMetric', 'VK_GI_GpuTitle', 'GPU', 'VK_GI_Gpu', 0);
+  var bl = mkBlock('VK_GI_BottomLeft', 'left', 'bottom', 20, 0, 0, 0, 'right');
+  mkMetric(bl, 'VK_GI_CpuMetric', 'VK_GI_CpuTitle', 'CPU', 'VK_GI_Cpu', 0, value + 'font-size:15px;');
+  var br = mkBlock('VK_GI_BottomRight', 'right', 'bottom', 0, 20, 0, 0, 'right');
+  mkMetric(br, 'VK_GI_MemMetric', 'VK_GI_MemTitle', 'MEM', 'VK_GI_Mem', 0, value + 'font-size:15px;');
+
   hud.SetAttributeString('vk_hud_ready', '1');
 })();"##;
 
@@ -314,6 +353,57 @@ pub fn update_script(
         script.push('}');
     }
 
+    if let Some(info) = &frame.game_info {
+        let ping = info
+            .ping_ms
+            .map(|ping| format!("{ping} ms"))
+            .unwrap_or_else(|| "--".to_owned());
+        let loss = info
+            .loss_percent
+            .filter(|loss| loss.is_finite())
+            .map(|loss| format!("{:.1}%", loss.clamp(0.0, 100.0)))
+            .unwrap_or_else(|| "--".to_owned());
+        let fps = if info.fps.is_finite() && info.fps > 0.0 {
+            format!("{:.0}", info.fps.min(2000.0))
+        } else {
+            "--".to_owned()
+        };
+        let gpu = info
+            .gpu_percent
+            .filter(|gpu| gpu.is_finite())
+            .map(|gpu| format!("{:.0}%", gpu.clamp(0.0, 100.0)))
+            .unwrap_or_else(|| "--".to_owned());
+        let cpu = if info.cpu_percent.is_finite() {
+            format!("{:.1}%", info.cpu_percent.clamp(0.0, 999.0))
+        } else {
+            "--".to_owned()
+        };
+        let memory = if info.memory_mb.is_finite() && info.memory_mb > 0.0 {
+            format!("{:.0} MB", info.memory_mb)
+        } else {
+            "--".to_owned()
+        };
+
+        script.push_str("var gi=find(root,'VK_GameInfo');if(gi){gi.visible=true;");
+        for (id, text) in [
+            ("VK_GI_Ping", ping.as_str()),
+            ("VK_GI_Loss", loss.as_str()),
+            ("VK_GI_Fps", fps.as_str()),
+            ("VK_GI_Gpu", gpu.as_str()),
+            ("VK_GI_Cpu", cpu.as_str()),
+            ("VK_GI_Mem", memory.as_str()),
+        ] {
+            script.push_str("var x=find(gi,'");
+            script.push_str(id);
+            script.push_str("');if(x)x.text=");
+            script.push_str(&js_str(text));
+            script.push(';');
+        }
+        script.push('}');
+    } else {
+        script.push_str("var gi=find(root,'VK_GameInfo');if(gi)gi.visible=false;");
+    }
+
     script.push_str("})();");
     script
 }
@@ -444,7 +534,7 @@ fn js_str(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::features::{BombTimerView, PlantAlertView, PlayerBox, SpectatorView};
+    use crate::features::{BombTimerView, GameInfoView, PlantAlertView, PlayerBox, SpectatorView};
 
     #[test]
     fn empty_frame_hides_everything() {
@@ -452,6 +542,7 @@ mod tests {
         assert!(script.contains("root.visible=true"));
         assert!(script.contains("bomb.visible=false"));
         assert!(script.contains("plant.visible=false"));
+        assert!(script.contains("VK_GameInfo"));
         assert!(!script.contains("VK_ESP"));
     }
 
@@ -535,6 +626,32 @@ mod tests {
         assert!(CREATE_SCRIPT.contains("gradient(linear"));
         assert!(CREATE_SCRIPT.contains("worldBlur"));
         assert!(CREATE_SCRIPT.contains("transform:translateY(2px)"));
+    }
+
+    #[test]
+    fn game_info_renders_values_without_its_own_circle() {
+        let frame = Frame {
+            game_info: Some(GameInfoView {
+                ping_ms: Some(27),
+                loss_percent: Some(0.4),
+                fps: 238.7,
+                cpu_percent: 12.34,
+                gpu_percent: Some(41.0),
+                memory_mb: 512.0,
+            }),
+            ..Frame::default()
+        };
+        let script = update_script(&frame, true, 1920, 1080, "", false, false);
+        assert!(script.contains("VK_GameInfo"));
+        assert!(script.contains("27 ms"));
+        assert!(script.contains("0.4%"));
+        assert!(script.contains("239"));
+        assert!(script.contains("12.3%"));
+        assert!(script.contains("41%"));
+        assert!(script.contains("512 MB"));
+        assert!(!CREATE_SCRIPT.contains("VK_GI_Badge"));
+        assert!(!CREATE_SCRIPT.contains("VK_GI_VLine"));
+        assert!(!CREATE_SCRIPT.contains("border-radius:110px"));
     }
 
     #[test]
