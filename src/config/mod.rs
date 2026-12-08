@@ -922,8 +922,6 @@ pub struct RcsSettings {
     /// `0..=1` multiplier for the pitch/yaw correction.
     pub strength_pitch: f32,
     pub strength_yaw: f32,
-    /// `1.0` applies the correction in one tick; larger values spread it out.
-    pub smooth: f32,
     /// Scale for the per-axis acceleration limits (deadlocked's
     /// `AccelTuning`). `0` disables the acceleration model and writes the
     /// whole correction in one tick.
@@ -931,8 +929,6 @@ pub struct RcsSettings {
     /// Per-axis multipliers for the acceleration limits.
     pub accel_pitch: f32,
     pub accel_yaw: f32,
-    /// Do not fight the aimbot when both are active.
-    pub only_when_aimbot_inactive: bool,
 }
 
 impl Default for RcsSettings {
@@ -941,11 +937,9 @@ impl Default for RcsSettings {
             enabled: false,
             strength_pitch: 0.5,
             strength_yaw: 0.5,
-            smooth: 1.0,
             acceleration: 1.0,
             accel_pitch: 1.0,
             accel_yaw: 1.0,
-            only_when_aimbot_inactive: true,
         }
     }
 }
@@ -957,15 +951,9 @@ impl RcsSettings {
         let _ = writeln!(output, "rcs.enabled = {}", self.enabled);
         let _ = writeln!(output, "rcs.strength_pitch = {}", self.strength_pitch);
         let _ = writeln!(output, "rcs.strength_yaw = {}", self.strength_yaw);
-        let _ = writeln!(output, "rcs.smooth = {}", self.smooth);
         let _ = writeln!(output, "rcs.acceleration = {}", self.acceleration);
         let _ = writeln!(output, "rcs.accel_pitch = {}", self.accel_pitch);
         let _ = writeln!(output, "rcs.accel_yaw = {}", self.accel_yaw);
-        let _ = writeln!(
-            output,
-            "rcs.only_when_aimbot_inactive = {}",
-            self.only_when_aimbot_inactive
-        );
     }
 
     fn parse(&mut self, name: &str, value: &str) -> bool {
@@ -977,13 +965,11 @@ impl RcsSettings {
             "strength_yaw" => {
                 self.strength_yaw = parse_f32(value, self.strength_yaw).clamp(0.0, 1.0)
             }
-            "smooth" => self.smooth = parse_f32(value, self.smooth).clamp(1.0, 20.0),
             "acceleration" => {
                 self.acceleration = parse_f32(value, self.acceleration).clamp(0.0, 2.0)
             }
             "accel_pitch" => self.accel_pitch = parse_f32(value, self.accel_pitch).clamp(0.05, 4.0),
             "accel_yaw" => self.accel_yaw = parse_f32(value, self.accel_yaw).clamp(0.05, 4.0),
-            "only_when_aimbot_inactive" => self.only_when_aimbot_inactive = parse_bool(value),
             _ => return false,
         }
         true
@@ -1636,11 +1622,9 @@ mod tests {
                 enabled: true,
                 strength_pitch: 0.75,
                 strength_yaw: 0.6,
-                smooth: 2.0,
                 acceleration: 0.5,
                 accel_pitch: 1.5,
                 accel_yaw: 0.8,
-                only_when_aimbot_inactive: false,
             },
             auto_bhop_enabled: true,
             grenade_predict_enabled: true,

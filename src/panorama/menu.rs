@@ -835,16 +835,6 @@ fn menu_data(config: &Config) -> String {
                 "",
             ),
             number_js(
-                "Smooth",
-                "rcs.smooth",
-                config.rcs.smooth,
-                1.0,
-                20.0,
-                0.1,
-                2,
-                "x",
-            ),
-            number_js(
                 "Acceleration",
                 "rcs.acceleration",
                 config.rcs.acceleration,

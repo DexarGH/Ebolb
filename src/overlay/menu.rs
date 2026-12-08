@@ -2211,16 +2211,6 @@ fn build(config: &Config) -> Vec<Tab> {
                             "",
                         ),
                         number(
-                            "Smooth",
-                            "rcs.smooth",
-                            config.rcs.smooth,
-                            1.0,
-                            20.0,
-                            0.1,
-                            2,
-                            "x",
-                        ),
-                        number(
                             "Acceleration",
                             "rcs.acceleration",
                             config.rcs.acceleration,

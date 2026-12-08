@@ -11,6 +11,7 @@ use std::mem::size_of;
 use crate::config::{AimSettings, AimTargetingMode};
 use crate::cs2::schema::AimOffsets;
 use crate::features::aimbot::{angle_delta, angles_from_vector, angles_to_fov, vec2_clamp};
+use crate::game::rcs::RcsState;
 use crate::game::{Game, Snapshot, Vec2, Vec3};
 use crate::platform;
 
@@ -23,10 +24,23 @@ const MAX_BONES: u8 = 96;
 pub struct AimbotState {
     step: Vec2,
     pub target: Option<usize>,
+    /// Last aim punch (sniper zeroed, recoil doubled) used by the aimbot. Some
+    /// builds briefly return a zero punch cache right after the first shot;
+    /// keeping the previous value avoids aiming high for that tick, matching
+    /// deadlocked's `Target::previous_aim_punch`.
+    previous_aim_punch: Vec2,
 }
 
 impl AimbotState {
     pub fn reset(&mut self) {
+        self.step = Vec2::ZERO;
+        self.target = None;
+        self.previous_aim_punch = Vec2::ZERO;
+    }
+
+    /// Clears only the per-tick aiming state, keeping the punch baseline so a
+    /// frame without a target does not lose the stale-punch fallback.
+    fn clear_target(&mut self) {
         self.step = Vec2::ZERO;
         self.target = None;
     }
@@ -78,6 +92,7 @@ impl Game<'_> {
         settings: &AimSettings,
         world: &Snapshot,
         state: &mut AimbotState,
+        recoil: &mut RcsState,
     ) -> bool {
         if !self.game_thread {
             state.reset();
@@ -105,18 +120,19 @@ impl Game<'_> {
             return false;
         };
 
-        if aim.shots_fired > 0 {
-            // A failed read is treated as "no shots fired yet"; a negative or
-            // absurdly large value is almost certainly a stale/wrong offset and
-            // must not disable aiming.
-            let shots = self
-                .read_field::<i32>(local_pawn, aim.shots_fired)
+        // A failed read is treated as "no shots fired yet"; a negative or
+        // absurdly large value is almost certainly a stale/wrong offset and
+        // must not disable aiming.
+        let shots_fired = if aim.shots_fired > 0 {
+            self.read_field::<i32>(local_pawn, aim.shots_fired)
                 .unwrap_or(0)
-                .max(0);
-            if shots < settings.start_bullet && settings.start_bullet > 0 {
-                state.reset();
-                return false;
-            }
+                .max(0)
+        } else {
+            0
+        };
+        if shots_fired < settings.start_bullet && settings.start_bullet > 0 {
+            state.reset();
+            return false;
         }
 
         if settings.flash_check && aim.flash_duration > 0 {
@@ -145,11 +161,22 @@ impl Game<'_> {
             return false;
         }
 
+        // Recoil punch used to compensate the angle. Snipers expose no usable
+        // punch. If the cache transiently reads zero after the first shot, keep
+        // the previous sample instead of dropping the compensation, exactly like
+        // deadlocked's `previous_aim_punch` fallback.
+        let raw_punch = self.aim_punch(local_pawn, aim);
         let aim_punch = if weapon_class == WeaponClass::Sniper {
             Vec2::ZERO
         } else {
-            self.aim_punch(local_pawn, aim) * 2.0
+            let punch = raw_punch * 2.0;
+            if punch.length() == 0.0 && shots_fired > 1 {
+                state.previous_aim_punch
+            } else {
+                punch
+            }
         };
+        state.previous_aim_punch = aim_punch;
 
         state.target = None;
         let prediction_time = settings.prediction_time.clamp(0.0, 0.25);
@@ -245,7 +272,7 @@ impl Game<'_> {
         }
 
         let Some((target_angle, _fov, _distance)) = best else {
-            state.reset();
+            state.clear_target();
             return false;
         };
 
@@ -268,7 +295,14 @@ impl Game<'_> {
             return false;
         }
 
-        self.write_angles(local_pawn, aim, next)
+        let wrote = self.write_angles(local_pawn, aim, next);
+        if wrote {
+            // The aimbot and RCS write the same view-angle fields. Hand the
+            // recoil controller the punch the aimbot just compensated so its
+            // next tick does not see a stale baseline and apply a large jump.
+            recoil.sync_punch(raw_punch, weapon_class, shots_fired);
+        }
+        wrote
     }
 
     pub(crate) unsafe fn angle_to_target(&self, eye: Vec3, point: Vec3, aim_punch: Vec2) -> Vec2 {

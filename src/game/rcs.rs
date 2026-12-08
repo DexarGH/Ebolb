@@ -8,9 +8,10 @@
 //! itself; `strength` scales it, `smooth` spreads it and the acceleration
 //! limits from deadlocked's `math.rs` keep every tick's step from jumping.
 //!
-//! RCS only runs when the aimbot is not writing angles (both would fight for
-//! the same field) and only while the local player has fired at least one
-//! bullet since the last reset.
+//! It runs alongside the aimbot: the aimbot re-bases [`RcsState::previous`] on
+//! the punch it compensated ([`RcsState::sync_punch`]), so the next RCS tick
+//! sees no stale delta. RCS only acts while the local player has fired at least
+//! one bullet since the last reset.
 
 use std::collections::VecDeque;
 
@@ -92,6 +93,34 @@ impl RcsState {
         self.velocity = Vec2::ZERO;
         self.accel_history.clear();
     }
+
+    /// Re-bases the recoil baseline on the punch the aimbot just used.
+    ///
+    /// The aimbot writes the same view-angle fields as RCS, so when it aims for
+    /// a tick the recoil controller never observes that punch change on its own.
+    /// Storing it here keeps the next RCS delta continuous instead of applying
+    /// a large correction for a recoil offset that was already compensated.
+    /// Sniper punch is zeroed and a transient zero read after the first shot
+    /// keeps the previous sample, mirroring [`Self::rcs`]'s own rules.
+    pub(crate) fn sync_punch(&mut self, punch: Vec2, weapon_class: WeaponClass, shots_fired: i32) {
+        let punch = if weapon_class == WeaponClass::Sniper {
+            Vec2::ZERO
+        } else {
+            punch
+        };
+        self.previous = if punch.length() == 0.0 && shots_fired > 1 {
+            self.previous
+        } else {
+            punch
+        };
+
+        // The aimbot already compensated this tick's recoil, so any correction
+        // still owed by earlier RCS ticks would double-apply on top of it. Drop
+        // the pending step and smoothing history; RCS resumes cleanly on the
+        // first tick the aimbot does not write.
+        self.unaccounted = Vec2::ZERO;
+        self.reset_smoothing();
+    }
 }
 
 impl Game<'_> {
@@ -101,7 +130,6 @@ impl Game<'_> {
         &self,
         settings: &RcsSettings,
         world: &Snapshot,
-        aim_active: bool,
         state: &mut RcsState,
     ) -> bool {
         if !self.game_thread {
@@ -109,10 +137,6 @@ impl Game<'_> {
         }
         if !settings.enabled {
             state.reset();
-            return false;
-        }
-        if settings.only_when_aimbot_inactive && aim_active {
-            // Aimbot wrote angles this tick; RCS stays idle to avoid fighting.
             return false;
         }
 
@@ -180,7 +204,7 @@ impl Game<'_> {
             return false;
         }
 
-        let smooth = settings.smooth.clamp(1.0, 20.0);
+        let smooth = 1.0;
         // Deadlocked's mouse path turns the punch delta into a view-angle
         // correction with a negated pitch: `mouse_angle.y =
         // -(aim_punch.x - previous.x)`. Reproduce that sign here so the RCS
@@ -299,6 +323,36 @@ mod tests {
         assert!(step > 0.0 && step < desired.x, "{step}");
         state.velocity = state.velocity + Vec2::new(step, 0.0);
         assert!(state.velocity.x < desired.x);
+    }
+
+    #[test]
+    fn sync_punch_rebases_the_baseline() {
+        let mut state = RcsState {
+            previous: Vec2::new(1.0, 1.0),
+            unaccounted: Vec2::new(0.5, 0.5),
+            velocity: Vec2::new(0.2, 0.2),
+            accel_history: VecDeque::from([Vec2::new(0.1, 0.1)]),
+        };
+        state.sync_punch(Vec2::new(0.4, -0.2), WeaponClass::Rifle, 3);
+        assert_eq!(state.previous, Vec2::new(0.4, -0.2));
+        // The aimbot took over this tick, so leftover work is discarded.
+        assert_eq!(state.unaccounted, Vec2::ZERO);
+        assert_eq!(state.velocity, Vec2::ZERO);
+        assert!(state.accel_history.is_empty());
+
+        // A transient zero after the first shot keeps the previous sample.
+        state.sync_punch(Vec2::ZERO, WeaponClass::Rifle, 3);
+        assert_eq!(state.previous, Vec2::new(0.4, -0.2));
+
+        // Sniper punch is zeroed before the stale guard, so with shots already
+        // fired the previous sample is kept (same rule as the RCS loop).
+        state.sync_punch(Vec2::new(5.0, 5.0), WeaponClass::Sniper, 3);
+        assert_eq!(state.previous, Vec2::new(0.4, -0.2));
+
+        // With no shot fired there is nothing to keep, so it settles to zero.
+        let mut fresh = RcsState::default();
+        fresh.sync_punch(Vec2::new(5.0, 5.0), WeaponClass::Sniper, 0);
+        assert_eq!(fresh.previous, Vec2::ZERO);
     }
 
     #[test]

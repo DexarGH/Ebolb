@@ -338,7 +338,7 @@ impl Shared {
             self.aimbot.reset();
             false
         } else if aim_active {
-            unsafe { game.aimbot(aim, &snapshot, &mut self.aimbot) }
+            unsafe { game.aimbot(aim, &snapshot, &mut self.aimbot, &mut self.rcs) }
         } else {
             self.aimbot.reset();
             false
@@ -354,14 +354,7 @@ impl Shared {
         let rcs_wrote = if !game_thread {
             false
         } else if settings.rcs.enabled && !ui_open {
-            // Recoil control writes the same angle fields as the aimbot, so it
-            // only runs while the aimbot is idle. Do not call into it (and thus
-            // write angles) when the aimbot already wrote this tick.
-            if aim_wrote && settings.rcs.only_when_aimbot_inactive {
-                false
-            } else {
-                unsafe { game.rcs(&settings.rcs, &snapshot, aim_wrote, &mut self.rcs) }
-            }
+            unsafe { game.rcs(&settings.rcs, &snapshot, &mut self.rcs) }
         } else {
             self.rcs.reset();
             false
