@@ -19,7 +19,7 @@ use crate::build::CLIENT_MODULE;
 use crate::config::{TriggerbotAfterShotMode, TriggerbotHeadMode, TriggerbotSettings};
 use crate::cs2::input::InputOffsets;
 use crate::cs2::{patterns, schema::AimOffsets};
-use crate::features::aimbot::angles_to_fov;
+use crate::features::aimbot::{angle_delta, angles_to_fov, vec2_clamp};
 use crate::game::aimbot::WeaponClass;
 use crate::game::{add, Game, Snapshot, Vec2, Vec3, MAX_HEALTH};
 use crate::pattern::{self, Resolved};
@@ -37,8 +37,6 @@ const IN_JUMP: u64 = 1 << 1;
 const CREATE_MOVE_INDEX: usize = 6;
 /// Skeleton index of the head bone (same table as deadlocked).
 const HEAD_BONE: u8 = 7;
-/// Maximum angular distance, in degrees, that the micro adjustment may cover.
-const MICRO_ADJUST_FOV: f32 = 3.0;
 /// Angular window, in degrees, in which the head counts as realistically
 /// reachable for the `smart` mode. Beyond it the body is accepted instead.
 const SMART_HEAD_WINDOW: f32 = 1.5;
@@ -480,7 +478,7 @@ impl Game<'_> {
             return false;
         }
         if settings.micro_adjust {
-            self.micro_adjust_to_head(local_pawn, target, world, aim);
+            self.micro_adjust_to_head(settings, local_pawn, target, world, aim);
         }
         if !self.head_mode_allows(settings, local_pawn, target, world, aim) {
             state.reset_shot();
@@ -821,9 +819,12 @@ impl Game<'_> {
     }
 
     /// Snaps the view angles onto the head when the crosshair is only a few
-    /// pixels away. Returns whether angles were written.
+    /// pixels away. The correction is limited by `micro_adjust_fov` and stepped
+    /// over several ticks according to `micro_adjust_smooth`. Returns whether
+    /// angles were written.
     unsafe fn micro_adjust_to_head(
         &self,
+        settings: &TriggerbotSettings,
         local_pawn: usize,
         target: usize,
         world: &Snapshot,
@@ -836,12 +837,28 @@ impl Game<'_> {
         else {
             return false;
         };
-        if !(0.0..=MICRO_ADJUST_FOV).contains(&fov)
+        if !(0.0..=settings.micro_adjust_fov).contains(&fov)
             || !self.head_visible(local_pawn, target, world, aim)
         {
             return false;
         }
-        self.write_angles(local_pawn, aim, target_angle)
+
+        let smooth = (settings.micro_adjust_smooth + 1.0).clamp(1.0, 20.0);
+        let next = if smooth <= 1.0 {
+            target_angle
+        } else {
+            let Some(view_angles) = self.read_field::<Vec2>(local_pawn, aim.view_angles) else {
+                return self.write_angles(local_pawn, aim, target_angle);
+            };
+            let delta = angle_delta(view_angles, target_angle);
+            let mut next = view_angles + delta / smooth;
+            vec2_clamp(&mut next);
+            if !next.x.is_finite() || !next.y.is_finite() {
+                return false;
+            }
+            next
+        };
+        self.write_angles(local_pawn, aim, next)
     }
 
     /// Whether the head mode permits firing on the target under the crosshair.

@@ -769,6 +769,12 @@ pub struct TriggerbotSettings {
     /// Small, sharp correction towards the head when the crosshair is only a
     /// few pixels away from it.
     pub micro_adjust: bool,
+    /// Approach speed of the micro adjustment. `0` snaps in one tick; larger
+    /// values spread the correction over several ticks.
+    pub micro_adjust_smooth: f32,
+    /// Maximum angular distance, in degrees, that the micro adjustment may
+    /// cover.
+    pub micro_adjust_fov: f32,
     /// Minimum and maximum delay before the first shot, in milliseconds.
     pub delay_min_ms: u64,
     pub delay_max_ms: u64,
@@ -794,6 +800,8 @@ impl Default for TriggerbotSettings {
             velocity_threshold: 100.0,
             head_mode: TriggerbotHeadMode::Off,
             micro_adjust: false,
+            micro_adjust_smooth: 0.0,
+            micro_adjust_fov: 3.0,
             delay_min_ms: 100,
             delay_max_ms: 200,
             shot_duration_ms: 200,
@@ -829,6 +837,16 @@ impl TriggerbotSettings {
         );
         let _ = writeln!(output, "triggerbot.head_mode = {}", self.head_mode.as_str());
         let _ = writeln!(output, "triggerbot.micro_adjust = {}", self.micro_adjust);
+        let _ = writeln!(
+            output,
+            "triggerbot.micro_adjust_smooth = {}",
+            self.micro_adjust_smooth
+        );
+        let _ = writeln!(
+            output,
+            "triggerbot.micro_adjust_fov = {}",
+            self.micro_adjust_fov
+        );
         let _ = writeln!(output, "triggerbot.delay_min_ms = {}", self.delay_min_ms);
         let _ = writeln!(output, "triggerbot.delay_max_ms = {}", self.delay_max_ms);
         let _ = writeln!(
@@ -883,6 +901,13 @@ impl TriggerbotSettings {
                 };
             }
             "micro_adjust" => self.micro_adjust = parse_bool(value),
+            "micro_adjust_smooth" => {
+                self.micro_adjust_smooth =
+                    parse_f32(value, self.micro_adjust_smooth).clamp(0.0, 19.0)
+            }
+            "micro_adjust_fov" => {
+                self.micro_adjust_fov = parse_f32(value, self.micro_adjust_fov).clamp(0.0, 30.0)
+            }
             "delay_min_ms" => {
                 if let Ok(delay) = value.trim().parse::<u64>() {
                     self.delay_min_ms = delay.min(5_000);
@@ -1793,11 +1818,15 @@ mod tests {
 
         let (config, unknown) = Config::parse(
             "triggerbot.head_mode = smart\n\
-             triggerbot.micro_adjust = yes\n",
+             triggerbot.micro_adjust = yes\n\
+             triggerbot.micro_adjust_smooth = 4.5\n\
+             triggerbot.micro_adjust_fov = 2.5\n",
         );
         assert!(unknown.is_empty());
         assert_eq!(config.triggerbot.head_mode, TriggerbotHeadMode::Smart);
         assert!(config.triggerbot.micro_adjust);
+        assert_eq!(config.triggerbot.micro_adjust_smooth, 4.5);
+        assert_eq!(config.triggerbot.micro_adjust_fov, 2.5);
 
         // The old boolean key keeps working.
         let (config, unknown) = Config::parse("triggerbot.head_only = yes\n");
