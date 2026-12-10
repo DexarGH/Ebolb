@@ -135,6 +135,9 @@ impl Game<'_> {
         if !self.game_thread {
             return false;
         }
+        // Drop last tick's target first; it is only re-set when this tick
+        // produces a correction to re-apply before CreateMove.
+        super::triggerbot::clear_rcs_angles();
         if !settings.enabled {
             state.reset();
             return false;
@@ -274,7 +277,11 @@ impl Game<'_> {
             state.reset();
             return false;
         }
-        self.write_angles(local_pawn, aim, next)
+        let wrote = self.write_angles(local_pawn, aim, next);
+        if wrote {
+            super::triggerbot::publish_rcs_angles(next);
+        }
+        wrote
     }
 }
 

@@ -12,7 +12,7 @@
 //! flag; the hook only reads that flag, so it never takes the `SHARED` mutex.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::build::CLIENT_MODULE;
@@ -79,6 +79,15 @@ static JUMP: AtomicBool = AtomicBool::new(false);
 /// other command instead of being held down.
 static JUMP_PRESS: AtomicBool = AtomicBool::new(false);
 static INSTALLED: AtomicBool = AtomicBool::new(false);
+/// `CCSGOInput` instance and the byte offset of its `m_angViewAngles`.
+static INPUT_INSTANCE: AtomicUsize = AtomicUsize::new(0);
+static INPUT_VIEW_OFFSET: AtomicUsize = AtomicUsize::new(0);
+/// The angle RCS last computed, re-applied to the input immediately before the
+/// original `CreateMove` so the command is rebuilt from the compensated angle
+/// instead of the engine's reset value.
+static RCS_ANGLES_X: AtomicU32 = AtomicU32::new(0);
+static RCS_ANGLES_Y: AtomicU32 = AtomicU32::new(0);
+static RCS_ANGLES_VALID: AtomicBool = AtomicBool::new(false);
 
 /// Per-tick triggerbot state, mirroring deadlocked's `Triggerbot`.
 #[derive(Clone, Debug)]
@@ -300,6 +309,8 @@ pub unsafe fn install(input: InputOffsets, controller_global: usize) -> bool {
     GET_CURRENT_SEQUENCE.store(get_sequence, Ordering::SeqCst);
     GET_CUSER_CMD.store(get_cmd, Ordering::SeqCst);
     CONTROLLER_GLOBAL.store(controller_global, Ordering::SeqCst);
+    INPUT_INSTANCE.store(input.instance, Ordering::SeqCst);
+    INPUT_VIEW_OFFSET.store(input.view_angles.max(0) as usize, Ordering::SeqCst);
     INSTALLED.store(true, Ordering::SeqCst);
     true
 }
@@ -352,6 +363,62 @@ fn vtable_index(vtable: usize, function: usize) -> Option<usize> {
     None
 }
 
+/// Publishes the compensated view angle the next `CreateMove` should keep.
+pub(crate) fn publish_rcs_angles(angles: Vec2) {
+    if !angles.x.is_finite() || !angles.y.is_finite() {
+        return;
+    }
+    RCS_ANGLES_X.store(angles.x.to_bits(), Ordering::SeqCst);
+    RCS_ANGLES_Y.store(angles.y.to_bits(), Ordering::SeqCst);
+    RCS_ANGLES_VALID.store(true, Ordering::SeqCst);
+}
+
+/// Drops the pending angle so a stale write is not re-applied after RCS stops.
+pub(crate) fn clear_rcs_angles() {
+    RCS_ANGLES_VALID.store(false, Ordering::SeqCst);
+}
+
+fn pending_rcs_angles() -> Option<Vec2> {
+    if !RCS_ANGLES_VALID.load(Ordering::SeqCst) {
+        return None;
+    }
+    let angles = Vec2 {
+        x: f32::from_bits(RCS_ANGLES_X.load(Ordering::SeqCst)),
+        y: f32::from_bits(RCS_ANGLES_Y.load(Ordering::SeqCst)),
+    };
+    if !angles.x.is_finite() || !angles.y.is_finite() {
+        return None;
+    }
+    Some(angles)
+}
+
+/// Writes the pending RCS angle into `CCSGOInput::m_angViewAngles`.
+///
+/// The render-time write is overwritten by the input processing that runs
+/// before the next `CreateMove`, so the angle is restored right before the
+/// original builds the command.
+unsafe fn apply_input_angles() {
+    let Some(angles) = pending_rcs_angles() else {
+        return;
+    };
+    let instance = INPUT_INSTANCE.load(Ordering::SeqCst);
+    let offset = INPUT_VIEW_OFFSET.load(Ordering::SeqCst);
+    if instance == 0 || offset == 0 {
+        return;
+    }
+    let Some(address) = instance.checked_add(offset) else {
+        return;
+    };
+    if !platform::contains_readable(
+        &platform::readable_ranges(),
+        address,
+        std::mem::size_of::<Vec2>(),
+    ) {
+        return;
+    }
+    std::ptr::write(address as *mut Vec2, angles);
+}
+
 unsafe extern "C" fn create_move_hook(this: *mut c_void, slot: i32, active: bool) -> bool {
     let _hook = crate::runtime::HookCall::new();
     let original = ORIGINAL.load(Ordering::SeqCst);
@@ -359,6 +426,7 @@ unsafe extern "C" fn create_move_hook(this: *mut c_void, slot: i32, active: bool
         return false;
     }
     let original: CreateMove = std::mem::transmute(original);
+    apply_input_angles();
     let result = original(this, slot, active);
 
     // Set the buttons *after* the original CreateMove: the original rebuilds

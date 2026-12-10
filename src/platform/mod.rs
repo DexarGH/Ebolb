@@ -128,6 +128,11 @@ impl Process {
     pub fn find_module(&self, name: &str) -> Option<Module> {
         self.imp.find_module(name)
     }
+
+    /// Sorted, merged readable ranges of the target process (one snapshot).
+    pub fn readable_ranges(&self) -> Vec<(usize, usize)> {
+        self.imp.readable_ranges().unwrap_or_default()
+    }
 }
 
 /// Finds a module by file name (`libclient.so`, ...).

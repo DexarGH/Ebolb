@@ -429,7 +429,7 @@ impl Game<'_> {
     }
 
     pub(crate) unsafe fn aim_punch(&self, pawn: usize, aim: &AimOffsets) -> Vec2 {
-        if aim.aim_punch_services <= 0 || aim.aim_punch_cache <= 0 {
+        if aim.aim_punch_services <= 0 {
             return Vec2::ZERO;
         }
         let Some(services_address) = super::add(pawn, aim.aim_punch_services) else {
@@ -438,27 +438,54 @@ impl Game<'_> {
         let Some(services) = platform::read_ptr(services_address) else {
             return Vec2::ZERO;
         };
-        let Some(cache) = services.checked_add(aim.aim_punch_cache as usize) else {
-            return Vec2::ZERO;
-        };
+
+        // `cached` (the vector) is the live per-tick punch the camera uses; the
+        // `m_predictableBaseAngle` base is mostly zero and only refreshes every
+        // few ticks, so it cannot drive per-tick compensation. Use the live
+        // value and keep the base only as a last resort.
+        let predicted = self.read_angle_at(services, aim.predictable_base_angle);
+        let cached = self.read_cached_punch(services, aim);
+        cached.or(predicted).unwrap_or_default()
+    }
+
+    unsafe fn read_angle_at(&self, base: usize, offset: i32) -> Option<Vec2> {
+        if offset <= 0 {
+            return None;
+        }
+        let address = base.checked_add(offset as usize)?;
+        if !self.readable(address, size_of::<Vec2>()) {
+            return None;
+        }
+        let angle = platform::read::<Vec2>(address)?;
+        if !angle.x.is_finite() || !angle.y.is_finite() {
+            return None;
+        }
+        Some(angle)
+    }
+
+    unsafe fn read_cached_punch(&self, services: usize, aim: &AimOffsets) -> Option<Vec2> {
+        if aim.aim_punch_cache <= 0 {
+            return None;
+        }
+        let cache = services.checked_add(aim.aim_punch_cache as usize)?;
         if !self.readable(cache, 0x10) {
-            return Vec2::ZERO;
+            return None;
         }
 
         let length = platform::read::<i32>(cache).unwrap_or(0);
         if length < 1 {
-            return Vec2::ZERO;
+            return None;
         }
 
         let data = platform::read_ptr(cache + 0x08).unwrap_or(0);
         if data == 0 || data > usize::MAX - 50_000 {
-            return Vec2::ZERO;
+            return None;
         }
         let address = data + (length as usize - 1) * 12;
         if !self.readable(address, size_of::<Vec2>()) {
-            return Vec2::ZERO;
+            return None;
         }
-        platform::read::<Vec2>(address).unwrap_or_default()
+        platform::read::<Vec2>(address)
     }
 
     unsafe fn read_angles(&self, entity: usize, offset: i32) -> Option<Vec2> {

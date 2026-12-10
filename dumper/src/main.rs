@@ -199,12 +199,14 @@ struct ModuleDump {
 struct Dump {
     pid: u32,
     modules: Vec<ModuleDump>,
+    /// Field tables of the punch-related schema classes, read from the target.
+    schema_punch: Vec<(String, Vec<(String, i32)>)>,
 }
 
 /// One attach/scan attempt. `Ok(None)` means the process exists but the client
 /// module is not ready yet (or its pages are still unreadable) — retry.
 fn try_dump(pid: u32) -> Result<Option<Dump>, String> {
-    let process = Process::attach(pid)?;
+    let process = std::sync::Arc::new(Process::attach(pid)?);
 
     // The client module is the gate: everything else is optional and reported
     // as "not loaded" when the game has not mapped it yet.
@@ -259,7 +261,35 @@ fn try_dump(pid: u32) -> Result<Option<Dump>, String> {
         return Ok(None);
     }
 
-    Ok(Some(Dump { pid, modules }))
+    // Walk the target's live schema for the recoil component layout. The
+    // `schema_system` signature yields the SchemaSystem pointer the same way
+    // the in-process resolver does.
+    let schema_system = modules
+        .iter()
+        .find(|dump| dump.id == ModuleId::SchemaSystem)
+        .and_then(|dump| {
+            dump.diagnostics
+                .reports
+                .iter()
+                .find(|report| report.name == "schema_system")
+                .and_then(|report| report.resolved)
+        })
+        .and_then(|resolved| match resolved {
+            Resolved::Address(address) => Some(address),
+            Resolved::Offset(_) => None,
+        });
+    let schema_punch = match schema_system {
+        Some(address) => {
+            ebolb::cs2::schema::punch_classes_remote(std::sync::Arc::clone(&process), address)
+        }
+        None => Vec::new(),
+    };
+
+    Ok(Some(Dump {
+        pid,
+        modules,
+        schema_punch,
+    }))
 }
 
 fn status(report: &PatternReport) -> String {
@@ -378,6 +408,20 @@ fn write_dump(path: &Path, dump: &Dump) -> std::io::Result<(usize, usize)> {
             written += 1;
         }
 
+        let _ = writeln!(output);
+    }
+
+    if !dump.schema_punch.is_empty() {
+        let _ = writeln!(output, "# Schema punch classes (live schema walk)");
+        for (class, fields) in &dump.schema_punch {
+            let rendered = fields
+                .iter()
+                .map(|(field, offset)| format!("{field}@{offset:#x}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let _ = writeln!(output, "# {class}: {rendered}");
+            eprintln!("schema {class}: {rendered}");
+        }
         let _ = writeln!(output);
     }
 

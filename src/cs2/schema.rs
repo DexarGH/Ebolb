@@ -75,6 +75,21 @@ pub struct AimOffsets {
     pub spotted_mask: i32,
     /// `CCSPlayer_AimPunchServices` cache vector (derived from the schema).
     pub aim_punch_cache: i32,
+    /// `CCSPlayer_AimPunchServices::m_predictableBaseAngle` (QAngle).
+    ///
+    /// The client predicts recoil locally and applies this angle to the
+    /// camera, so it is in sync with what the player sees. The networked
+    /// values (`m_unpredictableBaseAngle`, the cache vector) lag behind on
+    /// official servers.
+    pub predictable_base_angle: i32,
+    /// `CCSPlayer_AimPunchServices::m_predictableBaseTick`.
+    pub predictable_base_tick: i32,
+    /// `CCSPlayer_AimPunchServices::m_predictableBaseTickInterpAmount`.
+    pub predictable_base_tick_interp: i32,
+    /// `CCSPlayer_AimPunchServices::m_predictableBaseAngleVel`.
+    pub predictable_base_angle_vel: i32,
+    /// `CCSPlayer_AimPunchServices::m_unpredictableBaseAngle`.
+    pub unpredictable_base_angle: i32,
     /// `C_EconEntity::m_AttributeManager`.
     pub weapon_attribute_manager: i32,
     /// `C_AttributeContainer::m_Item`.
@@ -114,6 +129,11 @@ impl AimOffsets {
             spotted: 0x8,
             spotted_mask: 0xc,
             aim_punch_cache: 0x88,
+            predictable_base_angle: 0x50,
+            predictable_base_tick: 0x48,
+            predictable_base_tick_interp: 0x4c,
+            predictable_base_angle_vel: 0x5c,
+            unpredictable_base_angle: 0xa4,
             weapon_attribute_manager: 0x1218,
             weapon_item: 0x50,
             weapon_item_definition_index: 0x10c2,
@@ -177,6 +197,23 @@ impl AimOffsets {
             fallback.fov_sensitivity_adjust,
         );
         merge(&mut self.mouse_sensitivity, fallback.mouse_sensitivity);
+        merge(
+            &mut self.predictable_base_angle,
+            fallback.predictable_base_angle,
+        );
+        merge(&mut self.predictable_base_tick, fallback.predictable_base_tick);
+        merge(
+            &mut self.predictable_base_tick_interp,
+            fallback.predictable_base_tick_interp,
+        );
+        merge(
+            &mut self.predictable_base_angle_vel,
+            fallback.predictable_base_angle_vel,
+        );
+        merge(
+            &mut self.unpredictable_base_angle,
+            fallback.unpredictable_base_angle,
+        );
     }
 
     fn from_scope(scope: &ModuleScope) -> Self {
@@ -198,6 +235,23 @@ impl AimOffsets {
             spotted: field("EntitySpottedState_t", "m_bSpotted"),
             spotted_mask: field("EntitySpottedState_t", "m_bSpottedByMask"),
             aim_punch_cache,
+            predictable_base_angle: field(
+                "CCSPlayer_AimPunchServices",
+                "m_predictableBaseAngle",
+            ),
+            predictable_base_tick: field("CCSPlayer_AimPunchServices", "m_predictableBaseTick"),
+            predictable_base_tick_interp: field(
+                "CCSPlayer_AimPunchServices",
+                "m_predictableBaseTickInterpAmount",
+            ),
+            predictable_base_angle_vel: field(
+                "CCSPlayer_AimPunchServices",
+                "m_predictableBaseAngleVel",
+            ),
+            unpredictable_base_angle: field(
+                "CCSPlayer_AimPunchServices",
+                "m_unpredictableBaseAngle",
+            ),
             weapon_attribute_manager: field("C_EconEntity", "m_AttributeManager"),
             weapon_item: field("C_AttributeContainer", "m_Item"),
             weapon_item_definition_index: 0x10c2,
@@ -1039,6 +1093,43 @@ fn live_physics_offsets() -> Option<PhysicsOffsets> {
     offsets.is_ready().then_some(offsets)
 }
 
+/// Field tables of every punch-related client class, read from another
+/// process's live schema.
+///
+/// `schema_system` is the resolved `SchemaSystem` address in the target
+/// process (the same value [`resolve_aim_offsets`] computes in-process). Used
+/// by the offset dumper so the recoil layout can be inspected without
+/// injecting the cheat. Returns an empty list when the schema cannot be walked.
+pub fn punch_classes_remote(
+    process: std::sync::Arc<platform::Process>,
+    schema_system: usize,
+) -> Vec<(String, Vec<(String, i32)>)> {
+    let reader = Reader::remote(process);
+    let Some(schema) = Schema::new(&reader, schema_system) else {
+        return Vec::new();
+    };
+    let Some(client) = schema.library(CLIENT_MODULE) else {
+        return Vec::new();
+    };
+
+    let mut classes: Vec<(String, Vec<(String, i32)>)> = client
+        .classes
+        .iter()
+        .filter(|(name, _)| name.to_ascii_lowercase().contains("punch"))
+        .map(|(name, class)| {
+            let mut fields: Vec<(String, i32)> = class
+                .fields
+                .iter()
+                .map(|(field, offset)| (field.clone(), *offset))
+                .collect();
+            fields.sort_by(|a, b| a.1.cmp(&b.1).then(a.0.cmp(&b.0)));
+            (name.clone(), fields)
+        })
+        .collect();
+    classes.sort_by(|a, b| a.0.cmp(&b.0));
+    classes
+}
+
 /// Resolves the aimbot offsets from the live schema. Returns `None` when the
 /// schema module is missing, the pattern no longer matches, or the client scope
 /// cannot be found. Callers can retry and then use [`fallback_aim_offsets`].
@@ -1098,12 +1189,24 @@ pub fn resolve_game_info_offsets() -> Option<GameInfoOffsets> {
 /// the game process.
 struct Reader {
     ranges: std::sync::Arc<Vec<(usize, usize)>>,
+    /// `None` reads the current process; `Some` reads another process (used by
+    /// the offset dumper to walk the target's live schema).
+    process: Option<std::sync::Arc<platform::Process>>,
 }
 
 impl Reader {
     fn new() -> Self {
         Self {
             ranges: platform::readable_ranges(),
+            process: None,
+        }
+    }
+
+    fn remote(process: std::sync::Arc<platform::Process>) -> Self {
+        let ranges = std::sync::Arc::new(process.readable_ranges());
+        Self {
+            ranges,
+            process: Some(process),
         }
     }
 
@@ -1113,7 +1216,19 @@ impl Reader {
         {
             return None;
         }
-        unsafe { platform::read::<T>(address) }
+        match &self.process {
+            None => unsafe { platform::read::<T>(address) },
+            Some(process) => {
+                let mut value = std::mem::MaybeUninit::<T>::uninit();
+                let bytes = unsafe {
+                    std::slice::from_raw_parts_mut(
+                        value.as_mut_ptr() as *mut u8,
+                        std::mem::size_of::<T>(),
+                    )
+                };
+                process.read(address, bytes).then(|| unsafe { value.assume_init() })
+            }
+        }
     }
 
     fn pointer(&self, address: usize) -> Option<usize> {
@@ -1131,7 +1246,7 @@ impl Reader {
             if !platform::contains_readable(&self.ranges, current, 1) {
                 return None;
             }
-            let byte = unsafe { platform::read::<u8>(current)? };
+            let byte = self.read::<u8>(current)?;
             if byte == 0 {
                 break;
             }

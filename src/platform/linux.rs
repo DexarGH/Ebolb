@@ -36,7 +36,11 @@ struct Mapping {
 }
 
 fn parse_maps() -> Option<Vec<Mapping>> {
-    let maps = std::fs::read_to_string("/proc/self/maps").ok()?;
+    parse_maps_path("/proc/self/maps")
+}
+
+fn parse_maps_path(path: &str) -> Option<Vec<Mapping>> {
+    let maps = std::fs::read_to_string(path).ok()?;
     let mut mappings = Vec::new();
 
     for line in maps.lines() {
@@ -210,6 +214,26 @@ impl Process {
     pub(super) fn find_module(&self, name: &str) -> Option<Module> {
         let maps = std::fs::read_to_string(format!("/proc/{}/maps", self.pid)).ok()?;
         module_from_maps(name, &maps)
+    }
+
+    /// Sorted, merged readable ranges of the target process.
+    pub(super) fn readable_ranges(&self) -> Option<Vec<(usize, usize)>> {
+        let mappings = parse_maps_path(&format!("/proc/{}/maps", self.pid))?;
+        let mut ranges: Vec<(usize, usize)> = mappings
+            .iter()
+            .filter(|mapping| mapping.readable)
+            .map(|mapping| (mapping.start, mapping.end))
+            .collect();
+        ranges.sort_unstable();
+
+        let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+        for (start, end) in ranges {
+            match merged.last_mut() {
+                Some(last) if start <= last.1 => last.1 = last.1.max(end),
+                _ => merged.push((start, end)),
+            }
+        }
+        Some(merged)
     }
 }
 
