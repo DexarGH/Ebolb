@@ -1,8 +1,12 @@
 //! Runtime status and config hand-off.
 //!
-//! The settings UI now lives in the egui overlay ([`crate::overlay`]); this
+//! The settings UI now lives in the egui overlay ([`crate::ui::egui`]); this
 //! module keeps the status snapshot and the pending-config channel used by the
 //! runtime.
+
+pub mod egui;
+pub mod input;
+pub mod panorama;
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -56,14 +60,14 @@ pub(crate) fn submit_config(config: &Config) {
 }
 
 pub fn config_display() -> String {
-    match crate::paths::config_file() {
+    match crate::core::paths::config_file() {
         Some(path) => path.display().to_string(),
         None => "in memory".to_owned(),
     }
 }
 
 fn log_display() -> String {
-    match crate::paths::log_file() {
+    match crate::core::paths::log_file() {
         Some(path) => path.display().to_string(),
         None => "unavailable".to_owned(),
     }
@@ -85,5 +89,5 @@ pub(crate) fn read_config(path: Option<&Path>) -> Config {
 
 /// Kept for callers that want the config path.
 pub fn config_path() -> Option<PathBuf> {
-    crate::paths::config_file()
+    crate::core::paths::config_file()
 }

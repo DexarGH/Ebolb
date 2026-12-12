@@ -1,7 +1,7 @@
 //! Signatures for the Dear ImGui copy statically linked into
 //! `libscenesystem.so`.
 //!
-//! The in-game menu (`crate::ingame_ui`) calls five ImGui entry points and
+//! The in-game menu (`crate::ui::input`) calls five ImGui entry points and
 //! reads the `GImGui` context pointer. All six addresses used to be hardcoded;
 //! they now come from `dumper/offsets.txt` (kind `imgui_address`) and are
 //! embedded by `build.rs`. The constants in `ingame_ui` stay as a fallback for
@@ -10,7 +10,7 @@
 //! Every pattern below matches exactly once in the current Linux build
 //! (verified against libscenesystem.so of the 2026-11-16 game build).
 
-use crate::pattern::PatternSpec;
+use crate::core::pattern::PatternSpec;
 
 use super::{SpecEntry, IMGUI_DUMPED};
 

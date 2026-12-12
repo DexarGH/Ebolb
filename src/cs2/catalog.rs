@@ -13,9 +13,9 @@
 //!   updated by hand when the schema fallback moves.
 
 use super::{imgui, is_optional, patterns, schema, SPECS};
-use crate::map::read as map_read;
-use crate::panorama::patterns as panorama;
-use crate::pattern::PatternSpec;
+use crate::core::pattern::PatternSpec;
+use crate::ui::panorama::patterns as panorama;
+use crate::world::map::read as map_read;
 
 /// The loaded module a signature is resolved against.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -443,7 +443,7 @@ mod tests {
     fn every_catalog_entry_has_a_valid_pattern() {
         for entry in entries() {
             assert!(
-                crate::pattern::Pattern::parse(entry.spec.text).is_ok(),
+                crate::core::pattern::Pattern::parse(entry.spec.text).is_ok(),
                 "invalid pattern for {}",
                 entry.name
             );

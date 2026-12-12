@@ -6,8 +6,8 @@
 
 use std::fmt;
 
-use crate::pattern::{self, MemSegment, Pattern, PatternSpec, Resolved};
-use crate::platform::Module;
+use crate::core::pattern::{self, MemSegment, Pattern, PatternSpec, Resolved};
+use crate::core::platform::Module;
 
 pub mod catalog;
 pub mod cvar;
@@ -16,7 +16,7 @@ pub mod input;
 pub mod patterns;
 pub mod schema;
 
-pub use crate::build::CLIENT_MODULE;
+pub use crate::core::build::CLIENT_MODULE;
 
 /// Offsets embedded at build time from the dumper output.
 ///
@@ -800,10 +800,10 @@ impl Offsets {
 
     /// Current map name from `GlobalVars`, empty while the map is loading.
     pub fn current_map(&self) -> Option<String> {
-        let global_vars = unsafe { crate::platform::read_ptr(self.global_vars) }?;
+        let global_vars = unsafe { crate::core::platform::read_ptr(self.global_vars) }?;
         let name_address = global_vars.checked_add(GLOBAL_VARS_MAP_NAME)?;
-        let name = unsafe { crate::platform::read_ptr(name_address) }?;
-        crate::platform::read_cstring(name, 128)
+        let name = unsafe { crate::core::platform::read_ptr(name_address) }?;
+        crate::core::platform::read_cstring(name, 128)
     }
 
     pub fn summary(&self) -> String {

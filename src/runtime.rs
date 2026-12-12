@@ -4,7 +4,7 @@
 //! rewrite has two modes:
 //!
 //! * **game-thread mode** — after startup, `CViewRender::OnRenderStart` is
-//!   hooked ([`crate::render_hook`]) and [`on_game_frame`] runs the features
+//!   hooked ([`crate::core::render_hook`]) and [`on_game_frame`] runs the features
 //!   from the render thread, like upstream. This is the safe mode: pointers
 //!   are read while the game is using them.
 //! * **polling fallback** — if the hook cannot be installed, a 60 Hz thread
@@ -18,21 +18,22 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::build;
 use crate::config::{AimKeyMode, ConfigStore};
+use crate::core::build;
+use crate::core::logging;
+use crate::core::paths;
+use crate::core::pattern::MemSegment;
+use crate::core::platform::{self, Module};
+use crate::core::render_hook;
 use crate::cs2::{Diagnostics, Offsets};
+use crate::features::combat::aimbot::AimbotState;
+use crate::features::combat::rcs::RcsState;
+use crate::features::combat::triggerbot::TriggerbotState;
 use crate::features::{default_features, Feature, Frame};
-use crate::game::aimbot::AimbotState;
-use crate::game::rcs::RcsState;
-use crate::game::triggerbot::{self, TriggerbotState};
+use crate::game::control::create_move as control_create_move;
 use crate::game::Game;
 use crate::game::NightModeState;
-use crate::logging;
-use crate::panorama::{Panorama, PanoramaOffsets};
-use crate::paths;
-use crate::pattern::MemSegment;
-use crate::platform::{self, Module};
-use crate::render_hook;
+use crate::ui::panorama::{Panorama, PanoramaOffsets};
 use crate::ui::{self, UiStatus};
 
 static STARTED: AtomicBool = AtomicBool::new(false);
@@ -95,7 +96,7 @@ struct Shared {
     triggerbot: TriggerbotState,
     rcs: RcsState,
     /// Collision BVH used by the geometry-based wall check (optional).
-    collision_bvh: Option<Arc<crate::parser::bvh::Bvh>>,
+    collision_bvh: Option<Arc<crate::world::bvh::Bvh>>,
     /// Path of the mesh currently loaded into `collision_bvh`.
     loaded_mesh_path: String,
     /// Map whose physics the current BVH belongs to; used to detect a map change.
@@ -157,8 +158,8 @@ impl Shared {
         // The egui menu owns Insert now. Sample it before the features run so
         // opening the menu stops combat in the same tick, and keep the pointer
         // grab in sync even before the render hook is installed.
-        crate::overlay::maintain_input();
-        let ui_open = crate::overlay::menu_open();
+        crate::ui::egui::maintain_input();
+        let ui_open = crate::ui::egui::menu_open();
 
         // Collision geometry: prefer the live physics world (real collision,
         // like deadlocked) and fall back to a mesh file. Retry until the live
@@ -195,7 +196,7 @@ impl Shared {
         }
         if !game_thread && self.loaded_mesh_path != "<live>" && now >= self.mesh_retry_at {
             self.mesh_retry_at = now + Duration::from_secs(5);
-            if let Some(bvh) = crate::map::read::read_bvh() {
+            if let Some(bvh) = crate::world::map::read::read_bvh() {
                 logging::info(format!(
                     "built collision BVH from game physics: {} triangles",
                     bvh.all_triangles().len()
@@ -205,14 +206,14 @@ impl Shared {
             } else if self.collision_bvh.is_none() {
                 let configured_path = settings.aimbot.collision_mesh_path.clone();
                 if !configured_path.is_empty() && configured_path != self.loaded_mesh_path {
-                    match crate::map::load::load_mesh(&configured_path) {
+                    match crate::world::map::load::load_mesh(&configured_path) {
                         Some(mesh) => {
                             logging::info(format!(
                                 "loaded collision mesh: {} triangles",
                                 mesh.len()
                             ));
                             self.collision_bvh =
-                                Some(Arc::new(crate::parser::bvh::Bvh::from_mesh(&mesh)));
+                                Some(Arc::new(crate::world::bvh::Bvh::from_mesh(&mesh)));
                         }
                         None => {
                             logging::warn(format!(
@@ -230,14 +231,14 @@ impl Shared {
                 // prediction has no walls at all.
                 if self.collision_bvh.is_none() {
                     if let Some(mesh) =
-                        crate::map::autodetect::auto_load_mesh_for(Some(&self.map_name))
+                        crate::world::map::autodetect::auto_load_mesh_for(Some(&self.map_name))
                     {
                         logging::info(format!(
                             "auto-loaded collision mesh fallback: {} triangles",
                             mesh.len()
                         ));
                         self.collision_bvh =
-                            Some(Arc::new(crate::parser::bvh::Bvh::from_mesh(&mesh)));
+                            Some(Arc::new(crate::world::bvh::Bvh::from_mesh(&mesh)));
                         self.loaded_mesh_path = "<auto>".to_string();
                     }
                 }
@@ -267,11 +268,11 @@ impl Shared {
         let dump_down = if dump.enabled {
             dump.bind
                 .mouse_button()
-                .and_then(crate::ingame_ui::mouse_button_down)
+                .and_then(crate::ui::input::mouse_button_down)
                 .or_else(|| {
                     dump.bind
                         .scancode()
-                        .and_then(crate::ingame_ui::keyboard_key_down)
+                        .and_then(crate::ui::input::keyboard_key_down)
                 })
                 .unwrap_or(false)
         } else {
@@ -301,11 +302,11 @@ impl Shared {
         } else {
             aim.hotkey
                 .mouse_button()
-                .and_then(crate::ingame_ui::mouse_button_down)
+                .and_then(crate::ui::input::mouse_button_down)
                 .or_else(|| {
                     aim.hotkey
                         .scancode()
-                        .and_then(crate::ingame_ui::keyboard_key_down)
+                        .and_then(crate::ui::input::keyboard_key_down)
                 })
                 .unwrap_or(true)
         };
@@ -352,13 +353,13 @@ impl Shared {
         // would wipe the RCS smoothing history) and must not clear the fire
         // flag between game ticks.
         let rcs_wrote = if !game_thread {
-            crate::game::rcs::clear_command_angles();
+            crate::game::control::angles::clear_command_angles();
             false
         } else if settings.rcs.enabled && !ui_open {
             unsafe { game.rcs(&settings.rcs, &snapshot, &mut self.rcs) }
         } else {
             self.rcs.reset();
-            crate::game::rcs::clear_command_angles();
+            crate::game::control::angles::clear_command_angles();
             false
         };
         // Poll triggerbot target visibility on every tick, including the
@@ -383,12 +384,12 @@ impl Shared {
                 trigger
                     .hotkey
                     .mouse_button()
-                    .and_then(crate::ingame_ui::mouse_button_down)
+                    .and_then(crate::ui::input::mouse_button_down)
                     .or_else(|| {
                         trigger
                             .hotkey
                             .scancode()
-                            .and_then(crate::ingame_ui::keyboard_key_down)
+                            .and_then(crate::ui::input::keyboard_key_down)
                     })
                     .unwrap_or(true)
             };
@@ -420,16 +421,14 @@ impl Shared {
                 self.triggerbot.reset_shot();
                 false
             };
-            triggerbot::set_fire(fire);
+            control_create_move::set_fire(fire);
         } else {
             // Polling tick must not clear the fire flag between game ticks.
         }
 
-        // Auto bhop only publishes the jump flag while the physical space key is
-        // held; the same CreateMove hook swallows that press and injects the
+        // The feature only publishes the flag; the CreateMove hook injects the
         // alternating `IN_JUMP` taps itself.
-        let space_held = crate::ingame_ui::space_key_down().unwrap_or(false);
-        triggerbot::set_jump(settings.auto_bhop_enabled && space_held && !ui_open);
+        crate::features::misc::auto_bhop::tick(settings.auto_bhop_enabled, ui_open);
 
         // Use cached wrote flags for HUD so polling ticks don't flicker.
         let hud_aim_wrote = if game_thread {
@@ -465,7 +464,7 @@ impl Shared {
         };
         let invisible = collect(crate::features::ChamsPass::Invisible);
         let visible = collect(crate::features::ChamsPass::Visible);
-        crate::game::chams::update_targets(
+        crate::game::chams_hook::update_targets(
             &visible,
             &invisible,
             settings.chams.style,
@@ -553,7 +552,7 @@ impl Shared {
                 .map(|alert| alert.seconds_to_arming_end),
             ticks: self.ticks,
         };
-        crate::overlay::publish_frame(
+        crate::ui::egui::publish_frame(
             &settings,
             &self.frame,
             snapshot.in_game,
@@ -586,19 +585,19 @@ impl Shared {
             }
         }
 
-        triggerbot::set_fire(false);
-        triggerbot::set_jump(false);
+        control_create_move::set_fire(false);
+        control_create_move::set_jump(false);
         self.triggerbot.reset();
 
-        crate::game::chams::update_targets(
+        crate::game::chams_hook::update_targets(
             &[],
             &[],
             crate::config::ChamsStyle::Flat,
             &self.offsets,
             game_thread,
         );
-        crate::game::chams::uninstall();
-        triggerbot::uninstall();
+        crate::game::chams_hook::uninstall();
+        control_create_move::uninstall();
         render_hook::uninstall();
 
         // Panorama calls engine/UI functions, so they are only safe on the game
@@ -609,7 +608,7 @@ impl Shared {
             }
         }
 
-        crate::overlay::shutdown();
+        crate::ui::egui::shutdown();
         restore_termination_handlers();
 
         let removable = hao_egui_overlay::uninstall();
@@ -890,7 +889,7 @@ fn spawn_exit_watchdog() {
                 if WINDOW_WATCH_READY.load(Ordering::SeqCst) {
                     // SDL is refreshed from the game thread so the watchdog can
                     // never block in SDL while the game tears down.
-                    let (window_id, window_alive, _) = crate::ingame_ui::window_snapshot();
+                    let (window_id, window_alive, _) = crate::ui::input::window_snapshot();
                     if window_id != 0 {
                         match window_alive {
                             Some(true) => window_gone_since = None,
@@ -950,9 +949,9 @@ fn spawn_swapchain_watchdog() {
                             // stretch a 3 s exit into two minutes.
                             let grace = *grace.get_or_insert_with(|| {
                                 let (_, window_alive, window_flags) =
-                                    crate::ingame_ui::window_snapshot();
+                                    crate::ui::input::window_snapshot();
                                 let minimized =
-                                    window_flags & crate::ingame_ui::SDL_WINDOW_MINIMIZED != 0;
+                                    window_flags & crate::ui::input::SDL_WINDOW_MINIMIZED != 0;
                                 if minimized && window_alive != Some(false) {
                                     Duration::from_secs(120)
                                 } else {
@@ -983,7 +982,7 @@ fn spawn_swapchain_watchdog() {
 /// timer; the polling fallback still uses [`build::TICK_HZ`].
 pub fn on_game_frame() {
     let _hook = HookCall::new();
-    crate::ingame_ui::refresh_window_state();
+    crate::ui::input::refresh_window_state();
     let Ok(mut guard) = SHARED.try_lock() else {
         return;
     };
@@ -1091,7 +1090,7 @@ fn run() {
     install_termination_handlers();
     spawn_exit_watchdog();
     spawn_swapchain_watchdog();
-    crate::overlay::start();
+    crate::ui::egui::start();
     logging::info(format!(
         "ebolb {} starting ({})",
         build::VERSION,
@@ -1276,7 +1275,7 @@ fn run() {
     let materialsystem_ready =
         wait_for_module("libmaterialsystem2.so", Duration::from_secs(20)).is_some();
     if scenesystem_ready && materialsystem_ready {
-        if !crate::game::chams::install() {
+        if !crate::game::chams_hook::install() {
             logging::warn("chams: material hook not installed");
         }
     } else {
@@ -1294,30 +1293,30 @@ fn run() {
 
     let config = ConfigStore::open(paths::config_file());
     let configured_mesh_path = config.get().aimbot.collision_mesh_path.clone();
-    let (collision_bvh, loaded_mesh_path) = if let Some(bvh) = crate::map::read::read_bvh() {
+    let (collision_bvh, loaded_mesh_path) = if let Some(bvh) = crate::world::map::read::read_bvh() {
         logging::info(format!(
             "built collision BVH from game physics: {} triangles",
             bvh.all_triangles().len()
         ));
         (Some(Arc::new(bvh)), "<live>".to_string())
-    } else if let Some(mesh) = crate::map::autodetect::auto_load_mesh() {
+    } else if let Some(mesh) = crate::world::map::autodetect::auto_load_mesh() {
         logging::info(format!(
             "auto-loaded collision mesh: {} triangles",
             mesh.len()
         ));
         (
-            Some(Arc::new(crate::parser::bvh::Bvh::from_mesh(&mesh))),
+            Some(Arc::new(crate::world::bvh::Bvh::from_mesh(&mesh))),
             "<auto>".to_string(),
         )
     } else if !configured_mesh_path.is_empty() {
-        match crate::map::load::load_mesh(&configured_mesh_path) {
+        match crate::world::map::load::load_mesh(&configured_mesh_path) {
             Some(mesh) => {
                 logging::info(format!(
                     "loaded collision mesh for geometry wall check: {} triangles",
                     mesh.len()
                 ));
                 (
-                    Some(Arc::new(crate::parser::bvh::Bvh::from_mesh(&mesh))),
+                    Some(Arc::new(crate::world::bvh::Bvh::from_mesh(&mesh))),
                     configured_mesh_path.clone(),
                 )
             }
@@ -1441,7 +1440,9 @@ fn run() {
                 let mut install_failed = false;
                 with_shared(|shared| {
                     if !shared.trigger_hook_installed {
-                        if unsafe { triggerbot::install(input, offsets.local_player_controller) } {
+                        if unsafe {
+                            control_create_move::install(input, offsets.local_player_controller)
+                        } {
                             shared.trigger_hook_installed = true;
                             installed_now = true;
                         } else {

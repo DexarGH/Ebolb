@@ -128,17 +128,18 @@ cargo build --release
   * Aim Bot - я бот
   * Trigger Bot - стреляет, когда враг в прицеле
   * RCS - компенсирует отдачу
-* Hud
+* HUD
   * Bomb HUD - показывает информацию о бомбе
   * FOV Circle - показывает круг, в котором работает аимбот
   * Debug - вам это не нужно.
 * World
   * Night Mode - вроде красиво, говорят
-* Visuals
+* ESP
   * Player ESP - рисует стрелку на экране
   * Chams - светяшки
 * Misc
   * Auto Bhop - попрыгунчик
+  * Grenade Predict - траектория, иконка приземления и таймер; сохраняет PiP-превью на тренировке
 
 <br>
 
@@ -151,16 +152,17 @@ cargo build --release
 ```
 libebolb.so / ebolb.dll
           │
-          ├─ entry        .init_array → runtime::start()
-          ├─ runtime      wait for client module → resolve 23 signatures
-          ├─ render_hook  CViewRender::OnRenderStart, vtable[4]
-          │               ├─ game thread: on_game_frame() → Shared::tick()
-          │               └─ fallback: 60 Hz polling thread
-          ├─ game         entity list, players, C4, view matrix → Snapshot
-          ├─ features     BombTimer / PlantAlert / Esp / Chams → Frame
-          ├─ config       mtime reload, atomic save
-          ├─ panorama     Frame → HUD/ESP panels + menu
-          └─ ingame_ui    SDL input (INSERT, mouse, keyboard, window size)
+          ├─ entry             .init_array → runtime::start()
+          ├─ runtime           wait for client module → resolve 23 signatures
+          ├─ core::render_hook CViewRender::OnRenderStart, vtable[4]
+          │                    ├─ game thread: on_game_frame() → Shared::tick()
+          │                    └─ fallback: 60 Hz polling thread
+          ├─ game              entity list, players, C4, view matrix → Snapshot
+          ├─ game::control     view angles + single CreateMove hook
+          ├─ features          combat / esp / hud / world / misc → Frame
+          ├─ config            mtime reload, atomic save
+          ├─ ui::panorama      Frame → HUD panels
+          └─ ui::egui / input  menu, ESP, SDL/X11 input
 ```
 
 <br>
@@ -171,19 +173,17 @@ libebolb.so / ebolb.dll
 ebolb
 ├── src/
 │   ├── lib.rs              # корень крейта, список модулей
-│   ├── entry.rs            # .init_array (не в ebolb-diag)
-│   ├── runtime.rs          # startup, game-thread tick, polling fallback
-│   ├── render_hook.rs      # VMT-хук CViewRender::OnRenderStart
-│   ├── platform/           # Linux: модули, память, защита страниц
-│   ├── pattern/            # парсер/сканер паттернов, PatternSpec, Diagnostics
-│   ├── cs2/                # константы, Offsets, сигнатуры
-│   ├── game/               # чтение мира, world-to-screen
-│   ├── features/           # BombTimer, PlantAlert, Esp, Chams
-│   ├── config/             # Config, ChamsSettings, ConfigStore
-│   ├── panorama/           # Panorama HUD/ESP/menu bridge
-│   ├── logging.rs          # файловый лог с EBOLB_LOG
-│   ├── paths.rs            # ~/ebolb
-│   └── bin/ebolb-diag.rs  # CLI-отчёт по сигнатурам
+│   ├── entry.rs            # .init_array (кроме ebolb-diag)
+│   ├── runtime.rs          # запуск, тик игрового потока, fallback-опрос
+│   ├── core/               # build/logging/paths/hooks/platform/pattern/render hook
+│   ├── cs2/                # константы, Offsets, сигнатуры, ABI
+│   ├── game/               # чтение мира, W2S, dump, освещение
+│   │   └── control/        # углы обзора + единственный CreateMove hook
+│   ├── features/           # combat/esp/hud/world/misc по вкладкам меню
+│   ├── ui/                 # egui меню/ESP, Panorama HUD, ввод
+│   ├── world/              # geometry, BVH, карта, VPK
+│   ├── config/             # Config, настройки, ConfigStore
+│   └── bin/ebolb-diag.rs   # CLI-отчёт по сигнатурам
 ├── dumper/                 # отдельный крейт: ждёт cs2 и пишет offsets.txt
 ├── build.rs                # читает dumper/offsets.txt и вшивает оффсеты
 ├── .ai.readme              # полная карта архитектуры для агентов
@@ -227,7 +227,7 @@ ebolb
 <details>
 <summary>Why is ESP not drawn / glow not visible?</summary>
 
-ESP рисуется Panorama-панелями; если нет — проверьте строки `panorama:` в `ebolb.log`. Chams патчит `DrawArray` в `libscenesystem.so` и создаёт нативные материалы через `libmaterialsystem2.so`; при успешном старте в логе есть `chams: DrawArray hooked at ...` и `chams: patched DrawArray vtable entry ...`. Если видно `LoadKV3 failed` или `CreateMaterial failed`, материал стиля не создался. `texture` оставляет оригинальный видимый материал; проход `Invisible (through walls)` по-прежнему использует материал через стены.
+ESP и меню рисуются egui-оверлеем через Vulkan; HUD — панелями Panorama. Если ESP нет — проверьте строки `egui:` в `ebolb.log`. Chams патчит `DrawArray` в `libscenesystem.so` и создаёт нативные материалы через `libmaterialsystem2.so`; при успешном старте в логе есть `chams: DrawArray hooked at ...` и `chams: patched DrawArray vtable entry ...`. Если видно `LoadKV3 failed` или `CreateMaterial failed`, материал стиля не создался. `texture` оставляет оригинальный видимый материал; проход `Invisible (through walls)` по-прежнему использует материал через стены.
 
 </details>
 

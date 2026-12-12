@@ -6,11 +6,9 @@
 //! [`platform::readable_ranges`]: a stale pointer or a layout change after a
 //! game update used to raise SIGSEGV and make the game dump core for minutes.
 
-pub mod aimbot;
-pub mod chams;
+pub mod chams_hook;
+pub mod control;
 pub mod dump;
-pub mod rcs;
-pub mod triggerbot;
 pub mod w2s;
 pub mod world_light;
 
@@ -19,8 +17,8 @@ use std::ops::{Add, Div, Mul, Sub};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use crate::core::{logging, platform};
 use crate::cs2::{self, Offsets};
-use crate::{logging, platform};
 
 pub type Matrix = [[f32; 4]; 4];
 
@@ -270,7 +268,7 @@ pub struct Snapshot {
     /// Live grenade projectiles; empty unless the prediction feature is on.
     pub grenades: Vec<GrenadeProjectile>,
     /// Map collision geometry for the bounce simulation.
-    pub collision: Option<std::sync::Arc<crate::parser::bvh::Bvh>>,
+    pub collision: Option<std::sync::Arc<crate::world::bvh::Bvh>>,
 }
 
 pub struct Game<'offsets> {
@@ -284,7 +282,7 @@ pub struct Game<'offsets> {
     pub game_thread: bool,
     /// Optional collision BVH of the current map, used by the geometry-based
     /// wall check. `None` falls back to the game's spotted flag (engine API).
-    pub collision_bvh: Option<std::sync::Arc<crate::parser::bvh::Bvh>>,
+    pub collision_bvh: Option<std::sync::Arc<crate::world::bvh::Bvh>>,
 }
 
 /// Largest span of an entity we touch, starting at its `C_BaseEntity`
@@ -827,7 +825,7 @@ impl<'offsets> Game<'offsets> {
     /// dereferences `entity + 0x4a0` and returns `body + 0xc8` (confirmed by
     /// disassembling it), so the same bytes can be read directly. That keeps
     /// ESP/glow working even when the render hook is not installed.
-    unsafe fn origin(&self, entity: usize) -> Option<Vec3> {
+    pub(crate) unsafe fn origin(&self, entity: usize) -> Option<Vec3> {
         if self.game_thread {
             if let Some(origin) = self.abs_origin(entity) {
                 return Some(origin);

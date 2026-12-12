@@ -21,8 +21,8 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::core::{paths, platform};
 use crate::cs2::{self, schema};
-use crate::{paths, platform};
 
 use super::{add, Game};
 

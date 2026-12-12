@@ -17,9 +17,9 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::build::CLIENT_MODULE;
-use crate::pattern::{self, PatternSpec, Resolved};
-use crate::platform;
+use crate::core::build::CLIENT_MODULE;
+use crate::core::pattern::{self, PatternSpec, Resolved};
+use crate::core::platform;
 
 /// Module that owns the schema type system.
 pub const SCHEMA_MODULE: &str = "libschemasystem.so";
@@ -201,7 +201,10 @@ impl AimOffsets {
             &mut self.predictable_base_angle,
             fallback.predictable_base_angle,
         );
-        merge(&mut self.predictable_base_tick, fallback.predictable_base_tick);
+        merge(
+            &mut self.predictable_base_tick,
+            fallback.predictable_base_tick,
+        );
         merge(
             &mut self.predictable_base_tick_interp,
             fallback.predictable_base_tick_interp,
@@ -235,10 +238,7 @@ impl AimOffsets {
             spotted: field("EntitySpottedState_t", "m_bSpotted"),
             spotted_mask: field("EntitySpottedState_t", "m_bSpottedByMask"),
             aim_punch_cache,
-            predictable_base_angle: field(
-                "CCSPlayer_AimPunchServices",
-                "m_predictableBaseAngle",
-            ),
+            predictable_base_angle: field("CCSPlayer_AimPunchServices", "m_predictableBaseAngle"),
             predictable_base_tick: field("CCSPlayer_AimPunchServices", "m_predictableBaseTick"),
             predictable_base_tick_interp: field(
                 "CCSPlayer_AimPunchServices",
@@ -1226,7 +1226,9 @@ impl Reader {
                         std::mem::size_of::<T>(),
                     )
                 };
-                process.read(address, bytes).then(|| unsafe { value.assume_init() })
+                process
+                    .read(address, bytes)
+                    .then(|| unsafe { value.assume_init() })
             }
         }
     }

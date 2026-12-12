@@ -12,17 +12,17 @@ whole working tree — do not split out or temporarily revert files to protect
 
 ## Verified state (2026-12-03)
 
-- `cargo test --all-targets` → **99/99 pass**.
+- `cargo test --all-targets` → **153 unit tests + 3 diag tests pass**.
 - `cargo build --release` → `.so` + `ebolb-diag` built on Linux.
 - CLI smoke test: `EBOLB_DIAG=1 ebolb-diag --self --module libc.so.6`
    prints 23 signatures, JSON parses, exit code 2 (patterns absent in libc).
 - The game's ImGui is dead code in this build: `ImGui::Render` was never called
-  (checked in-game). The menu, HUD and ESP are Panorama panels.
+  (checked in-game). The menu and player ESP use egui; the HUD uses Panorama.
 - CI: `.github/workflows/rust.yml` (Linux test+build only).
 
 Linux-only crate: non-Linux targets fail with a `compile_error!` in `lib.rs`.
 Rerun `cargo test` after touching `pattern`, `cs2`, `config`, `game`,
-`features`, `hooks`, `render_hook`, `panorama` or `platform`.
+`features`, `core`, `game`, `ui` or `world`.
 
 ## Module map
 
@@ -30,38 +30,42 @@ Rerun `cargo test` after touching `pattern`, `cs2`, `config`, `game`,
 src/lib.rs          crate root; modules; #![allow(dead_code)] is intentional
 build.rs            parses dumper/offsets.txt ($EBOLB_OFFSETS) into
                     OUT_DIR/offsets.rs: DUMP_SOURCE + DUMPED table
-src/build.rs        names/constants: EBOLB_DIR_NAME, CONFIG_FILE_NAME, TICK_HZ,
-                    CLIENT_MODULE ("libclient.so"), VERSION
 src/entry.rs        .init_array constructor. Gated with `not(test)`; skipped in
                     ebolb-diag (exe name or EBOLB_DIAG env var).
 src/runtime.rs      startup thread + Shared state + on_game_frame() + fallback
-src/render_hook.rs  VMT hook on CViewRender::OnRenderStart (index 4)
-src/platform/mod.rs Module/Segment/Protection/Process; read/write/protect
-src/platform/linux.rs   /proc/self/maps, mprotect, /proc/<pid>/mem (FileExt)
-src/pattern/mod.rs  Pattern, find/count, MemSegment, scan_segments, SpecScan,
-                    PatternSpec, Resolved, ScanResult
-src/cs2/mod.rs      constants, Offsets (all signatures), SPECS, is_optional, Diagnostics
+src/core/mod.rs     shared infrastructure
+src/core/build.rs   names/constants: EBOLB_DIR_NAME, CONFIG_FILE_NAME, TICK_HZ,
+                    CLIENT_MODULE ("libclient.so"), VERSION
+src/core/logging.rs file logger, EBOLB_LOG level override
+src/core/paths.rs   ~/ebolb
+src/core/hooks.rs   VmtHook (copy table; hook/install/uninstall)
+src/core/render_hook.rs VMT hook on CViewRender::OnRenderStart (index 4)
+src/core/platform/  Module/Segment/Protection/Process; read/write/protect
+src/core/pattern/   Pattern, find/count, scan_segments, PatternSpec, Resolved
+src/cs2/mod.rs      constants, Offsets, SPECS, is_optional, Diagnostics
 src/cs2/catalog.rs  registry of every signature per module + fallback offsets
 src/cs2/patterns.rs Linux signatures
 src/cs2/schema.rs   runtime schema reader; resolves aimbot, night-mode and
                     spectator offsets
 src/cs2/input.rs    RTTI lookup of the live CCSGOInput (m_angViewAngles)
 src/game/mod.rs     Game<'offsets>, entity list/handles, players, bomb, C4
-src/game/aimbot.rs  internal aimbot: target selection + direct angle write
-src/game/chams.rs   DrawArray vtable hook + native chams material creation
+src/game/control/   view-angle I/O + the single CreateMove hook/buttons
+src/game/chams_hook.rs DrawArray vtable hook + native chams materials
+src/game/dump.rs    world/entity dump
 src/game/w2s.rs     clip_space + world_to_screen (pure math)
-src/features/aimbot.rs  angle math ported from deadlocked (pure, tested)
-src/config/mod.rs   Config, ChamsSettings, ChamsStyle, ChamsColorMode, ConfigStore
+src/game/world_light.rs night-mode light scales
 src/features/mod.rs Frame + Feature trait + default_features()
-src/features/chams.rs Chams decision + colour layer (visible/invisible passes)
-src/features/night_mode.rs NightMode: publishes exposure values in Frame
-src/features/spectator_list.rs SpectatorList: observers of the local pawn
-src/hooks.rs        VmtHook (copy table; hook/install/uninstall)
-src/panorama/       Panorama HUD/ESP/menu; RunScript bridge + panel attributes
-src/ingame_ui.rs    SDL input helpers: INSERT, mouse, keyboard, window size
-src/ui/mod.rs       status/pending config helpers
-src/logging.rs      file logger, EBOLB_LOG level override
-src/paths.rs        ~/ebolb
+src/features/combat/ aimbot, aimbot math, RCS, triggerbot
+src/features/esp/   player ESP + chams decision/colour layer
+src/features/hud/   bomb timer, plant alert, game info, spectators, FOV circle
+src/features/world/ night mode
+src/features/misc/  grenade prediction + auto bhop
+src/ui/mod.rs       shared UI plumbing
+src/ui/egui/        egui menu/ESP + input ownership
+src/ui/panorama/    Panorama HUD bridge + native panels/patterns
+src/ui/input/       SDL helpers and X11 menu grab
+src/world/          shared f64 geometry (Vec3/Aabb/Triangle), BVH, map, VPK
+src/config/mod.rs   Config, ChamsSettings, ChamsStyle, ConfigStore
 src/bin/ebolb-diag.rs read-only signature report for a PID
 ```
 
@@ -85,14 +89,13 @@ src/bin/ebolb-diag.rs read-only signature report for a PID
    frame) → `Shared::tick()` → original `OnRenderStart`.
    Fallback mode: the startup thread calls `Shared::tick()` at 60 Hz itself.
 8. `Shared::tick`: config reload → `Game::snapshot()` → all features →
-   `Panorama::update()` (game thread only). Panorama runs a compact JavaScript
-   program that writes the frame into the HUD/ESP panels. ESP projection uses
-   the live SDL window size (`ingame_ui::screen_size()`), falling back to
-   `esp.screen_width/height`.
-9. `Panorama::poll_commands()` runs before the features on the game thread.
-   It creates the menu in both available hosts (CSGOHud and the main-menu
-   input layer), reads `vk_cmd` config changes, and edge-detects INSERT from
-   SDL's physical keyboard state (`SDL_GetKeyboardState`, SDL3 then SDL2).
+   `ui::egui::publish_frame()` and `Panorama::update()` (game thread only).
+   Panorama runs JavaScript that writes the HUD panels; egui publishes the
+   menu and player ESP. ESP projection uses the live SDL window size
+   (`ui::input::sdl::screen_size()`), falling back to `esp.screen_width/height`.
+9. `Panorama::update()` runs on the game thread after the features tick and
+   handles only the Panorama HUD. The egui overlay owns INSERT, the settings
+   menu and the player ESP.
    The menu is shown/hidden in both hosts at once; each host reports
    `vk_menu_open`/`vk_menu_failed` through panel attributes.
 
@@ -220,7 +223,7 @@ independent passes:
 - Player entities carry `entity` (address) and `is_enemy`; `Snapshot` carries
   `local_team`.
 
-`src/features/chams.rs` only decides which players get which final RGBA in each
+`src/features/esp/chams.rs` only decides which players get which final RGBA in each
 pass. `runtime::Shared` turns `Frame.chams` into `(entity, colour)` lists and
 calls `game::chams::update_targets` every tick. That module resolves the entity
 handle (`entity + 0x10` -> identity, `identity + IDENTITY_HANDLE`) and keeps
@@ -275,14 +278,14 @@ verified in-game.
 
 Ported 1:1 from Osiris' `Features/Hud/BombTimer` and
 `Features/Hud/BombPlantAlert`. The real panels are created natively in
-`src/panorama/native.rs` through the same `CPanel2D`/`CLabel`/`CImagePanel`
+`src/ui/panorama/native.rs` through the same `CPanel2D`/`CLabel`/`CImagePanel`
 constructors and `CStyleProperty*` structs Osiris uses. They are children of
 the game's own `ScoreAndTimeAndBomb` panel (HUD → `HudTeamCounter` →
 `ScoreAndTimeAndBomb`), found with the layout-file traversal, exactly like
 `GameClient/Hud/Hud.h`. The old JavaScript `VK_BombTimer`/`VK_PlantAlert`
 panels stay as a fallback and are hidden whenever the native path is active.
 
-Native signatures live in `src/panorama/patterns.rs`; the style-property vtables
+Native signatures live in `src/ui/panorama/patterns.rs`; the style-property vtables
 are located from Itanium RTTI in `libpanorama.so`, and `g_pMemAlloc` comes from
 `libtier0.so`. If any native signature or the allocator is unavailable, the JS
 panels are used instead. Panel sizes, fonts, icons, colours and the
@@ -309,7 +312,7 @@ signature just drops the colour or the icon, never the whole feature.
 
 ## Spectator list
 
-`features/spectator_list.rs` publishes `SpectatorView` rows only while
+`features/hud/spectator_list.rs` publishes `SpectatorView` rows only while
 `spectator_list.enabled`. Observers are found by scanning entities for
 `C_BasePlayerPawn::m_pObserverServices`, reading
 `CPlayer_ObserverServices::m_iObserverMode` and `m_hObserverTarget`, resolving
@@ -331,7 +334,7 @@ from the runtime schema; the Windows dumper offsets are not used as a fallback.
 
 ## Night mode
 
-`features/night_mode.rs` is a pure feature: it publishes `NightModeView` in
+`features/world/night_mode.rs` is a pure feature: it publishes `NightModeView` in
 `Frame` only while `night_mode.enabled`. `runtime::Shared` owns
 `NightModeState` and calls `Game::apply_night_mode` every tick, including while
 the feature is off so saved values can be restored.
@@ -599,7 +602,7 @@ still needs a render-side multiplier — see the notes on `libscenesystem`.
 
 ## Aimbot
 
-Ported from deadlocked's `cs2/features/aimbot.rs` + target selection. External
+Ported from deadlocked's `cs2/features/combat/aimbot_math.rs` + target selection. External
 deadlocked converts the angle delta into uinput mouse deltas in a loop; this
 build writes one smoothed step directly to the local pawn's `v_angle`,
 `m_angEyeAngles` **and** `CCSGOInput::m_angViewAngles` per game-thread tick.
@@ -608,7 +611,7 @@ overwrite `v_angle`. It is a no-op on the polling thread.
 
 ## Triggerbot and RCS
 
-`game/triggerbot.rs` ports the crosshair checks from deadlocked and replaces
+`features/combat/triggerbot.rs` ports the crosshair checks from deadlocked and replaces
 the evdev mouse press with an in-place `CCSGOInput::CreateMove` vtable hook
 (index 6 on the current Linux build). The hook resolves
 `GetCurrentSequence(controller)` and `GetCUserCmdBySequenceNumber(controller,
@@ -624,10 +627,10 @@ The same hook also carries the Misc → Auto Bhop module
 the physical hold is swallowed, then ORs `IN_JUMP` in on alternating calls:
 the game only sees the cheat's own press/release taps.
 
-`game/rcs.rs` ports recoil control to angle space: it reads the change in
+`features/combat/rcs.rs` ports recoil control to angle space: it reads the change in
 `m_pAimPunchServices` and writes the scaled delta to the view angles. Only the
 sensitivity conversion of the original mouse path is dropped (it cancels out);
-the velocity/acceleration model is kept. `features/aimbot.rs` carries the
+the velocity/acceleration model is kept. `features/combat/aimbot_math.rs` carries the
 ported `AccelTuning`, weighted history average, soft exponential clamp and
 bounded history recorder. Each axis has its own limits (`PITCH_TUNING`,
 `YAW_TUNING`, expressed in degrees per tick), scaled by
@@ -654,7 +657,7 @@ the object whose first qword points at it. This avoids hardcoded code
 signatures (the offsets file's signatures are Windows RVAs).
 
 `visibility_check` reads the live collision BVH from the game's `VPhysWorld`
-(`map/read.rs`, ported from deadlocked's `cs2/bvh.rs`) and checks each bone with
+(`world/map/read.rs`, ported from deadlocked's `cs2/bvh.rs`) and checks each bone with
 `Bvh::has_line_of_sight`: eye position to bone. The BVH is built once after the
 map loads, on the polling thread; until it is available the check falls back to
 the game's `m_entitySpottedState::m_bSpottedByMask` flag. Penetration
@@ -688,20 +691,16 @@ friendly fire instead.
 
 ## Rendering status
 
-The HUD, ESP and menu are Panorama panels created by `src/panorama/hud.rs` and
-`src/panorama/menu.rs`. Bomb timer and plant alert are built natively by
-`src/panorama/native.rs`; the other panels use `RunScript` and panel
-attributes. No X11 window, software rasterizer or draw list remains.
+The HUD is a set of Panorama panels created by `src/ui/panorama/hud.rs`.
+Bomb timer and plant alert are built natively by `src/ui/panorama/native.rs`;
+the other HUD panels use `RunScript` and panel attributes. The settings menu and
+player ESP live in `src/ui/egui/`. No software rasterizer or draw list remains.
 
-The menu is created in two hosts: CSGOHud (in-game) and `#MainMenuInput`
-(main menu / pause). Both hosts are shown/hidden on INSERT, so one variant does
-not block the other. The main-menu host deliberately avoids `#MainMenuCore`,
-which the game blurs with `mipmapgaussian`.
-
-The menu does **not** use the game's ImGui. Verified live: `ImGui::Render`
-(`libscenesystem.so` vaddr `0x661b00`) is only reachable from the
-`CImGuiWrapper` tool path and the game called it **zero times** in 20 s. CS2
-draws with Vulkan only and Panorama owns the UI.
+The settings menu and player ESP are drawn by `hao-egui-overlay` on top of the
+Vulkan swapchain. Neither the menu nor the HUD uses the game's ImGui: verified
+live, `ImGui::Render` (`libscenesystem.so` vaddr `0x661b00`) is only reachable
+from the `CImGuiWrapper` tool path and was called **zero times** in 20 s. CS2
+draws with Vulkan; egui owns the menu/ESP and Panorama owns the HUD.
 
 The dump section (`imgui_address`, `src/cs2/imgui.rs`, `IMGUI_DUMPED`) stays as
 reference data — the offsets are correct — but nothing patches
@@ -799,10 +798,11 @@ reported once. Reload is mtime-based (no watcher). Save is temp file + rename.
 - `render_hook`: installs a replacement on a fake vtable and chains the original.
 - `features`: bomb timer, plant alert, spectator list, ESP gating, chams
   filters/colors, HSB primaries, health interpolation, player hue with team
-  fallback, fallback for unknown enemy.
-- `panorama`: menu tabs/keys/role toggles, HUD empty frame, player info in
-  world, weapon/bombsite mapping, timer/alert text, spectator avatars/names,
-  shared attribute names.
+  fallback, fallback for unknown enemy. Split into `combat`, `esp`, `hud`,
+  `world` and `misc` by menu tab.
+- `ui::panorama`: HUD empty frame, player info in world, weapon/bombsite
+  mapping, timer/alert text, spectator avatars/names, shared attribute names.
+- `ui::egui`: menu tabs/keys/role toggles and the egui player ESP.
 - `platform::linux`: attaches to self, reads its own ELF magic.
 
 Nothing tests real game memory, material creation, or the `DrawArray` vtable patch.

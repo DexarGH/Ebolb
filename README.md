@@ -126,13 +126,13 @@ cargo build --release
   * Aim Bot - im bot
   * Trigger Bot - fires when an enemy is in the crosshairs
   * RCS - compensates for recoil
-* Hud
+* HUD
   * Bomb HUD - shows information about the bomb
   * FOV Circle - shows the circle where the aimbot operates
   * Debug - you don’t need this.
 * World
   * Night Mode - kind of beautiful, I guess
-* Visuals
+* ESP
   * Player ESP - draws an arrow on the screen
   * Chams - shine
 * Misc
@@ -150,16 +150,17 @@ cargo build --release
 ```
 libebolb.so / ebolb.dll
           │
-          ├─ entry        .init_array → runtime::start()
-          ├─ runtime      wait for client module → resolve 23 signatures
-          ├─ render_hook  CViewRender::OnRenderStart, vtable[4]
-          │               ├─ game thread: on_game_frame() → Shared::tick()
-          │               └─ fallback: 60 Hz polling thread
-          ├─ game         entity list, players, C4, view matrix → Snapshot
-          ├─ features     BombTimer / PlantAlert / Esp / Chams → Frame
-          ├─ config       mtime reload, atomic save
-          ├─ panorama     Frame → HUD/ESP panels + menu
-          └─ ingame_ui    SDL input (INSERT, mouse, keyboard, window size)
+          ├─ entry             .init_array → runtime::start()
+          ├─ runtime           wait for client module → resolve 23 signatures
+          ├─ core::render_hook CViewRender::OnRenderStart, vtable[4]
+          │                    ├─ game thread: on_game_frame() → Shared::tick()
+          │                    └─ fallback: 60 Hz polling thread
+          ├─ game              entity list, players, C4, view matrix → Snapshot
+          ├─ game::control     view angles + single CreateMove hook
+          ├─ features          combat / esp / hud / world / misc → Frame
+          ├─ config            mtime reload, atomic save
+          ├─ ui::panorama      Frame → HUD panels
+          └─ ui::egui / input  menu, ESP, SDL/X11 input
 ```
 
 
@@ -173,17 +174,15 @@ ebolb
 │   ├── lib.rs              # crate root, module list
 │   ├── entry.rs            # .init_array (not in ebolb-diag)
 │   ├── runtime.rs          # startup, game-thread tick, polling fallback
-│   ├── render_hook.rs      # VMT hook CViewRender::OnRenderStart
-│   ├── platform/           # Linux: modules, memory, page protection
-│   ├── pattern/            # pattern parser/scanner, PatternSpec, Diagnostics
-│   ├── cs2/                # constants, Offsets, signatures
-│   ├── game/               # world reading, world-to-screen
-│   ├── features/           # BombTimer, PlantAlert, Esp, Chams
-│   ├── config/             # Config, ChamsSettings, ConfigStore
-│   ├── panorama/           # Panorama HUD/ESP/menu bridge
-│   ├── logging.rs          # file log with EBOLB_LOG
-│   ├── paths.rs            # ~/ebolb
-│   └── bin/ebolb-diag.rs  # CLI signature report
+│   ├── core/               # build/logging/paths/hooks/platform/pattern/render hook
+│   ├── cs2/                # constants, Offsets, signatures, ABI
+│   ├── game/               # world reading, W2S, dump, lighting
+│   │   └── control/        # view angles + single CreateMove hook
+│   ├── features/           # combat/esp/hud/world/misc by menu tab
+│   ├── ui/                 # egui menu/ESP, Panorama HUD, input
+│   ├── world/              # geometry, BVH, map, VPK
+│   ├── config/             # Config, settings, ConfigStore
+│   └── bin/ebolb-diag.rs   # CLI signature report
 ├── dumper/                 # separate crate: waits for cs2 and writes offsets.txt
 ├── build.rs                # reads dumper/offsets.txt and bakes offsets
 ├── .ai.readme              # full architecture map for agents
@@ -228,7 +227,7 @@ Run `ebolb-diag --pid <pid>` and compare with the startup warning; update `src/c
 <details>
 <summary>Why are ESP or chams not visible?</summary>
 
-ESP is drawn by Panorama panels; if missing, check `ebolb.log` for the `panorama:` lines. Chams patches the `DrawArray` entry in `libscenesystem.so` and creates native materials through `libmaterialsystem2.so`; a healthy start logs `chams: DrawArray hooked at ...` and `chams: patched DrawArray vtable entry ...`. If it logs `LoadKV3 failed` or `CreateMaterial failed`, the style material could not be built. Every chams style, including `texture`, uses its own generated material; `Invisible (through walls)` uses the through-wall variant.
+The player ESP and menu are drawn by the egui Vulkan overlay; the HUD is drawn by Panorama. If ESP is missing, check `ebolb.log` for `egui:` lines. Chams patches the `DrawArray` entry in `libscenesystem.so` and creates native materials through `libmaterialsystem2.so`; a healthy start logs `chams: DrawArray hooked at ...` and `chams: patched DrawArray vtable entry ...`. If it logs `LoadKV3 failed` or `CreateMaterial failed`, the style material could not be built. Every chams style, including `texture`, uses its own generated material; `Invisible (through walls)` uses the through-wall variant.
 
 </details>
 

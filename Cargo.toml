@@ -9,8 +9,7 @@ license = "MIT"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-glam = { version = "0.33", features = ["serde"] }
-serde = { version = "1.0", features = ["derive"] }
+glam = "0.33"
 egui = "0.37"
 hao-egui-overlay = { path = "vendor/hao-egui-overlay", features = ["vulkan", "opengl", "hooking"] }
 libc = "0.2"

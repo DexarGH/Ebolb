@@ -1474,7 +1474,7 @@ impl ConfigStore {
     /// Loads `path`, or writes a default file when it does not exist yet.
     pub fn open(path: Option<PathBuf>) -> Self {
         let Some(path) = path else {
-            crate::logging::warn("no home directory found; using in-memory config");
+            crate::core::logging::warn("no home directory found; using in-memory config");
             return Self {
                 path: None,
                 config: Config::default(),
@@ -1485,7 +1485,7 @@ impl ConfigStore {
         let (config, modified) = match Config::load(&path) {
             Ok((config, unknown)) => {
                 if !unknown.is_empty() {
-                    crate::logging::warn(format!(
+                    crate::core::logging::warn(format!(
                         "ignoring unknown config keys: {}",
                         unknown.join(", ")
                     ));
@@ -1493,13 +1493,14 @@ impl ConfigStore {
                 (config, mtime(&path))
             }
             Err(error) => {
-                crate::logging::warn(format!("{error}; writing defaults"));
+                crate::core::logging::warn(format!("{error}; writing defaults"));
                 let config = Config::default();
                 match config.save(&path) {
-                    Ok(()) => crate::logging::info(format!("created {}", path.display())),
-                    Err(error) => {
-                        crate::logging::warn(format!("cannot write {}: {error}", path.display()))
-                    }
+                    Ok(()) => crate::core::logging::info(format!("created {}", path.display())),
+                    Err(error) => crate::core::logging::warn(format!(
+                        "cannot write {}: {error}",
+                        path.display()
+                    )),
                 }
                 (config, mtime(&path))
             }
@@ -1528,7 +1529,7 @@ impl ConfigStore {
                     self.modified = mtime(path);
                 }
                 Err(error) => {
-                    crate::logging::warn(format!("cannot save menu settings: {error}"));
+                    crate::core::logging::warn(format!("cannot save menu settings: {error}"));
                 }
             }
         }
@@ -1547,7 +1548,7 @@ impl ConfigStore {
         match Config::load(path) {
             Ok((config, unknown)) => {
                 if !unknown.is_empty() {
-                    crate::logging::warn(format!(
+                    crate::core::logging::warn(format!(
                         "ignoring unknown config keys: {}",
                         unknown.join(", ")
                     ));
@@ -1557,7 +1558,7 @@ impl ConfigStore {
                 true
             }
             Err(error) => {
-                crate::logging::warn(format!("config reload failed: {error}"));
+                crate::core::logging::warn(format!("config reload failed: {error}"));
                 false
             }
         }

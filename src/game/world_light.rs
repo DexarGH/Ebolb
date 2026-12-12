@@ -16,7 +16,7 @@
 //! `draw_scene_object_array` hook). Until that hook exists the client does
 //! nothing here: no scans, no writes, and the baked world light stays as-is.
 
-use crate::logging;
+use crate::core::logging;
 
 #[derive(Default)]
 pub struct WorldLight {

@@ -1,28 +1,22 @@
 //! Features and the per-frame data they publish.
 //!
 //! There is deliberately no drawing code here. Every feature writes into
-//! [`Frame`]: [`crate::overlay`] draws the player ESP with egui, and
-//! [`crate::panorama`] draws the remaining HUD panels with the game's own UI.
+//! [`Frame`]: [`crate::ui::egui`] draws the player ESP with egui, and
+//! [`crate::ui::panorama`] draws the remaining HUD panels with the game's own UI.
 
-pub mod aimbot;
-mod bomb_timer;
-mod chams;
-mod esp;
-mod game_info;
-mod grenade_predict;
-mod night_mode;
-mod plant_alert;
-mod spectator_list;
+pub mod combat;
+pub mod esp;
+pub mod hud;
+pub mod misc;
+pub mod world;
 
-pub use aimbot::{angle_delta, angles_from_vector, angles_to_fov, distance_scale, vec2_clamp};
-pub use bomb_timer::BombTimer;
-pub use chams::{hsb_to_rgb, Chams, ChamsColor, ChamsPass, ChamsTarget};
-pub use esp::{Esp, FovCircle};
-pub use game_info::GameInfo;
-pub use grenade_predict::GrenadePredict;
-pub use night_mode::NightMode;
-pub use plant_alert::BombPlantAlert;
-pub use spectator_list::SpectatorList;
+pub use combat::aimbot_math::{
+    angle_delta, angles_from_vector, angles_to_fov, distance_scale, vec2_clamp,
+};
+pub use esp::{hsb_to_rgb, Chams, ChamsColor, ChamsPass, ChamsTarget, Esp};
+pub use hud::{BombPlantAlert, BombTimer, FovCircle, GameInfo, SpectatorList};
+pub use misc::GrenadePredict;
+pub use world::NightMode;
 
 use crate::config::Config;
 use crate::game::{GrenadeKind, Snapshot};

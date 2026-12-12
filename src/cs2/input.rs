@@ -10,8 +10,8 @@
 //! pointer in its `type_info`, then read the vtable pointer stored in the
 //! singleton. That survives game updates better than a hardcoded vtable RVA.
 
-use crate::build::CLIENT_MODULE;
-use crate::platform::{self, Module};
+use crate::core::build::CLIENT_MODULE;
+use crate::core::platform::{self, Module};
 
 /// `CCSGOInput::m_angViewAngles` (a `QAngle`: pitch, yaw, roll).
 pub const VIEW_ANGLES: i32 = 0x688;

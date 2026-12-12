@@ -2,8 +2,8 @@
 //!
 //! The crate builds as a Linux shared library that is injected into the game
 //! process (LD_PRELOAD). Features publish plain data through
-//! [`features::Frame`]; [`overlay`] draws the settings menu and the player ESP
-//! with egui, while [`panorama`] keeps the bomb/plant/FOV/debug HUD.
+//! [`features::Frame`]; [`ui`] draws the settings menu, the player ESP and the
+//! Panorama HUD.
 //!
 //! See `README.md` for usage and `.ai.readme` for the architecture map.
 
@@ -14,29 +14,17 @@
 #[cfg(not(target_os = "linux"))]
 compile_error!("ebolb is Linux-only; Windows support was removed.");
 
-pub mod build;
-pub mod bvh;
 pub mod config;
-pub mod parser;
-
-pub use parser::bvh::*;
+pub mod core;
 pub mod cs2;
 pub mod features;
 pub mod game;
-pub mod geometry;
-pub mod hooks;
-pub mod ingame_ui;
-pub mod logging;
-pub mod map;
-pub mod overlay;
-pub mod panorama;
-pub mod paths;
-pub mod pattern;
-pub mod platform;
-pub mod render_hook;
 pub mod runtime;
-pub mod trace;
 pub mod ui;
-pub mod vpk;
+pub mod world;
+
+// Compatibility re-exports for the standalone tools (`ebolb-diag`, `dumper`).
+pub use core::{build, pattern, platform};
+pub use world::bvh::*;
 
 mod entry;

@@ -20,8 +20,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
-use crate::logging;
-use crate::platform::{self, Process};
+use crate::core::logging;
+use crate::core::platform::{self, Process};
 
 const CAMERA_CVAR: &str = "sv_grenade_trajectory_prac_pipreview";
 const HEAP_STEP: usize = 4 << 20;
@@ -198,7 +198,7 @@ fn resolve_heap() -> Vec<usize> {
 /// string lives in another module.
 fn resolve_cvar_interface(process: &Process) -> Vec<usize> {
     let Some(tier0) = process.find_module(TIER0_MODULE) else {
-        crate::logging::debug("grenade camera: libtier0.so is not loaded");
+        crate::core::logging::debug("grenade camera: libtier0.so is not loaded");
         return Vec::new();
     };
     let base = tier0.base();
@@ -211,12 +211,12 @@ fn resolve_cvar_interface(process: &Process) -> Vec<usize> {
         Some(icvar) if icvar != 0 => {
             collect_interface_sites(process, icvar as usize, vtable, &mut sites);
             if sites.is_empty() {
-                crate::logging::info(format!(
+                crate::core::logging::info(format!(
                     "grenade camera: g_pCVar object at {icvar:#x} had no matching convar"
                 ));
             }
         }
-        _ => crate::logging::debug("grenade camera: g_pCVar is not initialized yet"),
+        _ => crate::core::logging::debug("grenade camera: g_pCVar is not initialized yet"),
     }
     if sites.is_empty() {
         for segment in tier0.segments() {
@@ -248,7 +248,7 @@ fn cvar_sites(process: &Process, icvar: usize, expected_vtable: u64) -> Option<V
     }
     let vtable = read_u64(process, icvar)?;
     if vtable != expected_vtable {
-        crate::logging::debug(format!(
+        crate::core::logging::debug(format!(
             "grenade camera: CCvar candidate {icvar:#x} has vtable {vtable:#x}, expected {expected_vtable:#x}"
         ));
         return None;
@@ -258,7 +258,7 @@ fn cvar_sites(process: &Process, icvar: usize, expected_vtable: u64) -> Option<V
     if list == 0 || index == usize::from(u16::MAX) || index >= MAX_CVARS {
         return None;
     }
-    crate::logging::debug(format!(
+    crate::core::logging::debug(format!(
         "grenade camera: walking convars from CCvar {icvar:#x} list {list:#x} head {index}"
     ));
 
@@ -289,13 +289,13 @@ fn cvar_sites(process: &Process, icvar: usize, expected_vtable: u64) -> Option<V
             if let Some(site) = validate(process, var, name) {
                 sites.push(site);
             } else {
-                crate::logging::info(format!(
+                crate::core::logging::info(format!(
                     "grenade camera: found {CAMERA_CVAR} in cvar list but its layout did not validate"
                 ));
             }
         }
     }
-    crate::logging::info(format!(
+    crate::core::logging::info(format!(
         "grenade camera: walked {walked} convars, found {} matching sites",
         sites.len()
     ));

@@ -5,7 +5,7 @@
 //! breaks, compare with the upstream repository and update the strings
 //! and offsets below. Every missing pattern is reported by name at startup.
 
-use crate::pattern::PatternSpec;
+use crate::core::pattern::PatternSpec;
 
 pub use linux::*;
 
