@@ -36,6 +36,8 @@ struct State {
     menu_anim: f32,
     menu_pos: Option<egui::Pos2>,
     insert_down: bool,
+    configs: Vec<String>,
+    active_config: String,
 }
 
 impl State {
@@ -50,6 +52,8 @@ impl State {
             menu_anim: 0.0,
             menu_pos: None,
             insert_down: false,
+            configs: Vec::new(),
+            active_config: String::new(),
         }
     }
 }
@@ -149,6 +153,8 @@ pub fn publish_frame(
     in_game: bool,
     debug_text: &str,
     status: UiStatus,
+    configs: &[String],
+    active_config: Option<&str>,
 ) {
     let Ok(mut guard) = STATE.lock() else {
         return;
@@ -164,6 +170,8 @@ pub fn publish_frame(
     state.in_game = in_game;
     state.debug_text = debug_text.to_owned();
     state.status = status;
+    state.configs = configs.to_vec();
+    state.active_config = active_config.unwrap_or("in memory").to_owned();
 }
 
 /// Whether the menu is currently open. The runtime gates combat features on
@@ -275,6 +283,8 @@ fn draw(ctx: &egui::Context) {
                 state.menu_open,
                 state.menu_anim,
                 &mut state.menu_pos,
+                &state.configs,
+                &state.active_config,
             );
             if action.close {
                 state.menu_open = false;
@@ -286,6 +296,12 @@ fn draw(ctx: &egui::Context) {
             }
             if action.changed {
                 submitted = Some(state.config.clone());
+            }
+            if let Some(name) = action.select_config {
+                ui::submit_config_action(ui::ConfigAction::Select(name));
+            }
+            if let Some(name) = action.create_config {
+                ui::submit_config_action(ui::ConfigAction::Create(name));
             }
         }
     }

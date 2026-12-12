@@ -12,7 +12,7 @@ whole working tree — do not split out or temporarily revert files to protect
 
 ## Verified state (2026-12-12)
 
-- `cargo test --all-targets` → **161 unit tests + 3 diag tests pass**.
+- `cargo test --all-targets` → **164 unit tests + 3 diag tests pass**.
 - `cargo build --release` → `.so` + `ebolb-diag` built on Linux.
 - CLI smoke test: `EBOLB_DIAG=1 ebolb-diag --self --module libc.so.6`
    prints 23 signatures, JSON parses, exit code 2 (patterns absent in libc).
@@ -784,6 +784,12 @@ chams.*:
 Colours accept `#rrggbb` or `rrggbb`; invalid values keep the previous value. Unknown keys are
 reported once. Reload is mtime-based (no watcher). Save is temp file + rename.
 `ConfigStore::open(None)` keeps the config in memory.
+
+Profiles are the `*.cfg` files in `$HOME/ebolb/configs`. The settings menu lists
+them, switches the active file (reload and save follow it), and creates a new
+profile by copying the current settings. Names are bare stems: `.cfg` is
+optional and path separators are rejected. `ConfigStore` caches the sorted name
+list; the runtime refreshes it every 2 s and after a create.
 
 ## Threading and safety
 

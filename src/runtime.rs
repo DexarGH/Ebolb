@@ -103,6 +103,8 @@ struct Shared {
     map_name: String,
     /// Earliest time to sample the current map name again.
     map_check_at: Instant,
+    /// Earliest time to re-read the config profile directory.
+    config_list_at: Instant,
     /// Earliest time to retry automatic mesh detection.
     mesh_retry_at: Instant,
     /// Last values written on the game thread, kept so the polling tick's HUD
@@ -149,6 +151,26 @@ impl Shared {
             }
             return;
         }
+        // Resolve a profile switch before applying the menu's edited copy, so a
+        // click and an edit in the same frame land in the newly selected file.
+        if let Some(action) = ui::take_config_action() {
+            match action {
+                ui::ConfigAction::Select(name) => {
+                    if self.config.select(&name) {
+                        crate::core::logging::info(format!("active config: {name}"));
+                    } else {
+                        crate::core::logging::warn(format!("cannot select config {name}"));
+                    }
+                }
+                ui::ConfigAction::Create(name) => {
+                    if self.config.create(&name) {
+                        crate::core::logging::info(format!("active config: {name}"));
+                    } else {
+                        crate::core::logging::warn(format!("cannot create config {name}"));
+                    }
+                }
+            }
+        }
         if let Some(config) = ui::take_pending_config() {
             self.config.replace(config);
         }
@@ -166,6 +188,10 @@ impl Shared {
         // BVH is available, so a file fallback gets upgraded once in-game.
         // Building the BVH is CPU-heavy, so only do it on the polling thread.
         let now = Instant::now();
+        if now >= self.config_list_at {
+            self.config_list_at = now + Duration::from_secs(2);
+            self.config.refresh_names();
+        }
         if now >= self.map_check_at {
             self.map_check_at = now + Duration::from_secs(1);
             if let Some(map) = self.offsets.current_map() {
@@ -554,12 +580,15 @@ impl Shared {
                 .map(|alert| alert.seconds_to_arming_end),
             ticks: self.ticks,
         };
+        let active_config = self.config.active_name();
         crate::ui::egui::publish_frame(
             &settings,
             &self.frame,
             snapshot.in_game,
             &debug_text,
             status.clone(),
+            self.config.names(),
+            active_config.as_deref(),
         );
         ui::publish_status(status);
     }
@@ -1350,6 +1379,7 @@ fn run() {
         loaded_mesh_path,
         map_name: String::new(),
         map_check_at: Instant::now(),
+        config_list_at: Instant::now(),
         mesh_retry_at: Instant::now(),
         last_aim_wrote: false,
         last_rcs_wrote: false,

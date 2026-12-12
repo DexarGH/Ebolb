@@ -1478,8 +1478,10 @@ impl std::error::Error for ConfigError {}
 /// Keeps the config in memory and reloads it when the file's mtime changes.
 pub struct ConfigStore {
     path: Option<PathBuf>,
+    dir: Option<PathBuf>,
     config: Config,
     modified: Option<SystemTime>,
+    names: Vec<String>,
 }
 
 impl ConfigStore {
@@ -1489,8 +1491,10 @@ impl ConfigStore {
             crate::core::logging::warn("no home directory found; using in-memory config");
             return Self {
                 path: None,
+                dir: None,
                 config: Config::default(),
                 modified: None,
+                names: Vec::new(),
             };
         };
 
@@ -1518,15 +1522,99 @@ impl ConfigStore {
             }
         };
 
-        Self {
+        let mut store = Self {
+            dir: path.parent().map(Path::to_path_buf),
             path: Some(path),
             config,
             modified,
-        }
+            names: Vec::new(),
+        };
+        store.refresh_names();
+        store
     }
 
     pub fn get(&self) -> Config {
         self.config.clone()
+    }
+
+    /// Config profiles found next to the active file, without the extension.
+    pub fn names(&self) -> &[String] {
+        &self.names
+    }
+
+    /// Re-reads the profile directory. Cheap enough to call occasionally.
+    pub fn refresh_names(&mut self) {
+        self.names = self
+            .dir
+            .as_deref()
+            .map(scan_config_names)
+            .unwrap_or_default();
+    }
+
+    /// Name of the active config file without the extension.
+    pub fn active_name(&self) -> Option<String> {
+        self.path
+            .as_ref()
+            .and_then(|path| path.file_stem())
+            .and_then(|name| name.to_str())
+            .map(str::to_owned)
+    }
+
+    /// Loads `name` and makes it the active config. Returns false when the
+    /// name is invalid or the file cannot be loaded.
+    pub fn select(&mut self, name: &str) -> bool {
+        let Some(name) = config_name(name) else {
+            return false;
+        };
+        let Some(dir) = self.dir.clone() else {
+            return false;
+        };
+        let path = dir.join(format!("{name}.cfg"));
+        match Config::load(&path) {
+            Ok((config, unknown)) => {
+                if !unknown.is_empty() {
+                    crate::core::logging::warn(format!(
+                        "ignoring unknown config keys: {}",
+                        unknown.join(", ")
+                    ));
+                }
+                self.config = config;
+                self.modified = mtime(&path);
+                self.path = Some(path);
+                true
+            }
+            Err(error) => {
+                crate::core::logging::warn(format!("cannot load config {name}: {error}"));
+                false
+            }
+        }
+    }
+
+    /// Saves the current settings as a new config and makes it active.
+    pub fn create(&mut self, name: &str) -> bool {
+        let Some(name) = config_name(name) else {
+            return false;
+        };
+        let Some(dir) = self.dir.clone() else {
+            return false;
+        };
+        let path = dir.join(format!("{name}.cfg"));
+        if path.exists() {
+            return false;
+        }
+        match self.config.save(&path) {
+            Ok(()) => {
+                crate::core::logging::info(format!("created config {name}"));
+                self.path = Some(path.clone());
+                self.modified = mtime(&path);
+                self.refresh_names();
+                true
+            }
+            Err(error) => {
+                crate::core::logging::warn(format!("cannot create config {name}: {error}"));
+                false
+            }
+        }
     }
 
     /// Applies a config from the menu and writes it to disk atomically.
@@ -1581,6 +1669,42 @@ fn mtime(path: &Path) -> Option<SystemTime> {
     std::fs::metadata(path)
         .ok()
         .and_then(|meta| meta.modified().ok())
+}
+
+/// Config profile names are plain file stems: no path separators so a menu
+/// value can never escape the config directory.
+fn config_name(raw: &str) -> Option<String> {
+    let name = raw.trim();
+    let name = name.strip_suffix(".cfg").unwrap_or(name).trim();
+    if name.is_empty() || name.len() > 64 || name == "." || name == ".." {
+        return None;
+    }
+    if name
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '/' | '\\' | ':'))
+    {
+        return None;
+    }
+    Some(name.to_owned())
+}
+
+fn scan_config_names(dir: &Path) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = entries
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| entry.path().extension().and_then(|ext| ext.to_str()) == Some("cfg"))
+        .filter_map(|entry| {
+            entry
+                .path()
+                .file_stem()
+                .and_then(|name| name.to_str())
+                .map(str::to_owned)
+        })
+        .collect();
+    names.sort();
+    names
 }
 
 #[cfg(test)]
@@ -1944,5 +2068,51 @@ mod tests {
             .duration_since(SystemTime::UNIX_EPOCH)
             .map(|duration| duration.as_nanos())
             .unwrap_or(0)
+    }
+
+    #[test]
+    fn selects_and_creates_config_profiles() {
+        let dir = std::env::temp_dir().join(format!(
+            "ebolb-config-profiles-{}-{}",
+            std::process::id(),
+            mtime_key()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let default = Config {
+            esp_enabled: true,
+            ..Config::default()
+        };
+        default.save(&dir.join("default.cfg")).unwrap();
+        let other = Config {
+            aimbot: AimSettings {
+                fov: 7.5,
+                ..AimSettings::default()
+            },
+            ..Config::default()
+        };
+        other.save(&dir.join("other.cfg")).unwrap();
+
+        let mut store = ConfigStore::open(Some(dir.join("default.cfg")));
+        assert_eq!(store.names(), &["default".to_owned(), "other".to_owned()]);
+        assert_eq!(store.active_name().as_deref(), Some("default"));
+        assert!(store.get().esp_enabled);
+
+        assert!(store.select("other"));
+        assert_eq!(store.active_name().as_deref(), Some("other"));
+        assert_eq!(store.get().aimbot.fov, 7.5);
+
+        assert!(!store.select("../escape"));
+        assert!(!store.select("missing"));
+
+        assert!(store.create("new"));
+        assert_eq!(store.active_name().as_deref(), Some("new"));
+        assert!(store.names().iter().any(|name| name == "new"));
+        let (created, unknown) = Config::load(&dir.join("new.cfg")).unwrap();
+        assert!(unknown.is_empty());
+        assert_eq!(created.aimbot.fov, 7.5);
+        assert!(!store.create("new"));
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

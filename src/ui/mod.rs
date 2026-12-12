@@ -37,6 +37,14 @@ static STATUS: Mutex<UiStatus> = Mutex::new(UiStatus {
     ticks: 0,
 });
 static PENDING_CONFIG: Mutex<Option<Config>> = Mutex::new(None);
+static PENDING_CONFIG_ACTION: Mutex<Option<ConfigAction>> = Mutex::new(None);
+
+/// A config profile action requested by the settings menu.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConfigAction {
+    Select(String),
+    Create(String),
+}
 
 /// Publishes one frame of runtime data for status consumers.
 pub fn publish_status(status: UiStatus) {
@@ -56,6 +64,20 @@ pub fn take_pending_config() -> Option<Config> {
 pub(crate) fn submit_config(config: &Config) {
     if let Ok(mut guard) = PENDING_CONFIG.lock() {
         *guard = Some(config.clone());
+    }
+}
+
+/// Config profile action requested by the menu, consumed once by the runtime.
+pub fn take_config_action() -> Option<ConfigAction> {
+    PENDING_CONFIG_ACTION
+        .lock()
+        .ok()
+        .and_then(|mut guard| guard.take())
+}
+
+pub(crate) fn submit_config_action(action: ConfigAction) {
+    if let Ok(mut guard) = PENDING_CONFIG_ACTION.lock() {
+        *guard = Some(action);
     }
 }
 

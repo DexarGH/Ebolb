@@ -202,8 +202,9 @@ ebolb
 <details>
 <summary>Where are my configs and logs?</summary>
 
-`~/ebolb`: `configs/default.cfg`, `ebolb.log`. Created on first run.
-If the home directory is unavailable, the config stays in memory only.
+`~/ebolb`: `configs/*.cfg` (the settings menu switches and creates profiles),
+`ebolb.log`. Created on first run. If the home directory is unavailable, the
+config stays in memory only.
 
 </details>
 

@@ -174,6 +174,10 @@ fn ru(text: &str) -> Option<&'static str> {
         "Press a key..." => "Нажмите клавишу...",
         // Settings window
         "Settings" => "Настройки",
+        "Config" => "Конфиг",
+        "New config name" => "Имя нового конфига",
+        "Create" => "Создать",
+        "in memory" => "в памяти",
         "Language" => "Язык",
         "English" => "Английский",
         "Russian" => "Русский",

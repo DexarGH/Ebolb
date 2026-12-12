@@ -67,6 +67,8 @@ pub struct Action {
     pub changed: bool,
     pub close: bool,
     pub disable: bool,
+    pub select_config: Option<String>,
+    pub create_config: Option<String>,
     drag: Vec2,
 }
 
@@ -269,6 +271,8 @@ pub fn show(
     open: bool,
     anim: f32,
     pos: &mut Option<Pos2>,
+    configs: &[String],
+    active_config: &str,
 ) -> Action {
     i18n::set_language(config.ui_language);
 
@@ -283,6 +287,8 @@ pub fn show(
         changed: false,
         close: false,
         disable: false,
+        select_config: None,
+        create_config: None,
         drag: Vec2::ZERO,
     };
     let progress = smoothstep(anim);
@@ -333,7 +339,7 @@ pub fn show(
         *pos = Some(new_pos);
     }
 
-    settings_window(ctx, config, &mut action, open);
+    settings_window(ctx, config, &mut action, open, configs, active_config);
 
     action
 }
@@ -392,7 +398,14 @@ fn gear_button(ui: &mut Ui, open: bool) {
 }
 
 /// The separate settings window opened by the header gear.
-fn settings_window(ctx: &egui::Context, config: &mut Config, action: &mut Action, open: bool) {
+fn settings_window(
+    ctx: &egui::Context,
+    config: &mut Config,
+    action: &mut Action,
+    open: bool,
+    configs: &[String],
+    active_config: &str,
+) {
     let id = settings_id();
     let armed_id = id.with("armed");
     let mut shown = ctx.data(|data| data.get_temp::<bool>(id).unwrap_or(false));
@@ -442,6 +455,48 @@ fn settings_window(ctx: &egui::Context, config: &mut Config, action: &mut Action
         .frame(frame)
         .show(ctx, |ui| {
             ui.set_width(312.0);
+
+            ui.label(
+                RichText::new(tr("Config"))
+                    .font(medium_font(14.0))
+                    .color(TEXT),
+            );
+            ui.add_space(6.0);
+            config_selector(ui, configs, active_config, config, action, open);
+
+            ui.add_space(8.0);
+            let name_id = egui::Id::unique("vk_new_config_name");
+            let mut new_name = ctx
+                .data(|data| data.get_temp::<String>(name_id))
+                .unwrap_or_default();
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut new_name)
+                        .hint_text(tr("New config name"))
+                        .desired_width(176.0),
+                );
+                let can_create = !new_name.trim().is_empty();
+                let button = egui::Button::new(
+                    RichText::new(tr("Create"))
+                        .font(medium_font(13.0))
+                        .color(if can_create { PRIMARY } else { MUTED }),
+                )
+                .fill(if can_create {
+                    ACCENT_BG
+                } else {
+                    Color32::TRANSPARENT
+                })
+                .stroke(Stroke::new(1.0, if can_create { ACCENT } else { BORDER }));
+                if ui.add_enabled(can_create, button).clicked() {
+                    action.create_config = Some(new_name.trim().to_owned());
+                    new_name.clear();
+                }
+            });
+            ctx.data_mut(|data| data.insert_temp(name_id, new_name));
+
+            ui.add_space(10.0);
+            separator(ui);
+            ui.add_space(10.0);
 
             ui.label(
                 RichText::new(tr("Language"))
@@ -555,6 +610,107 @@ fn settings_window(ctx: &egui::Context, config: &mut Config, action: &mut Action
     if !shown {
         ctx.data_mut(|data| data.insert_temp(id, false));
     }
+}
+
+fn load_config_profile(name: &str) -> Option<Config> {
+    let path = crate::core::paths::config_dir()?.join(format!("{name}.cfg"));
+    Config::load(&path).ok().map(|(config, _)| config)
+}
+
+fn config_selector(
+    ui: &mut Ui,
+    configs: &[String],
+    active: &str,
+    config: &mut Config,
+    action: &mut Action,
+    open: bool,
+) {
+    let width = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 28.0), Sense::hover());
+    let response = ui.interact(rect, egui::Id::unique("vk_config_choice"), Sense::click());
+    let hover = ui
+        .ctx()
+        .animate_bool_with_time(response.id, response.hovered(), 0.12);
+    ui.painter().rect(
+        rect,
+        CornerRadius::from(2.0),
+        Color32::from_rgba_premultiplied(22, 28, 34, (200.0 + 20.0 * hover) as u8),
+        Stroke::new(1.0, if hover > 0.5 { ACCENT } else { BORDER }),
+        StrokeKind::Inside,
+    );
+    ui.painter().text(
+        pos2(rect.left() + 10.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        tr_owned(active),
+        body_font(13.0),
+        TEXT,
+    );
+    let c = pos2(rect.right() - 12.0, rect.center().y);
+    let stroke = Stroke::new(1.0, MUTED);
+    ui.painter()
+        .line_segment([c + vec2(-3.0, -2.0), c + vec2(0.0, 1.0)], stroke);
+    ui.painter()
+        .line_segment([c + vec2(0.0, 1.0), c + vec2(3.0, -2.0)], stroke);
+
+    if !open {
+        return;
+    }
+
+    let frame = Frame::default()
+        .fill(PANEL)
+        .stroke(Stroke::new(1.0, BORDER))
+        .corner_radius(CornerRadius::from(2.0))
+        .inner_margin(Margin::symmetric(0, 4));
+    egui::Popup::menu(&response)
+        .id(egui::Id::unique("vk_config_choice_popup"))
+        // The settings window itself uses `Order::Tooltip`; a normal menu
+        // (`Order::Foreground`) would open underneath it and lose both the
+        // drawing and the click to the window.
+        .kind(egui::PopupKind::Tooltip)
+        .width(width)
+        .align(egui::RectAlign::BOTTOM_END)
+        .gap(2.0)
+        .frame(frame)
+        .show(|ui| {
+            ui.set_min_width(width);
+            egui::ScrollArea::vertical()
+                .max_height(240.0)
+                .show(ui, |ui| {
+                    for name in configs {
+                        let selected = name == active;
+                        let item_width = ui.available_width();
+                        let (item, response) =
+                            ui.allocate_exact_size(Vec2::new(item_width, 28.0), Sense::click());
+                        let hover = ui.ctx().animate_bool_with_time(
+                            response.id.with("hover"),
+                            response.hovered(),
+                            0.1,
+                        );
+                        let fill = if selected {
+                            ACCENT_BG
+                        } else if hover > 0.0 {
+                            Color32::from_white_alpha((8.0 * hover) as u8)
+                        } else {
+                            Color32::TRANSPARENT
+                        };
+                        ui.painter().rect_filled(item, CornerRadius::ZERO, fill);
+                        ui.painter().text(
+                            item.center(),
+                            Align2::CENTER_CENTER,
+                            tr_owned(name),
+                            body_font(13.0),
+                            if selected { ACCENT } else { TEXT },
+                        );
+                        if response.clicked() {
+                            action.select_config = Some(name.clone());
+                            if let Some(loaded) = load_config_profile(name) {
+                                *config = loaded;
+                            }
+                            ui.close();
+                        }
+                    }
+                });
+        });
 }
 
 fn language_button(ui: &mut Ui, selected: bool, label: &str) -> bool {
@@ -2438,8 +2594,112 @@ fn chams_module(config: &Config) -> Module {
 }
 
 #[cfg(test)]
+fn show_menu(
+    ctx: &egui::Context,
+    config: &mut Config,
+    open: bool,
+    anim: f32,
+    pos: &mut Option<Pos2>,
+) -> Action {
+    show(ctx, config, open, anim, pos, &[], "default")
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_window_renders_config_profiles() {
+        let ctx = egui::Context::default();
+        let mut config = Config::default();
+        ctx.data_mut(|data| data.insert_temp(settings_id(), true));
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1920.0, 1080.0),
+            )),
+            ..Default::default()
+        };
+        let mut output = ctx.run_pass(input, |ctx| {
+            configure(ctx);
+            let mut pos = None;
+            show(
+                ctx,
+                &mut config,
+                true,
+                1.0,
+                &mut pos,
+                &["default".to_owned(), "other".to_owned()],
+                "default",
+            );
+        });
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    fn config_popup_is_clickable_above_the_settings_window() {
+        let ctx = egui::Context::default();
+        let mut config = Config::default();
+        ctx.data_mut(|data| data.insert_temp(settings_id(), true));
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1920.0, 1080.0));
+        let configs = vec!["default".to_owned(), "other".to_owned()];
+        let mut run = |events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            };
+            let mut result = None;
+            let mut output = ctx.run_pass(input, |ctx| {
+                configure(ctx);
+                let mut pos = None;
+                result = Some(show(
+                    ctx,
+                    &mut config,
+                    true,
+                    1.0,
+                    &mut pos,
+                    &configs,
+                    "default",
+                ));
+            });
+            output.textures_delta.clear();
+            result.expect("menu action")
+        };
+        let press = |pos: egui::Pos2, pressed: bool| {
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            }]
+        };
+
+        run(Vec::new());
+        let control = ctx
+            .read_response(egui::Id::unique("vk_config_choice"))
+            .expect("config selector")
+            .rect;
+        let center = control.center();
+        run(vec![egui::Event::PointerMoved(center)]);
+        run(press(center, true));
+        run(press(center, false));
+        // First popup pass only measures; the second one is interactive.
+        run(Vec::new());
+
+        let popup = ctx
+            .read_response(egui::Id::unique("vk_config_choice_popup"))
+            .expect("config popup")
+            .rect;
+        // Frame top padding is 4 px, items are 28 px tall, so this is the
+        // center of the second profile ("other").
+        let item = pos2(popup.center().x, popup.top() + 4.0 + 28.0 + 14.0);
+        run(vec![egui::Event::PointerMoved(item)]);
+        run(press(item, true));
+        let action = run(press(item, false));
+
+        assert_eq!(action.select_config.as_deref(), Some("other"));
+    }
 
     #[test]
     fn every_menu_key_is_a_real_config_key() {
@@ -2485,7 +2745,7 @@ mod tests {
             let mut output = ctx.run_pass(input, |ctx| {
                 configure(ctx);
                 let mut pos = None;
-                let action = show(ctx, &mut config, true, 1.0, &mut pos);
+                let action = show_menu(ctx, &mut config, true, 1.0, &mut pos);
                 assert!(!action.changed, "tab {tab} changed");
             });
             output.textures_delta.clear();
@@ -2532,7 +2792,7 @@ mod tests {
         let mut output = ctx.run_pass(input, |ctx| {
             configure(ctx);
             let mut pos = None;
-            let action = show(ctx, &mut config, true, 1.0, &mut pos);
+            let action = show_menu(ctx, &mut config, true, 1.0, &mut pos);
             assert!(!action.changed);
         });
         output.textures_delta.clear();
@@ -2561,7 +2821,7 @@ mod tests {
             let mut output = ctx.run_pass(input.clone(), |ctx| {
                 configure(ctx);
                 let mut pos = None;
-                show(ctx, &mut config, true, 1.0, &mut pos);
+                show_menu(ctx, &mut config, true, 1.0, &mut pos);
             });
             output.textures_delta.clear();
         }
@@ -2613,7 +2873,7 @@ mod tests {
         let mut output = ctx.run_pass(input, |ctx| {
             configure(ctx);
             let mut pos = None;
-            show(ctx, &mut config, true, 1.0, &mut pos);
+            show_menu(ctx, &mut config, true, 1.0, &mut pos);
         });
         output.textures_delta.clear();
         ctx.read_response(egui::Id::unique((
@@ -2639,7 +2899,7 @@ mod tests {
             let mut output = ctx.run_pass(input, |ctx| {
                 configure(ctx);
                 let mut pos = None;
-                show(ctx, &mut config, true, 1.0, &mut pos);
+                show_menu(ctx, &mut config, true, 1.0, &mut pos);
             });
             output.textures_delta.clear();
         };
@@ -2743,7 +3003,7 @@ mod keybind_tests {
             let mut output = ctx.run_pass(input, |ctx| {
                 configure(ctx);
                 let mut pos = None;
-                show(ctx, &mut config, true, 1.0, &mut pos);
+                show_menu(ctx, &mut config, true, 1.0, &mut pos);
             });
             output.textures_delta.clear();
         };
@@ -2790,7 +3050,7 @@ mod keybind_tests {
             let mut output = ctx.run_pass(input, |ctx| {
                 configure(ctx);
                 let mut pos = None;
-                show(ctx, &mut config, true, 1.0, &mut pos);
+                show_menu(ctx, &mut config, true, 1.0, &mut pos);
             });
             output.textures_delta.clear();
         };
