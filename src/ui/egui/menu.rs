@@ -46,6 +46,7 @@ const CHAMS_STYLES: &[(&str, &str)] = &[
     ("metallic", "Metallic"),
     ("glow", "Glow"),
     ("texture", "Texture"),
+    ("othermodels", "r_drawothermodels 2"),
 ];
 const PANEL: Color32 = Color32::from_rgba_premultiplied(14, 18, 22, 235);
 const PANEL_TOP: Color32 = Color32::from_rgba_premultiplied(26, 32, 38, 235);

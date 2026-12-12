@@ -209,9 +209,12 @@ independent passes:
   color_mode, competitive player palette (`0..5`), T/CT colours, one custom
   colour, and separate visible/through-wall colours. All colours are RGB.
 - Disabled by default; `visible` is on and `invisible` (through walls) is off.
-- Styles: `flat`, `metallic`, `glow`, `texture`. `style` is parsed as
-  `flat|float`, `metallic|metalic|metal`, `glow|glowing`, and
-  `texture|textured|glass`.
+- Styles: `flat`, `metallic`, `glow`, `texture`, `othermodels`. `style` is
+  parsed as `flat|float`, `metallic|metalic|metal`, `glow|glowing`,
+  `texture|textured|glass`, and
+  `othermodels|other_models|r_drawothermodels|drawothermodels|wireframe`.
+  `othermodels` is a `tools_wireframe.vfx` wireframe that recreates the old
+  `r_drawothermodels 2` look and uses the selected chams colours.
 - Colour modes: `player` (competitive colour via
   `CCSPlayerController::m_iCompTeammateColor`, falling back to team, no colour
   pickers), `team`, `custom`, `visibility`.
@@ -262,8 +265,10 @@ resource binding; the material is its first pointer) and `LoadKV3` from
 `0x206ac0`). KV3 objects live at offset `+0x100` in a `0x200`-byte aligned
 buffer. The KV3 ID uses `"generic"` first, then the material name. Styles are
 built once at install; `texture` keeps the original visible material and uses
-a flat through-wall material. The flat pair is required; other styles fall
-back to flat if their KV3 material fails.
+a flat through-wall material. `othermodels` uses `tools_wireframe.vfx`; a
+wireframe material pair is created per unique RGB target colour and cached, so
+the menu's colour settings drive each pass. The flat pair is required; other
+styles fall back to flat if their KV3 material fails.
 
 Limitations: the vtable patch is global, so it affects every
 `CAggregateSceneObjectDesc::DrawArray` call, but the hook only rewrites meshes
@@ -773,7 +778,7 @@ world_dump.enabled (true), world_dump.bind (key:66 = F9)
 chams.*:
   enabled (false), players (true), only_enemies (true),
   visible (true), invisible (false),
-  style (flat|metallic|glow|texture, default flat),
+  style (flat|metallic|glow|texture|othermodels, default flat),
   color_mode (player|team|custom|visibility, default player),
   player_blue (#409cff), player_green (#40dc40), player_yellow (#ffdc40),
   player_orange (#ff9140), player_purple (#b464ff),

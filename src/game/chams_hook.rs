@@ -164,6 +164,38 @@ const TEXTURE_HIDDEN: &str = r#"<!-- kv3 encoding:text:version{e21c7f3c-8a33-41c
     g_tAmbientOcclusion = resource:"materials/default/default_ao_tga_559f1ac6.vtex"
 }"#;
 
+/// Light-blue wireframe, like the legacy `r_drawothermodels 2` command.
+const OTHERMODELS_VISIBLE: &str = r#"<!-- kv3 encoding:text:version{e21c7f3c-8a33-41c5-9977-a76d3a32aa0d} format:generic:version{7412167c-06e9-4698-aff2-e63eb59037e7} -->
+{
+    shader = "tools_wireframe.vfx"
+    F_UNLIT = 1
+    F_WIREFRAME = 1
+    F_RENDER_BACKFACES = 1
+    F_NO_CULLING = 1
+    g_DepthBiasAmount = 0.0
+    g_LineThickness = 0.5
+    g_OverrideColorFactor = 1.0
+    g_vOverrideColor = [0.9, 0.96, 1.0, 1.0]
+}"#;
+
+const OTHERMODELS_HIDDEN: &str = r#"<!-- kv3 encoding:text:version{e21c7f3c-8a33-41c5-9977-a76d3a32aa0d} format:generic:version{7412167c-06e9-4698-aff2-e63eb59037e7} -->
+{
+    shader = "tools_wireframe.vfx"
+    F_UNLIT = 1
+    F_WIREFRAME = 1
+    F_IGNOREZ = 1
+    F_NO_ZTEST = 1
+    F_RENDER_BACKFACES = 1
+    F_NO_CULLING = 1
+    F_DISABLE_Z_BUFFERING = 1
+    F_DISABLE_Z_PREPASS = 1
+    F_DISABLE_Z_WRITE = 1
+    g_DepthBiasAmount = 0.0
+    g_LineThickness = 0.7
+    g_OverrideColorFactor = 1.0
+    g_vOverrideColor = [0.9, 0.96, 1.0, 1.0]
+}"#;
+
 type DrawArray = unsafe extern "C" fn(
     *mut c_void,
     *mut c_void,
@@ -202,12 +234,21 @@ struct MaterialPair {
     hidden: usize,
 }
 
+#[derive(Clone, Copy)]
+struct MaterialFactory {
+    system: usize,
+    create: CreateMaterial,
+    load: LoadKv3,
+}
+
 #[derive(Default)]
 struct Targets {
     visible: HashMap<u32, [u8; 4]>,
     invisible: HashMap<u32, [u8; 4]>,
     scenes: HashMap<usize, (Option<[u8; 4]>, Option<[u8; 4]>)>,
     entities: HashMap<usize, (Option<[u8; 4]>, Option<[u8; 4]>)>,
+    /// Per-colour wireframe materials for [`ChamsStyle::OtherModels`].
+    wireframe: HashMap<[u8; 3], MaterialPair>,
     entity_system: usize,
     entity_list: i32,
     style: ChamsStyle,
@@ -215,7 +256,10 @@ struct Targets {
 
 struct State {
     targets: Mutex<Targets>,
-    materials: [MaterialPair; 4],
+    materials: [MaterialPair; 5],
+    factory: MaterialFactory,
+    /// `(rgb, hidden)` -> material created for that colour.
+    wireframe: Mutex<HashMap<([u8; 3], bool), usize>>,
 }
 
 struct Backup {
@@ -240,6 +284,7 @@ static TARGETS_LOGGED: AtomicBool = AtomicBool::new(false);
 static MATCH_LOGGED: AtomicBool = AtomicBool::new(false);
 static ANIMATABLE_MATCH_LOGGED: AtomicBool = AtomicBool::new(false);
 static NO_MATCH_LOGGED: AtomicBool = AtomicBool::new(false);
+static WIREFRAME_LOGGED: AtomicBool = AtomicBool::new(false);
 static HOOK_WITH_TARGETS: AtomicUsize = AtomicUsize::new(0);
 static SCENE_MATCH_LOGGED: AtomicBool = AtomicBool::new(false);
 static SCENE_PVS_LOGGED: AtomicBool = AtomicBool::new(false);
@@ -288,7 +333,11 @@ pub fn install() -> bool {
         logging::warn("chams: DrawArray vtable entry not found");
         return false;
     }
-    let Some(materials) = create_materials() else {
+    let Some(factory) = material_factory() else {
+        logging::warn("chams: could not resolve material system");
+        return false;
+    };
+    let Some(materials) = create_materials(&factory) else {
         logging::warn("chams: could not create materials");
         return false;
     };
@@ -296,6 +345,8 @@ pub fn install() -> bool {
     let _ = STATE.set(State {
         targets: Mutex::new(Targets::default()),
         materials,
+        factory,
+        wireframe: Mutex::new(HashMap::new()),
     });
 
     let mut patched = 0;
@@ -434,6 +485,13 @@ pub fn update_targets(
     let scene_list: Vec<usize> = targets.scenes.keys().copied().collect();
     for scene in scene_list {
         disable_scene_pvs(scene, &ranges);
+    }
+
+    if style == ChamsStyle::OtherModels {
+        if game_thread {
+            ensure_wireframe_materials(state, visible, invisible);
+        }
+        targets.wireframe = wireframe_snapshot(state, visible, invisible);
     }
 
     let mut current = state
@@ -855,21 +913,29 @@ fn patch_vtable_entry(entry: usize, replacement: usize) -> bool {
     written
 }
 
-fn create_materials() -> Option<[MaterialPair; 4]> {
+fn material_factory() -> Option<MaterialFactory> {
     let materialsystem = platform::find_module("libmaterialsystem2.so")?;
     let tier0 = platform::find_module("libtier0.so")?;
     let system = create_interface(&materialsystem)?;
     let create = create_material_fn(system)?;
     let load = load_kv3_fn(&tier0)?;
+    Some(MaterialFactory {
+        system,
+        create,
+        load,
+    })
+}
 
-    let flat = create_pair(system, create, load, ChamsStyle::Flat)?;
-    let mut result = [flat; 4];
+fn create_materials(factory: &MaterialFactory) -> Option<[MaterialPair; 5]> {
+    let flat = create_pair(factory, ChamsStyle::Flat)?;
+    let mut result = [flat; 5];
     result[style_index(ChamsStyle::Metallic)] =
-        create_pair(system, create, load, ChamsStyle::Metallic).unwrap_or(flat);
-    result[style_index(ChamsStyle::Glow)] =
-        create_pair(system, create, load, ChamsStyle::Glow).unwrap_or(flat);
+        create_pair(factory, ChamsStyle::Metallic).unwrap_or(flat);
+    result[style_index(ChamsStyle::Glow)] = create_pair(factory, ChamsStyle::Glow).unwrap_or(flat);
     result[style_index(ChamsStyle::Texture)] =
-        create_pair(system, create, load, ChamsStyle::Texture).unwrap_or(flat);
+        create_pair(factory, ChamsStyle::Texture).unwrap_or(flat);
+    result[style_index(ChamsStyle::OtherModels)] =
+        create_pair(factory, ChamsStyle::OtherModels).unwrap_or(flat);
     Some(result)
 }
 
@@ -929,12 +995,7 @@ fn symbol(module: &platform::Module, name: &std::ffi::CStr) -> Option<usize> {
     (!symbol.is_null()).then_some(symbol as usize)
 }
 
-fn create_pair(
-    system: usize,
-    create: CreateMaterial,
-    load: LoadKv3,
-    style: ChamsStyle,
-) -> Option<MaterialPair> {
+fn create_pair(factory: &MaterialFactory, style: ChamsStyle) -> Option<MaterialPair> {
     let visible_name = format!("materials/ebolb/chams_{}_visible.vmat", style.as_str());
     let hidden_name = format!("materials/ebolb/chams_{}_hidden.vmat", style.as_str());
     let (visible_text, hidden_text) = match style {
@@ -942,19 +1003,17 @@ fn create_pair(
         ChamsStyle::Metallic => (METALLIC_VISIBLE, METALLIC_HIDDEN),
         ChamsStyle::Glow => (GLOW_VISIBLE, GLOW_HIDDEN),
         ChamsStyle::Texture => (TEXTURE_VISIBLE, TEXTURE_HIDDEN),
+        ChamsStyle::OtherModels => (OTHERMODELS_VISIBLE, OTHERMODELS_HIDDEN),
     };
-    let visible = create_material(system, create, load, &visible_name, visible_text)?;
-    let hidden = create_material(system, create, load, &hidden_name, hidden_text)?;
+    let visible = create_material(factory, &visible_name, visible_text)?;
+    let hidden = create_material(factory, &hidden_name, hidden_text)?;
     Some(MaterialPair { visible, hidden })
 }
 
-fn create_material(
-    system: usize,
-    create: CreateMaterial,
-    load: LoadKv3,
-    name: &str,
-    text: &str,
-) -> Option<usize> {
+fn create_material(factory: &MaterialFactory, name: &str, text: &str) -> Option<usize> {
+    let system = factory.system;
+    let create = factory.create;
+    let load = factory.load;
     let name = CString::new(name).ok()?;
     let text = CString::new(text).ok()?;
     let mut storage = Kv3Storage([0; 0x200]);
@@ -1007,6 +1066,102 @@ fn create_material(
     }
     let material = unsafe { *binding } as usize;
     (material != 0).then_some(material)
+}
+
+fn wireframe_text(rgb: [u8; 3], hidden: bool) -> String {
+    let [r, g, b] = rgb.map(|channel| channel as f32 / 255.0);
+    let depth = if hidden {
+        "    F_IGNOREZ = 1\n    F_NO_ZTEST = 1\n    F_DISABLE_Z_BUFFERING = 1\n    F_DISABLE_Z_PREPASS = 1\n    F_DISABLE_Z_WRITE = 1\n"
+    } else {
+        ""
+    };
+    format!(
+        r#"<!-- kv3 encoding:text:version{{e21c7f3c-8a33-41c5-9977-a76d3a32aa0d}} format:generic:version{{7412167c-06e9-4698-aff2-e63eb59037e7}} -->
+{{
+    shader = "tools_wireframe.vfx"
+    F_UNLIT = 1
+    F_WIREFRAME = 1
+    F_RENDER_BACKFACES = 1
+    F_NO_CULLING = 1
+{depth}    g_DepthBiasAmount = 0.0
+    g_LineThickness = 0.7
+    g_OverrideColorFactor = 1.0
+    g_vOverrideColor = [{r:.4}, {g:.4}, {b:.4}, 1.0]
+}}"#
+    )
+}
+
+fn ensure_wireframe_materials(
+    state: &State,
+    visible: &[(usize, [u8; 4])],
+    invisible: &[(usize, [u8; 4])],
+) {
+    let mut colors: Vec<[u8; 3]> = Vec::new();
+    for &(_, color) in visible.iter().chain(invisible.iter()) {
+        let key = [color[0], color[1], color[2]];
+        if !colors.contains(&key) {
+            colors.push(key);
+        }
+    }
+    if colors.is_empty() {
+        return;
+    }
+
+    let mut cache = state
+        .wireframe
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    for key in colors {
+        for hidden in [false, true] {
+            if cache.contains_key(&(key, hidden)) {
+                continue;
+            }
+            let text = wireframe_text(key, hidden);
+            let name = format!(
+                "materials/ebolb/chams_othermodels_{:02x}{:02x}{:02x}_{}.vmat",
+                key[0],
+                key[1],
+                key[2],
+                if hidden { "hidden" } else { "visible" }
+            );
+            match create_material(&state.factory, &name, &text) {
+                Some(material) => {
+                    cache.insert((key, hidden), material);
+                }
+                None => {
+                    if !WIREFRAME_LOGGED.swap(true, Ordering::Relaxed) {
+                        logging::warn(format!("chams: could not create wireframe material {name}"));
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn wireframe_snapshot(
+    state: &State,
+    visible: &[(usize, [u8; 4])],
+    invisible: &[(usize, [u8; 4])],
+) -> HashMap<[u8; 3], MaterialPair> {
+    let cache = state
+        .wireframe
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let mut materials = HashMap::new();
+    for &(_, color) in visible.iter().chain(invisible.iter()) {
+        let key = [color[0], color[1], color[2]];
+        if materials.contains_key(&key) {
+            continue;
+        }
+        materials.insert(
+            key,
+            MaterialPair {
+                visible: cache.get(&(key, false)).copied().unwrap_or(0),
+                hidden: cache.get(&(key, true)).copied().unwrap_or(0),
+            },
+        );
+    }
+    materials
 }
 
 unsafe fn render_hook(
@@ -1148,8 +1303,9 @@ unsafe fn render_hook(
     if backups.iter().any(|backup| backup.invisible.is_some()) {
         for backup in &backups {
             if let Some(color) = backup.invisible {
-                let material = if pair.hidden != 0 {
-                    pair.hidden
+                let material = material_for(&targets, pair, color, true);
+                let material = if material != 0 {
+                    material
                 } else {
                     backup.material
                 };
@@ -1177,11 +1333,12 @@ unsafe fn render_hook(
     if backups.iter().any(|backup| backup.visible.is_some()) {
         for backup in &backups {
             if let Some(color) = backup.visible {
-                if pair.visible != 0 {
+                let material = material_for(&targets, pair, color, false);
+                if material != 0 {
                     unsafe {
-                        platform::write::<usize>(backup.mesh + MESH_MATERIAL, pair.visible);
+                        platform::write::<usize>(backup.mesh + MESH_MATERIAL, material);
                         if backup.material2.is_some() {
-                            platform::write::<usize>(backup.mesh + MESH_MATERIAL2, pair.visible);
+                            platform::write::<usize>(backup.mesh + MESH_MATERIAL2, material);
                         }
                         platform::write::<[u8; 4]>(backup.mesh + MESH_COLOR, color);
                     }
@@ -1450,11 +1607,48 @@ fn entity_handle(entity: usize, ranges: &[(usize, usize)]) -> Option<u32> {
     Some(handle)
 }
 
+fn material_for(targets: &Targets, fallback: MaterialPair, color: [u8; 4], hidden: bool) -> usize {
+    if targets.style == ChamsStyle::OtherModels {
+        let key = [color[0], color[1], color[2]];
+        if let Some(pair) = targets.wireframe.get(&key) {
+            let material = if hidden { pair.hidden } else { pair.visible };
+            if material != 0 {
+                return material;
+            }
+        }
+    }
+    if hidden {
+        fallback.hidden
+    } else {
+        fallback.visible
+    }
+}
+
 fn style_index(style: ChamsStyle) -> usize {
     match style {
         ChamsStyle::Flat => 0,
         ChamsStyle::Metallic => 1,
         ChamsStyle::Glow => 2,
         ChamsStyle::Texture => 3,
+        ChamsStyle::OtherModels => 4,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wireframe_text_uses_colour_and_depth_flags() {
+        let visible = wireframe_text([0x11, 0x22, 0x33], false);
+        assert!(visible.starts_with("<!-- kv3 encoding:text"));
+        assert!(visible.contains("g_vOverrideColor = [0.0667, 0.1333, 0.2000, 1.0]"));
+        assert!(!visible.contains("F_NO_ZTEST"));
+        assert!(visible.trim_end().ends_with('}'));
+
+        let hidden = wireframe_text([255, 0, 0], true);
+        assert!(hidden.contains("g_vOverrideColor = [1.0000, 0.0000, 0.0000, 1.0]"));
+        assert!(hidden.contains("F_NO_ZTEST = 1"));
+        assert!(hidden.contains("F_DISABLE_Z_BUFFERING = 1"));
     }
 }

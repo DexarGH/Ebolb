@@ -86,6 +86,9 @@ pub enum ChamsStyle {
     Metallic,
     Glow,
     Texture,
+    /// Wireframe models visible through walls, in the spirit of the old
+    /// `r_drawothermodels 2` command.
+    OtherModels,
 }
 
 impl ChamsStyle {
@@ -95,6 +98,7 @@ impl ChamsStyle {
             Self::Metallic => "metallic",
             Self::Glow => "glow",
             Self::Texture => "texture",
+            Self::OtherModels => "othermodels",
         }
     }
 
@@ -104,6 +108,8 @@ impl ChamsStyle {
             "metallic" | "metalic" | "metal" => Some(Self::Metallic),
             "glow" | "glowing" => Some(Self::Glow),
             "texture" | "textured" | "glass" => Some(Self::Texture),
+            "othermodels" | "other_models" | "r_drawothermodels" | "drawothermodels"
+            | "wireframe" => Some(Self::OtherModels),
             _ => None,
         }
     }
@@ -2033,11 +2039,16 @@ mod tests {
             ChamsStyle::Metallic,
             ChamsStyle::Glow,
             ChamsStyle::Texture,
+            ChamsStyle::OtherModels,
         ] {
             assert_eq!(ChamsStyle::parse(style.as_str()), Some(style));
         }
         assert_eq!(ChamsStyle::parse("float"), Some(ChamsStyle::Flat));
         assert_eq!(ChamsStyle::parse("metalic"), Some(ChamsStyle::Metallic));
+        assert_eq!(
+            ChamsStyle::parse("r_drawothermodels"),
+            Some(ChamsStyle::OtherModels)
+        );
         assert_eq!(ChamsStyle::parse("bogus"), None);
     }
 
