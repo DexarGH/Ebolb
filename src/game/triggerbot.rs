@@ -12,7 +12,7 @@
 //! flag; the hook only reads that flag, so it never takes the `SHARED` mutex.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::build::CLIENT_MODULE;
@@ -79,15 +79,6 @@ static JUMP: AtomicBool = AtomicBool::new(false);
 /// other command instead of being held down.
 static JUMP_PRESS: AtomicBool = AtomicBool::new(false);
 static INSTALLED: AtomicBool = AtomicBool::new(false);
-/// `CCSGOInput` instance and the byte offset of its `m_angViewAngles`.
-static INPUT_INSTANCE: AtomicUsize = AtomicUsize::new(0);
-static INPUT_VIEW_OFFSET: AtomicUsize = AtomicUsize::new(0);
-/// The angle RCS last computed, re-applied to the input immediately before the
-/// original `CreateMove` so the command is rebuilt from the compensated angle
-/// instead of the engine's reset value.
-static RCS_ANGLES_X: AtomicU32 = AtomicU32::new(0);
-static RCS_ANGLES_Y: AtomicU32 = AtomicU32::new(0);
-static RCS_ANGLES_VALID: AtomicBool = AtomicBool::new(false);
 
 /// Per-tick triggerbot state, mirroring deadlocked's `Triggerbot`.
 #[derive(Clone, Debug)]
@@ -309,8 +300,7 @@ pub unsafe fn install(input: InputOffsets, controller_global: usize) -> bool {
     GET_CURRENT_SEQUENCE.store(get_sequence, Ordering::SeqCst);
     GET_CUSER_CMD.store(get_cmd, Ordering::SeqCst);
     CONTROLLER_GLOBAL.store(controller_global, Ordering::SeqCst);
-    INPUT_INSTANCE.store(input.instance, Ordering::SeqCst);
-    INPUT_VIEW_OFFSET.store(input.view_angles.max(0) as usize, Ordering::SeqCst);
+    super::rcs::set_input_offsets(input.instance, input.view_angles);
     INSTALLED.store(true, Ordering::SeqCst);
     true
 }
@@ -363,62 +353,6 @@ fn vtable_index(vtable: usize, function: usize) -> Option<usize> {
     None
 }
 
-/// Publishes the compensated view angle the next `CreateMove` should keep.
-pub(crate) fn publish_rcs_angles(angles: Vec2) {
-    if !angles.x.is_finite() || !angles.y.is_finite() {
-        return;
-    }
-    RCS_ANGLES_X.store(angles.x.to_bits(), Ordering::SeqCst);
-    RCS_ANGLES_Y.store(angles.y.to_bits(), Ordering::SeqCst);
-    RCS_ANGLES_VALID.store(true, Ordering::SeqCst);
-}
-
-/// Drops the pending angle so a stale write is not re-applied after RCS stops.
-pub(crate) fn clear_rcs_angles() {
-    RCS_ANGLES_VALID.store(false, Ordering::SeqCst);
-}
-
-fn pending_rcs_angles() -> Option<Vec2> {
-    if !RCS_ANGLES_VALID.load(Ordering::SeqCst) {
-        return None;
-    }
-    let angles = Vec2 {
-        x: f32::from_bits(RCS_ANGLES_X.load(Ordering::SeqCst)),
-        y: f32::from_bits(RCS_ANGLES_Y.load(Ordering::SeqCst)),
-    };
-    if !angles.x.is_finite() || !angles.y.is_finite() {
-        return None;
-    }
-    Some(angles)
-}
-
-/// Writes the pending RCS angle into `CCSGOInput::m_angViewAngles`.
-///
-/// The render-time write is overwritten by the input processing that runs
-/// before the next `CreateMove`, so the angle is restored right before the
-/// original builds the command.
-unsafe fn apply_input_angles() {
-    let Some(angles) = pending_rcs_angles() else {
-        return;
-    };
-    let instance = INPUT_INSTANCE.load(Ordering::SeqCst);
-    let offset = INPUT_VIEW_OFFSET.load(Ordering::SeqCst);
-    if instance == 0 || offset == 0 {
-        return;
-    }
-    let Some(address) = instance.checked_add(offset) else {
-        return;
-    };
-    if !platform::contains_readable(
-        &platform::readable_ranges(),
-        address,
-        std::mem::size_of::<Vec2>(),
-    ) {
-        return;
-    }
-    std::ptr::write(address as *mut Vec2, angles);
-}
-
 unsafe extern "C" fn create_move_hook(this: *mut c_void, slot: i32, active: bool) -> bool {
     let _hook = crate::runtime::HookCall::new();
     let original = ORIGINAL.load(Ordering::SeqCst);
@@ -426,7 +360,11 @@ unsafe extern "C" fn create_move_hook(this: *mut c_void, slot: i32, active: bool
         return false;
     }
     let original: CreateMove = std::mem::transmute(original);
-    apply_input_angles();
+    // Re-assert the RCS angle *before* the original runs so the command it
+    // rebuilds (and every prediction re-run) is built from the compensated
+    // angle instead of the raw mouse angle. This is what stops the server's
+    // re-prediction from reverting the correction every few ticks online.
+    super::rcs::apply_input_angle();
     let result = original(this, slot, active);
 
     // Set the buttons *after* the original CreateMove: the original rebuilds
@@ -448,31 +386,39 @@ unsafe extern "C" fn create_move_hook(this: *mut c_void, slot: i32, active: bool
     if press != 0 || release != 0 {
         set_buttons(press, release);
     }
+    super::rcs::apply_input_angle();
+    super::rcs::apply_command_angles();
     result
+}
+
+/// Resolves the current `CUserCmd*`, or `0` when the ring is empty (level load).
+pub(crate) unsafe fn current_command() -> usize {
+    let controller_global = CONTROLLER_GLOBAL.load(Ordering::SeqCst);
+    let get_sequence = GET_CURRENT_SEQUENCE.load(Ordering::SeqCst);
+    let get_cmd = GET_CUSER_CMD.load(Ordering::SeqCst);
+    if controller_global == 0 || get_sequence == 0 || get_cmd == 0 {
+        return 0;
+    }
+
+    let controller = match platform::read_ptr(controller_global) {
+        Some(controller) => controller,
+        None => return 0,
+    };
+    let get_sequence: GetCurrentSequence = std::mem::transmute(get_sequence);
+    let sequence = get_sequence(controller);
+    if sequence < 0 {
+        return 0;
+    }
+
+    let get_cmd: GetCUserCmd = std::mem::transmute(get_cmd);
+    get_cmd(controller, sequence)
 }
 
 /// Applies `(current & !release) | press` to the command that the original
 /// `CreateMove` is about to copy into the base command. Every step is checked
 /// because the command ring can be transiently empty during a level load.
 unsafe fn set_buttons(press: u64, release: u64) {
-    let controller_global = CONTROLLER_GLOBAL.load(Ordering::SeqCst);
-    let get_sequence = GET_CURRENT_SEQUENCE.load(Ordering::SeqCst);
-    let get_cmd = GET_CUSER_CMD.load(Ordering::SeqCst);
-    if controller_global == 0 || get_sequence == 0 || get_cmd == 0 {
-        return;
-    }
-
-    let Some(controller) = platform::read_ptr(controller_global) else {
-        return;
-    };
-    let get_sequence: GetCurrentSequence = std::mem::transmute(get_sequence);
-    let sequence = get_sequence(controller);
-    if sequence < 0 {
-        return;
-    }
-
-    let get_cmd: GetCUserCmd = std::mem::transmute(get_cmd);
-    let command = get_cmd(controller, sequence);
+    let command = current_command();
     if command == 0 {
         return;
     }

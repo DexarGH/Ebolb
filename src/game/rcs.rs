@@ -14,6 +14,8 @@
 //! one bullet since the last reset.
 
 use std::collections::VecDeque;
+use std::mem::size_of;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use crate::config::RcsSettings;
 use crate::features::aimbot::{
@@ -22,6 +24,169 @@ use crate::features::aimbot::{
 };
 use crate::game::aimbot::WeaponClass;
 use crate::game::{Game, Snapshot, Vec2};
+use crate::platform;
+
+/// `CUserCmd::csgoUserCmd.m_baseCmd` (`CBaseUserCmdPB*`).
+const CMD_BASE_CMD: usize = 0x40;
+/// `CBaseUserCmdPB::m_pViewAngles` (`CMsgQAngle*`).
+const BASE_CMD_VIEW_ANGLES: usize = 0x40;
+/// `CMsgQAngle::m_angValue` (a `QAngle`).
+const MSG_ANGLE_VALUE: usize = 0x18;
+/// `CUserCmd::csgoUserCmd.inputHistoryField.nCurrentSize`.
+const CMD_HISTORY_CURRENT: usize = 0x30;
+/// `CUserCmd::csgoUserCmd.inputHistoryField.pRep`.
+const CMD_HISTORY_REP: usize = 0x38;
+/// `RepeatedPtrField_t::pRep->tElements`.
+const REP_ELEMENTS: usize = 0x08;
+/// `CCSGOInputHistoryEntryPB::m_pViewAngles` (`CMsgQAngle*`).
+const HISTORY_ENTRY_VIEW: usize = 0x18;
+
+/// View angle RCS wants the outgoing command to carry, packed as two `f32` bit
+/// patterns. Published by the RCS tick and applied by the `CreateMove` hook.
+static RCS_VIEW_ANGLES: AtomicU64 = AtomicU64::new(0);
+static RCS_VIEW_VALID: AtomicBool = AtomicBool::new(false);
+/// `CCSGOInput` singleton and its `m_angViewAngles` offset, mirrored from the
+/// triggerbot install so the hook can re-assert the angle on the input object.
+static INPUT_INSTANCE: AtomicUsize = AtomicUsize::new(0);
+static INPUT_VIEW_ANGLES: AtomicUsize = AtomicUsize::new(0);
+
+/// Stores the input singleton/offset the `CreateMove` hook should write to.
+pub(crate) fn set_input_offsets(instance: usize, view_angles: i32) {
+    INPUT_INSTANCE.store(instance, Ordering::SeqCst);
+    INPUT_VIEW_ANGLES.store(view_angles.max(0) as usize, Ordering::SeqCst);
+}
+
+/// Publishes the absolute view angle the next command should use.
+pub(crate) fn publish_command_angles(angles: Vec2) {
+    let bits = (angles.x.to_bits() as u64) | ((angles.y.to_bits() as u64) << 32);
+    RCS_VIEW_ANGLES.store(bits, Ordering::Release);
+    RCS_VIEW_VALID.store(true, Ordering::Release);
+}
+
+/// Stops re-asserting a stale angle once RCS has no active correction.
+pub(crate) fn clear_command_angles() {
+    RCS_VIEW_VALID.store(false, Ordering::Release);
+}
+
+/// Re-asserts the published angle directly on `CCSGOInput::m_angViewAngles` so
+/// the command the original `CreateMove` rebuilds is based on it. Called on the
+/// game thread from the hook, so no locking is needed.
+pub(crate) unsafe fn apply_input_angle() {
+    let Some((pitch, yaw)) = published_angle() else {
+        return;
+    };
+    let input = INPUT_INSTANCE.load(Ordering::SeqCst);
+    let offset = INPUT_VIEW_ANGLES.load(Ordering::SeqCst);
+    if input == 0 || offset == 0 {
+        return;
+    }
+    let Some(address) = input.checked_add(offset) else {
+        return;
+    };
+    let ranges = platform::readable_ranges();
+    if !platform::contains_readable(&ranges, address, 2 * size_of::<f32>()) {
+        return;
+    }
+    let _ = platform::write::<f32>(address, pitch);
+    let _ = platform::write::<f32>(address + size_of::<f32>(), yaw);
+}
+
+/// Re-asserts the published angle on the outgoing command: the base command and
+/// the newest subtick history entry (the one the shot uses). Writing the sent
+/// command makes the server's authoritative view match the compensated camera,
+/// so the per-tick reconciliation has nothing to pull back.
+pub(crate) unsafe fn apply_command_angles() {
+    let Some((pitch, yaw)) = published_angle() else {
+        return;
+    };
+    let command = super::triggerbot::current_command();
+    if command == 0 {
+        return;
+    }
+    let ranges = platform::readable_ranges();
+    let readable = |address: usize, len: usize| {
+        address != 0 && platform::contains_readable(&ranges, address, len)
+    };
+
+    if let Some(base) = read_usize_checked(command + CMD_BASE_CMD, &readable) {
+        if let Some(view) = read_usize_checked(base + BASE_CMD_VIEW_ANGLES, &readable) {
+            write_angle(view, pitch, yaw, &readable);
+        }
+    }
+
+    // Only the newest entry is touched; rewriting all of them flattens the
+    // sub-tick aim within the command and shows up as horizontal jitter.
+    if let Some(count) = read_i32_checked(command + CMD_HISTORY_CURRENT, &readable) {
+        if count > 0 {
+            if let Some(rep) = read_usize_checked(command + CMD_HISTORY_REP, &readable) {
+                if readable(rep, REP_ELEMENTS) {
+                    let entries = rep + REP_ELEMENTS;
+                    let index = (count as usize - 1).min(255);
+                    if readable(entries, (index + 1) * size_of::<usize>()) {
+                        if let Some(entry) =
+                            read_usize_checked(entries + index * size_of::<usize>(), &readable)
+                        {
+                            if let Some(view) =
+                                read_usize_checked(entry + HISTORY_ENTRY_VIEW, &readable)
+                            {
+                                write_angle(view, pitch, yaw, &readable);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn published_angle() -> Option<(f32, f32)> {
+    if !RCS_VIEW_VALID.load(Ordering::Acquire) {
+        return None;
+    }
+    let bits = RCS_VIEW_ANGLES.load(Ordering::Acquire);
+    let pitch = f32::from_bits(bits as u32);
+    let yaw = f32::from_bits((bits >> 32) as u32);
+    if !pitch.is_finite() || !yaw.is_finite() || pitch.abs() > 90.0 || yaw.abs() > 360.0 {
+        return None;
+    }
+    Some((pitch, yaw))
+}
+
+unsafe fn read_usize_checked(
+    address: usize,
+    readable: &impl Fn(usize, usize) -> bool,
+) -> Option<usize> {
+    if !readable(address, size_of::<usize>()) {
+        return None;
+    }
+    platform::read::<usize>(address)
+}
+
+unsafe fn read_i32_checked(
+    address: usize,
+    readable: &impl Fn(usize, usize) -> bool,
+) -> Option<i32> {
+    if !readable(address, size_of::<i32>()) {
+        return None;
+    }
+    platform::read::<i32>(address)
+}
+
+unsafe fn write_angle(
+    msg_angle: usize,
+    pitch: f32,
+    yaw: f32,
+    readable: &impl Fn(usize, usize) -> bool,
+) {
+    let Some(angles) = msg_angle.checked_add(MSG_ANGLE_VALUE) else {
+        return;
+    };
+    if !readable(angles, 2 * size_of::<f32>()) {
+        return;
+    }
+    let _ = platform::write::<f32>(angles, pitch);
+    let _ = platform::write::<f32>(angles + size_of::<f32>(), yaw);
+}
 
 /// Per-axis acceleration limits, in degrees per tick.
 ///
@@ -77,6 +242,19 @@ pub struct RcsState {
     /// acceleration.
     velocity: Vec2,
     accel_history: VecDeque<Vec2>,
+    /// Absolute view angle RCS has decided the player should have, tracked
+    /// independently of what the engine reports. On official servers the
+    /// engine periodically reconciles `m_angViewAngles` back to the server's
+    /// copy, undoing the last write. Re-deriving the base from the read-back
+    /// value would then lose that step every time (the "half strength" feel);
+    /// accumulating here keeps the full correction.
+    intended: Vec2,
+    /// Value written on the previous tick, and the step that was added to it,
+    /// so a reconciliation (which equals `-last_step`) can be told apart from
+    /// real mouse movement.
+    last_written: Vec2,
+    last_step: Vec2,
+    view_initialized: bool,
 }
 
 impl RcsState {
@@ -85,6 +263,10 @@ impl RcsState {
         self.unaccounted = Vec2::ZERO;
         self.velocity = Vec2::ZERO;
         self.accel_history.clear();
+        self.intended = Vec2::ZERO;
+        self.last_written = Vec2::ZERO;
+        self.last_step = Vec2::ZERO;
+        self.view_initialized = false;
     }
 
     /// Clears the smoothing model but keeps `previous`/`unaccounted`, matching
@@ -120,6 +302,7 @@ impl RcsState {
         // first tick the aimbot does not write.
         self.unaccounted = Vec2::ZERO;
         self.reset_smoothing();
+        self.view_initialized = false;
     }
 }
 
@@ -132,12 +315,12 @@ impl Game<'_> {
         world: &Snapshot,
         state: &mut RcsState,
     ) -> bool {
+        // Only re-assert the command angle while a correction is actually being
+        // written this tick; stale re-assertion would snap the view.
+        clear_command_angles();
         if !self.game_thread {
             return false;
         }
-        // Drop last tick's target first; it is only re-set when this tick
-        // produces a correction to re-apply before CreateMove.
-        super::triggerbot::clear_rcs_angles();
         if !settings.enabled {
             state.reset();
             return false;
@@ -194,9 +377,14 @@ impl Game<'_> {
             punch
         };
 
-        if shots_fired < 1 {
+        // `m_iShotsFired` is a networked value, so on official servers it lags
+        // behind the locally predicted punch. Gating on it discards the very
+        // first shot's delta (punch is already non-zero while shots_fired still
+        // reads 0), which leaves the aim permanently offset upwards - the
+        // offline perfect dot turns into a slow upward drift online. Only treat
+        // "no punch and no shots" as idle; compensate whenever punch exists.
+        if punch.length() == 0.0 && shots_fired < 1 {
             state.reset();
-            state.previous = punch;
             return false;
         }
 
@@ -260,28 +448,55 @@ impl Game<'_> {
             return false;
         }
         // A settled controller (target and velocity both zero) must not keep
-        // writing angles every tick.
+        // publishing corrections every tick.
         if step.length() < 0.0001 {
             state.unaccounted = Vec2::ZERO;
             state.velocity = Vec2::ZERO;
             return false;
         }
 
-        let Some(view_angles) = self.read_field::<Vec2>(local_pawn, aim.view_angles) else {
+        // Read the live input angle for diagnostics and to pick up deliberate
+        // aim changes, but never use it as the *base* of the write: on official
+        // servers it is periodically reconciled back to the server's copy,
+        // which undoes the previous step. Basing on it loses half the
+        // correction (the "strength feels halved" behaviour). `state.intended`
+        // accumulates the correction instead.
+        let measured = self
+            .input_view_angles()
+            .or_else(|| self.read_field::<Vec2>(local_pawn, aim.view_angles));
+        let Some(measured) = measured else {
             state.reset();
             return false;
         };
-        let mut next = view_angles + step;
+        if !state.view_initialized {
+            state.intended = measured;
+            state.last_written = measured;
+            state.last_step = Vec2::ZERO;
+            state.view_initialized = true;
+        } else {
+            // A reconciliation shows up as the previous step being subtracted
+            // again (`measured - last_written == -last_step`); only real mouse
+            // movement should shift the tracked angle.
+            let drift = measured - state.last_written;
+            let reconciliation = drift + state.last_step;
+            let genuine = if reconciliation.length() < 0.01 {
+                Vec2::ZERO
+            } else {
+                drift
+            };
+            state.intended = state.intended + genuine;
+        }
+        let mut next = state.intended + step;
         vec2_clamp(&mut next);
         if !next.x.is_finite() || !next.y.is_finite() {
             state.reset();
             return false;
         }
-        let wrote = self.write_angles(local_pawn, aim, next);
-        if wrote {
-            super::triggerbot::publish_rcs_angles(next);
-        }
-        wrote
+        state.intended = next;
+        state.last_written = next;
+        state.last_step = step;
+        publish_command_angles(next);
+        self.write_angles(local_pawn, aim, next)
     }
 }
 
@@ -296,12 +511,20 @@ mod tests {
             unaccounted: Vec2::new(3.0, 4.0),
             velocity: Vec2::new(0.5, 0.5),
             accel_history: VecDeque::from([Vec2::new(0.1, 0.1)]),
+            intended: Vec2::new(7.0, 8.0),
+            last_written: Vec2::new(5.0, 6.0),
+            last_step: Vec2::new(2.0, 2.0),
+            view_initialized: true,
         };
         state.reset();
         assert_eq!(state.previous, Vec2::ZERO);
         assert_eq!(state.unaccounted, Vec2::ZERO);
         assert_eq!(state.velocity, Vec2::ZERO);
         assert!(state.accel_history.is_empty());
+        assert_eq!(state.intended, Vec2::ZERO);
+        assert_eq!(state.last_written, Vec2::ZERO);
+        assert_eq!(state.last_step, Vec2::ZERO);
+        assert!(!state.view_initialized);
     }
 
     #[test]
@@ -311,6 +534,7 @@ mod tests {
             unaccounted: Vec2::new(3.0, 4.0),
             velocity: Vec2::new(0.5, 0.5),
             accel_history: VecDeque::from([Vec2::new(0.1, 0.1)]),
+            ..Default::default()
         };
         state.reset_smoothing();
         assert_eq!(state.previous, Vec2::new(1.0, 2.0));
@@ -339,6 +563,7 @@ mod tests {
             unaccounted: Vec2::new(0.5, 0.5),
             velocity: Vec2::new(0.2, 0.2),
             accel_history: VecDeque::from([Vec2::new(0.1, 0.1)]),
+            ..Default::default()
         };
         state.sync_punch(Vec2::new(0.4, -0.2), WeaponClass::Rifle, 3);
         assert_eq!(state.previous, Vec2::new(0.4, -0.2));

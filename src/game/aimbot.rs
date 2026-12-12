@@ -439,10 +439,10 @@ impl Game<'_> {
             return Vec2::ZERO;
         };
 
-        // `cached` (the vector) is the live per-tick punch the camera uses; the
-        // `m_predictableBaseAngle` base is mostly zero and only refreshes every
-        // few ticks, so it cannot drive per-tick compensation. Use the live
-        // value and keep the base only as a last resort.
+        // The cache vector holds the accumulated per-shot punch the camera
+        // uses. `m_predictableBaseAngle` is only the predictable component (and
+        // is not a punch at all), so it must not drive compensation on its own;
+        // keep it only as a fallback when the cache is unavailable.
         let predicted = self.read_angle_at(services, aim.predictable_base_angle);
         let cached = self.read_cached_punch(services, aim);
         cached.or(predicted).unwrap_or_default()
@@ -490,6 +490,23 @@ impl Game<'_> {
 
     unsafe fn read_angles(&self, entity: usize, offset: i32) -> Option<Vec2> {
         self.read_field::<Vec2>(entity, offset)
+    }
+
+    /// Reads the live `CCSGOInput::m_angViewAngles`.
+    ///
+    /// This is the angle the player is aiming at *now*, including mouse input
+    /// processed since the last command. The pawn's `v_angle` is the
+    /// server-reconciled copy, which lags behind by the network latency on
+    /// official servers. Incremental features (RCS) must use this live angle as
+    /// the base or every write drags the aim back to the delayed value.
+    pub(crate) unsafe fn input_view_angles(&self) -> Option<Vec2> {
+        let input = self.offsets.input?;
+        let address = input.instance.checked_add(input.view_angles as usize)?;
+        if !self.readable(address, size_of::<Vec2>()) {
+            return None;
+        }
+        let angles = platform::read::<Vec2>(address)?;
+        (angles.x.is_finite() && angles.y.is_finite()).then_some(angles)
     }
 
     pub(crate) unsafe fn read_field<T: Copy>(&self, entity: usize, offset: i32) -> Option<T> {

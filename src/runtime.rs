@@ -352,11 +352,13 @@ impl Shared {
         // would wipe the RCS smoothing history) and must not clear the fire
         // flag between game ticks.
         let rcs_wrote = if !game_thread {
+            crate::game::rcs::clear_command_angles();
             false
         } else if settings.rcs.enabled && !ui_open {
             unsafe { game.rcs(&settings.rcs, &snapshot, &mut self.rcs) }
         } else {
             self.rcs.reset();
+            crate::game::rcs::clear_command_angles();
             false
         };
         // Poll triggerbot target visibility on every tick, including the
