@@ -32,6 +32,51 @@ const RECOIL_RESET_EPSILON: f32 = 0.02;
 /// the weapon exposes no recoil at all.
 const RECOIL_RESET_TIMEOUT: Duration = Duration::from_millis(1_000);
 
+/// Approximate hitbox radii in game units. They translate a world distance into
+/// the angular cone that still counts as "on the model", shared by the target
+/// resolver, the head check and micro adjust.
+const HEAD_HITBOX_RADIUS: f32 = 4.0;
+const NECK_HITBOX_RADIUS: f32 = 5.0;
+const BODY_HITBOX_RADIUS: f32 = 8.0;
+
+// TRIGGER DEBUG (remove): set `EBOLB_TRIGGER_DEBUG=1` to log the gate that
+// blocks firing and the geometry-vs-engine target disagreement. The whole
+// function and its call sites are isolated so they can be deleted cleanly.
+fn trigger_debug(message: impl AsRef<str>) {
+    use std::sync::{Mutex, OnceLock};
+
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    let enabled = *ENABLED
+        .get_or_init(|| std::env::var_os("EBOLB_TRIGGER_DEBUG").is_some_and(|value| value != "0"));
+    if !enabled {
+        return;
+    }
+
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    let now = Instant::now();
+    let Ok(mut last) = LAST.lock() else {
+        return;
+    };
+    if last.is_some_and(|previous| now.saturating_duration_since(previous) < Duration::from_secs(1))
+    {
+        return;
+    }
+    *last = Some(now);
+    crate::core::logging::info(format!("triggerbot: {}", message.as_ref()));
+}
+
+/// A target resolved under the crosshair. Geometry is the primary source; the
+/// game's `m_iIDEntIndex` is only a fallback when geometry finds nothing.
+#[derive(Clone, Copy, Debug)]
+struct TargetHit {
+    entity: usize,
+    fov: f32,
+    distance: f32,
+    bone: u8,
+    /// True when the resolved bone is the head, so head mode can trust it.
+    head: bool,
+}
+
 /// Gate that blocks the next shot after a fired one. Kept separate from the
 /// per-shot fields so losing the target (which calls `reset_shot`) does not
 /// restart the recoil recovery from scratch.
@@ -219,6 +264,7 @@ impl Game<'_> {
         };
 
         if !self.trigger_checks(settings, local_pawn, local_team, aim) {
+            trigger_debug("blocked: trigger_checks (flash/scope/velocity/clip)");
             state.reset_shot();
             return false;
         }
@@ -229,18 +275,28 @@ impl Game<'_> {
         let after_shot_ready =
             state.after_shot_ready(now, self.aim_punch(local_pawn, aim).length());
 
-        let Some(target) = self.crosshair_target(local_pawn, aim) else {
+        let Some(hit) = self.resolve_crosshair_target(settings, local_pawn, local_team, world, aim)
+        else {
+            trigger_debug("blocked: no target under crosshair (geometry + m_iIDEntIndex)");
             state.reset_shot();
             return false;
         };
-        if !self.trigger_target_valid(settings, target, local_team, world.is_ffa, aim) {
-            state.reset_shot();
-            return false;
-        }
+        let target = hit.entity;
+
         if settings.micro_adjust {
-            self.micro_adjust_to_head(settings, local_pawn, target, world, aim);
+            let adjusted = self.micro_adjust_to_head(settings, local_pawn, target, world, aim);
+            trigger_debug(format!(
+                "micro_adjust target={target:#x} bone={} fov={:.2} adjusted={adjusted}",
+                hit.bone, hit.fov
+            ));
         }
         if !self.head_mode_allows(settings, local_pawn, target, world, aim) {
+            trigger_debug(format!(
+                "blocked: head_mode={} target={target:#x} head={} fov={:.2}",
+                settings.head_mode.as_str(),
+                hit.head,
+                hit.fov
+            ));
             state.reset_shot();
             return false;
         }
@@ -261,6 +317,7 @@ impl Game<'_> {
         // The enemy is under the crosshair but occluded: the delay has not
         // started yet, so cancel any pending shot and wait for them to peek.
         let Some(visible_since) = state.visible_since else {
+            trigger_debug(format!("blocked: target={target:#x} is not visible"));
             state.shot_start = None;
             state.shot_end = None;
             state.mouse_down = false;
@@ -271,6 +328,7 @@ impl Game<'_> {
             // Wait out the after-shot window before scheduling the next shot.
             // `smart` keeps returning false here until the punch settles.
             if !after_shot_ready {
+                trigger_debug("blocked: after-shot gate");
                 return false;
             }
             state.shot_duration = Duration::from_millis(settings.shot_duration_ms);
@@ -338,12 +396,11 @@ impl Game<'_> {
             }
         }
 
-        let Some(target) = self.crosshair_target(local_pawn, aim) else {
+        let Some(hit) = self.resolve_crosshair_target(settings, local_pawn, local_team, world, aim)
+        else {
             return;
         };
-        if !self.trigger_target_valid(settings, target, local_team, world.is_ffa, aim) {
-            return;
-        }
+        let target = hit.entity;
         if state.visible_target != Some(target) {
             state.visible_target = Some(target);
             state.visible_since = self
@@ -461,6 +518,138 @@ impl Game<'_> {
         self.entity_from_index(index)
     }
 
+    /// Live view angle: the input angle is fresher than the pawn's delayed
+    /// `v_angle`, which is what the engine traces with when it fills
+    /// `m_iIDEntIndex`.
+    unsafe fn aim_view_angles(
+        &self,
+        local_pawn: usize,
+        world: &Snapshot,
+        aim: &AimOffsets,
+    ) -> Option<Vec2> {
+        self.input_view_angles()
+            .or(world.local_view_angles)
+            .or_else(|| self.read_field::<Vec2>(local_pawn, aim.view_angles))
+    }
+
+    /// Resolves the player under the crosshair from geometry first, then falls
+    /// back to the game's `m_iIDEntIndex`.
+    ///
+    /// Geometry is the source of truth so micro adjust and the firing gate use
+    /// the same math: the engine field can lag a frame behind a freshly written
+    /// angle, which previously made the triggerbot refuse to fire after the
+    /// crosshair had already snapped onto the head.
+    unsafe fn resolve_crosshair_target(
+        &self,
+        settings: &TriggerbotSettings,
+        local_pawn: usize,
+        local_team: u8,
+        world: &Snapshot,
+        aim: &AimOffsets,
+    ) -> Option<TargetHit> {
+        let view_angles = self.aim_view_angles(local_pawn, world, aim)?;
+        let eye = self.eye_position(local_pawn, world, aim)?;
+        let include_friendlies = settings.target_friendlies || world.is_ffa;
+
+        let mut candidates: Vec<TargetHit> = Vec::new();
+        for player in &world.players {
+            if player.is_local {
+                continue;
+            }
+            if !include_friendlies && player.team == local_team {
+                continue;
+            }
+            if !self.trigger_target_valid(settings, player.entity, local_team, world.is_ffa, aim) {
+                continue;
+            }
+
+            // Head, neck, chest, mirroring the visibility check's bone set.
+            // Every bone the crosshair is inside becomes a candidate so an
+            // occluded head can still fall through to a visible chest.
+            for (bone, radius) in [
+                (HEAD_BONE, HEAD_HITBOX_RADIUS),
+                (6, NECK_HITBOX_RADIUS),
+                (5, BODY_HITBOX_RADIUS),
+            ] {
+                let Some(position) = self.bone_position(player.entity, bone, aim) else {
+                    continue;
+                };
+                let distance = eye.distance(position);
+                if !distance.is_finite() || distance <= 1.0 {
+                    continue;
+                }
+                let target_angle = self.angle_to_target(eye, position, Vec2::ZERO);
+                let fov = angles_to_fov(view_angles, target_angle);
+                if !within_hitbox(fov, distance, radius) {
+                    continue;
+                }
+                candidates.push(TargetHit {
+                    entity: player.entity,
+                    fov,
+                    distance,
+                    bone,
+                    head: bone == HEAD_BONE,
+                });
+            }
+        }
+
+        candidates.sort_by(|a, b| a.fov.total_cmp(&b.fov));
+        for hit in &candidates {
+            if self.bone_visible(local_pawn, hit.entity, hit.bone, world, aim) {
+                trigger_debug(format!(
+                    "geometry target={:#x} bone={} fov={:.2} dist={:.0}",
+                    hit.entity, hit.bone, hit.fov, hit.distance
+                ));
+                return Some(*hit);
+            }
+        }
+
+        // Geometry found nothing (or everything was occluded). Keep the game
+        // field as a safety net so behaviour only improves when it is missing.
+        let target = self.crosshair_target(local_pawn, aim)?;
+        if !self.trigger_target_valid(settings, target, local_team, world.is_ffa, aim) {
+            return None;
+        }
+        trigger_debug(format!(
+            "geometry empty; falling back to m_iIDEntIndex={target:#x}"
+        ));
+        let (fov, distance) = self
+            .head_aim(local_pawn, target, world, aim)
+            .map(|(_, fov, distance)| (fov, distance))
+            .unwrap_or((0.0, 0.0));
+        Some(TargetHit {
+            entity: target,
+            fov,
+            distance,
+            bone: HEAD_BONE,
+            head: true,
+        })
+    }
+
+    /// Line of sight from the local eye to a specific bone.
+    unsafe fn bone_visible(
+        &self,
+        local_pawn: usize,
+        target: usize,
+        bone: u8,
+        world: &Snapshot,
+        aim: &AimOffsets,
+    ) -> bool {
+        let Some(bvh) = self.collision_bvh.as_deref() else {
+            return self.is_spotted(target, aim);
+        };
+        let Some(eye) = self.eye_position(local_pawn, world, aim) else {
+            return self.is_spotted(target, aim);
+        };
+        let Some(position) = self.bone_position(target, bone, aim) else {
+            return self.is_spotted(target, aim);
+        };
+        bvh.has_line_of_sight(
+            glam::Vec3::new(eye.x, eye.y, eye.z).into(),
+            glam::Vec3::new(position.x, position.y, position.z).into(),
+        )
+    }
+
     unsafe fn entity_from_index(&self, index: i32) -> Option<usize> {
         if index <= 0 {
             return None;
@@ -530,7 +719,7 @@ impl Game<'_> {
     ) -> Option<(Vec2, f32, f32)> {
         let eye = self.eye_position(local_pawn, world, aim)?;
         let head = self.bone_position(target, HEAD_BONE, aim)?;
-        let view_angles = self.read_field::<Vec2>(local_pawn, aim.view_angles)?;
+        let view_angles = self.aim_view_angles(local_pawn, world, aim)?;
         let target_angle = self.angle_to_target(eye, head, Vec2::ZERO);
         let fov = angles_to_fov(view_angles, target_angle);
         let distance = eye.distance(head);
@@ -550,8 +739,7 @@ impl Game<'_> {
         let Some((_, fov, distance)) = self.head_aim(local_pawn, target, world, aim) else {
             return false;
         };
-        let head_radius_fov = 3.5 / distance * 100.0;
-        fov <= head_radius_fov
+        within_hitbox(fov, distance, HEAD_HITBOX_RADIUS)
     }
 
     /// Line of sight to the head specifically. The generic visibility check
@@ -564,19 +752,7 @@ impl Game<'_> {
         world: &Snapshot,
         aim: &AimOffsets,
     ) -> bool {
-        let Some(bvh) = self.collision_bvh.as_deref() else {
-            return self.is_spotted(target, aim);
-        };
-        let Some(eye) = self.eye_position(local_pawn, world, aim) else {
-            return false;
-        };
-        let Some(head) = self.bone_position(target, HEAD_BONE, aim) else {
-            return false;
-        };
-        bvh.has_line_of_sight(
-            glam::Vec3::new(eye.x, eye.y, eye.z).into(),
-            glam::Vec3::new(head.x, head.y, head.z).into(),
-        )
+        self.bone_visible(local_pawn, target, HEAD_BONE, world, aim)
     }
 
     /// Snaps the view angles onto the head when the crosshair is only a few
@@ -608,24 +784,28 @@ impl Game<'_> {
         let next = if smooth <= 1.0 {
             target_angle
         } else {
-            let Some(view_angles) = self.read_field::<Vec2>(local_pawn, aim.view_angles) else {
-                return crate::game::control::angles::commit_angles(
-                    self,
-                    local_pawn,
-                    aim,
-                    target_angle,
-                    crate::game::control::angles::CommitMode::Command,
-                );
-            };
-            let delta = angle_delta(view_angles, target_angle);
-            let mut next = view_angles + delta / smooth;
-            vec2_clamp(&mut next);
-            if !next.x.is_finite() || !next.y.is_finite() {
-                return false;
+            match self.aim_view_angles(local_pawn, world, aim) {
+                Some(view_angles) => {
+                    let delta = angle_delta(view_angles, target_angle);
+                    let mut next = view_angles + delta / smooth;
+                    vec2_clamp(&mut next);
+                    if !next.x.is_finite() || !next.y.is_finite() {
+                        return false;
+                    }
+                    next
+                }
+                None => target_angle,
             }
-            next
         };
-        self.write_angles(local_pawn, aim, next)
+        // Publish the command angle too, so the firing `CreateMove` carries the
+        // corrected angle in the same tick instead of firing along the old one.
+        crate::game::control::angles::commit_angles(
+            self,
+            local_pawn,
+            aim,
+            next,
+            crate::game::control::angles::CommitMode::Command,
+        )
     }
 
     /// Whether the head mode permits firing on the target under the crosshair.
@@ -655,7 +835,7 @@ impl Game<'_> {
                 let Some((_, fov, distance)) = self.head_aim(local_pawn, target, world, aim) else {
                     return true;
                 };
-                let head_radius_fov = 3.5 / distance * 100.0;
+                let head_radius_fov = hitbox_fov_radius(HEAD_HITBOX_RADIUS, distance);
                 let reachable = self.head_visible(local_pawn, target, world, aim)
                     && fov <= head_radius_fov + SMART_HEAD_WINDOW;
                 !reachable
@@ -686,6 +866,20 @@ impl Game<'_> {
         };
         health <= body_damage
     }
+}
+
+/// Angular radius, in degrees, of a hitbox of `radius_units` at `distance`.
+fn hitbox_fov_radius(radius_units: f32, distance: f32) -> f32 {
+    if !distance.is_finite() || distance <= 1.0 {
+        return 0.0;
+    }
+    (radius_units / distance).atan().to_degrees()
+}
+
+/// Whether an angular error `fov` still falls on a hitbox of `radius_units`
+/// seen from `distance`.
+fn within_hitbox(fov: f32, distance: f32, radius_units: f32) -> bool {
+    distance > 1.0 && fov.is_finite() && fov <= hitbox_fov_radius(radius_units, distance)
 }
 
 fn sample_delay(min_ms: u64, max_ms: u64) -> Duration {
@@ -723,6 +917,23 @@ mod tests {
         let reversed = sample_delay(200, 100);
         assert!(reversed >= Duration::from_millis(100));
         assert!(reversed <= Duration::from_millis(200));
+    }
+
+    #[test]
+    fn hitbox_radius_shrinks_with_distance() {
+        let near = hitbox_fov_radius(HEAD_HITBOX_RADIUS, 100.0);
+        let far = hitbox_fov_radius(HEAD_HITBOX_RADIUS, 400.0);
+        assert!(near > far);
+        assert!((1.5..3.0).contains(&near), "{near}");
+        assert!(within_hitbox(near * 0.5, 100.0, HEAD_HITBOX_RADIUS));
+        assert!(!within_hitbox(near * 2.0, 100.0, HEAD_HITBOX_RADIUS));
+    }
+
+    #[test]
+    fn hitbox_rejects_invalid_reads() {
+        assert!(!within_hitbox(f32::NAN, 100.0, HEAD_HITBOX_RADIUS));
+        assert!(!within_hitbox(0.0, 0.0, HEAD_HITBOX_RADIUS));
+        assert_eq!(hitbox_fov_radius(4.0, 0.0), 0.0);
     }
 
     #[test]
