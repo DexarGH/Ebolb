@@ -129,6 +129,9 @@ cargo build --release
 * HUD
   * Bomb HUD - shows information about the bomb
   * FOV Circle - shows the circle where the aimbot operates
+  * Game Info - shows game information
+  * Spectator List - oooooo ghosts
+  * Killfeed Saver - saves your killfeed until the next round
   * Debug - you don’t need this.
 * World
   * Night Mode - kind of beautiful, I guess

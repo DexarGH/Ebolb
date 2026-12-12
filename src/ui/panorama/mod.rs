@@ -17,7 +17,7 @@ use std::mem::{size_of, transmute};
 use crate::config::Config;
 use crate::core::logging;
 use crate::core::platform;
-use crate::features::Frame;
+use crate::features::{Frame, KillfeedPreserverView};
 use native::NativeHud;
 
 type RunScriptFn = unsafe extern "C" fn(
@@ -34,6 +34,9 @@ type SetAttributeFn = unsafe extern "C" fn(panel: *mut c_void, symbol: i16, valu
 
 const HUD_READY_ATTRIBUTE: &CStr = c"vk_hud_ready";
 const HUD_DIAG_ATTRIBUTE: &CStr = c"vk_hud_diag";
+const KILLFEED_KILLER_CLASS: &CStr = c"DeathNotice_Killer";
+const KILLFEED_SPAWN_TIME: &CStr = c"SpawnTime";
+const FRAME_FLAG_HAS_OWN_LAYOUT_FILE: u8 = 0x40;
 
 /// Deletes every panel this cheat created. Runs against both the HUD and the
 /// main-menu context so it works no matter which one is alive.
@@ -58,6 +61,8 @@ pub struct Panorama {
     native: Option<NativeHud>,
     hud_ready_symbol: Option<i16>,
     hud_diag_symbol: Option<i16>,
+    killfeed_killer_symbol: Option<i16>,
+    killfeed_spawn_time_symbol: Option<i16>,
     available_logged: bool,
     hud_warned: bool,
     hud_was_ready: bool,
@@ -71,6 +76,8 @@ impl Panorama {
             native,
             hud_ready_symbol: None,
             hud_diag_symbol: None,
+            killfeed_killer_symbol: None,
+            killfeed_spawn_time_symbol: None,
             available_logged: false,
             hud_warned: false,
             hud_was_ready: false,
@@ -124,6 +131,7 @@ impl Panorama {
             .as_mut()
             .map(|native| native.update(engine, hud, frame, in_game))
             .unwrap_or(false);
+        self.update_killfeed(hud, frame.killfeed_preserver.as_ref());
         let script = hud::update_script(
             frame,
             in_game,
@@ -137,16 +145,133 @@ impl Panorama {
     }
 
     fn ensure_symbols(&mut self, engine: usize) -> bool {
-        if self.hud_ready_symbol.is_some() && self.hud_diag_symbol.is_some() {
+        if self.hud_ready_symbol.is_some()
+            && self.hud_diag_symbol.is_some()
+            && self.killfeed_killer_symbol.is_some()
+            && self.killfeed_spawn_time_symbol.is_some()
+        {
             return true;
         }
         let make: MakeSymbolFn = unsafe { transmute(self.offsets.make_symbol) };
         unsafe {
             self.hud_ready_symbol = Some(make(0, HUD_READY_ATTRIBUTE.as_ptr()));
             self.hud_diag_symbol = Some(make(0, HUD_DIAG_ATTRIBUTE.as_ptr()));
+            self.killfeed_killer_symbol = Some(make(0, KILLFEED_KILLER_CLASS.as_ptr()));
+            self.killfeed_spawn_time_symbol = Some(make(0, KILLFEED_SPAWN_TIME.as_ptr()));
         }
         let _ = engine;
         true
+    }
+
+    fn update_killfeed(&self, hud: usize, view: Option<&KillfeedPreserverView>) {
+        let Some(view) = view else {
+            return;
+        };
+        let (Some(killer), Some(spawn_time)) =
+            (self.killfeed_killer_symbol, self.killfeed_spawn_time_symbol)
+        else {
+            return;
+        };
+        if self.offsets.child_panels == 0
+            || self.offsets.panel_id == 0
+            || self.offsets.panel_classes == 0
+        {
+            return;
+        }
+        let Some(notice) = self.find_child(hud, "HudDeathNotice", 0) else {
+            return;
+        };
+        let Some(visible) = self.find_child(notice, "VisibleNotices", 0) else {
+            return;
+        };
+        let Some(vector) = visible.checked_add(self.offsets.child_panels) else {
+            return;
+        };
+        let Some(count) = read_checked::<i32>(vector) else {
+            return;
+        };
+        if count <= 0 || count > 4096 {
+            return;
+        }
+        let Some(memory) = read_checked::<usize>(vector + 8) else {
+            return;
+        };
+        let value = format!("{}.0", view.curtime.max(0.0) as u64);
+        for index in 0..count as usize {
+            let Some(child) = read_checked::<usize>(memory + index * size_of::<usize>()) else {
+                continue;
+            };
+            if child == 0 || !self.has_class(child, killer) {
+                continue;
+            }
+            let spawn = self
+                .get_attribute(child, Some(spawn_time), "0")
+                .and_then(|value| value.parse::<f32>().ok())
+                .unwrap_or(0.0);
+            if view.round_start_time <= spawn {
+                self.set_attribute(child, Some(spawn_time), &value);
+            }
+        }
+    }
+
+    fn find_child(&self, panel: usize, id: &str, depth: usize) -> Option<usize> {
+        if depth > 32 {
+            return None;
+        }
+        let vector = panel.checked_add(self.offsets.child_panels)?;
+        let count = read_checked::<i32>(vector)?;
+        if count <= 0 || count > 4096 {
+            return None;
+        }
+        let memory = read_checked::<usize>(vector + 8)?;
+
+        for index in 0..count as usize {
+            let child = read_checked::<usize>(memory + index * size_of::<usize>())?;
+            if self.panel_id(child).as_deref() == Some(id) {
+                return Some(child);
+            }
+        }
+
+        for index in 0..count as usize {
+            let child = read_checked::<usize>(memory + index * size_of::<usize>())?;
+            if !self.has_own_layout(child) {
+                if let Some(found) = self.find_child(child, id, depth + 1) {
+                    return Some(found);
+                }
+            }
+        }
+        None
+    }
+
+    fn panel_id(&self, panel: usize) -> Option<String> {
+        let string = read_checked::<usize>(panel.checked_add(self.offsets.panel_id)?)?;
+        platform::read_cstring(string, 256)
+    }
+
+    fn has_own_layout(&self, panel: usize) -> bool {
+        let Some(address) = panel.checked_add(self.offsets.panel_flags) else {
+            return true;
+        };
+        read_checked::<u8>(address)
+            .map(|flags| flags & FRAME_FLAG_HAS_OWN_LAYOUT_FILE != 0)
+            .unwrap_or(true)
+    }
+
+    fn has_class(&self, panel: usize, class: i16) -> bool {
+        let Some(vector) = panel.checked_add(self.offsets.panel_classes) else {
+            return false;
+        };
+        let Some(count) = read_checked::<i32>(vector) else {
+            return false;
+        };
+        if count <= 0 || count > 4096 {
+            return false;
+        }
+        let Some(memory) = read_checked::<usize>(vector + 8) else {
+            return false;
+        };
+        (0..count as usize)
+            .any(|index| read_checked::<i16>(memory + index * size_of::<i16>()) == Some(class))
     }
 
     /// Deletes the injected HUD and menu roots from the game UI.

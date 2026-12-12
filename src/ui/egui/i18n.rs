@@ -66,6 +66,10 @@ fn ru(text: &str) -> Option<&'static str> {
         "Bomb timer and plant alert" => "Таймер бомбы и оповещение о закладке",
         "Spectator List" => "Список наблюдателей",
         "Players currently spectating you" => "Игроки, которые сейчас смотрят за вами",
+        "Killfeed Saver" => "Сохранение киллфида",
+        "Keep your kill notices visible across the round" => {
+            "Сохраняет ваши уведомления об убийствах на весь раунд"
+        }
         "FOV Circle" => "Круг FOV",
         "Aimbot FOV circle" => "Круг FOV аимбота",
         "Debug" => "Отладка",

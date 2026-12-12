@@ -251,6 +251,8 @@ pub struct GrenadeProjectile {
 pub struct Snapshot {
     pub curtime: f32,
     pub in_game: bool,
+    /// Start time of the current round, used by the killfeed preserver.
+    pub round_start_time: Option<f32>,
     pub local_pawn: Option<usize>,
     pub local_team: Option<u8>,
     /// True when the server runs a free-for-all mode (`mp_teammates_are_enemies
@@ -624,6 +626,21 @@ impl<'offsets> Game<'offsets> {
             return None;
         }
         platform::read::<f32>(address)
+    }
+
+    pub unsafe fn round_start_time(&self) -> Option<f32> {
+        if self.offsets.game_rules == 0 || self.offsets.round_start_time == 0 {
+            return None;
+        }
+        let game_rules = platform::read_ptr(self.offsets.game_rules)?;
+        if game_rules == 0 {
+            return None;
+        }
+        let address = add(game_rules, self.offsets.round_start_time)?;
+        if !self.readable(address, std::mem::size_of::<f32>()) {
+            return None;
+        }
+        platform::read::<f32>(address).filter(|value| value.is_finite() && *value > 0.0)
     }
 
     /// Current world-to-projection matrix.
@@ -2702,6 +2719,7 @@ impl<'offsets> Game<'offsets> {
         Snapshot {
             curtime,
             in_game: curtime > 0.0 && (local_pawn.is_some() || !players.is_empty()),
+            round_start_time: self.round_start_time(),
             local_pawn,
             local_team,
             is_ffa,

@@ -51,6 +51,9 @@ const SET_PARENT: PatternSpec = PatternSpec::new("48 8B 90 ? ? ? ? 48 85 F6 74 1
 const CHILD_PANELS_VECTOR: PatternSpec = PatternSpec::new("A8 ? 0F 85 ? ? ? ? 8B ? ? 85 D2")
     .add(10)
     .read_i8();
+const PANEL_CLASSES_VECTOR: PatternSpec = PatternSpec::new("97 ? ? ? ? 85 D2 7E ? 48 8B 87")
+    .add(1)
+    .read();
 const PANEL_STYLE: PatternSpec = PatternSpec::new("67 ? 53 48 83").add(1).read_i8();
 const PARENT_WINDOW: PatternSpec = PatternSpec::new("? 48 85 D2 74 ? 48 89 53").read_i8();
 const PANEL_ID: PatternSpec = PatternSpec::new("50 ? ? 83 ? ? 00 0F 84 ? ? ? ? ? 8D")
@@ -121,6 +124,7 @@ pub const PANORAMA_SPECS: &[(&str, PatternSpec)] = &[
     ("make_symbol", MAKE_SYMBOL),
     ("panel_flags", PANEL_FLAGS),
     ("child_panels_vector", CHILD_PANELS_VECTOR),
+    ("panel_classes_vector", PANEL_CLASSES_VECTOR),
     ("panel_style", PANEL_STYLE),
     ("parent_window", PARENT_WINDOW),
     ("panel_id", PANEL_ID),
@@ -198,6 +202,12 @@ pub struct PanoramaOffsets {
     pub set_attribute_string: usize,
     /// Byte offset of the `CUIPanel` flags field.
     pub panel_flags: usize,
+    /// Byte offset of the `CUIPanel` child-panel vector.
+    pub child_panels: usize,
+    /// Byte offset of the `CUIPanel` id string.
+    pub panel_id: usize,
+    /// Byte offset of the `CUIPanel` classes vector.
+    pub panel_classes: usize,
     /// Native panel surface, when every signature resolved.
     pub native: Option<NativeOffsets>,
 }
@@ -260,6 +270,17 @@ impl PanoramaOffsets {
             get_attribute_string: offset(&client, &GET_ATTRIBUTE_STRING, "GetAttributeString")?,
             set_attribute_string: offset(&client, &SET_ATTRIBUTE_STRING, "SetAttributeString")?,
             panel_flags: offset(&panorama, &PANEL_FLAGS, "OffsetToPanelFlags")?,
+            child_panels: optional_offset(
+                &panorama,
+                &CHILD_PANELS_VECTOR,
+                "ChildPanelsVectorOffset",
+            ),
+            panel_id: optional_offset(&panorama, &PANEL_ID, "OffsetToPanelId"),
+            panel_classes: optional_offset(
+                &panorama,
+                &PANEL_CLASSES_VECTOR,
+                "PanelClassesVectorOffset",
+            ),
             native,
         })
     }
@@ -336,6 +357,16 @@ fn offset_i8(module: &Module, spec: &PatternSpec, name: &str) -> Result<usize, S
         Ok(Resolved::Offset(value)) if value > 0 => Ok(value as usize),
         Ok(other) => Err(format!("{name}: unexpected result {other:?}")),
         Err(error) => Err(format!("{name}: {error}")),
+    }
+}
+
+fn optional_offset(module: &Module, spec: &PatternSpec, name: &str) -> usize {
+    match offset_i8(module, spec, name) {
+        Ok(value) => value,
+        Err(error) => {
+            logging::warn(format!("panorama: {error}"));
+            0
+        }
     }
 }
 

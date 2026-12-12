@@ -14,7 +14,7 @@ pub use combat::aimbot_math::{
     angle_delta, angles_from_vector, angles_to_fov, distance_scale, vec2_clamp,
 };
 pub use esp::{hsb_to_rgb, Chams, ChamsColor, ChamsPass, ChamsTarget, Esp};
-pub use hud::{BombPlantAlert, BombTimer, FovCircle, GameInfo, SpectatorList};
+pub use hud::{BombPlantAlert, BombTimer, FovCircle, GameInfo, KillfeedPreserver, SpectatorList};
 pub use misc::GrenadePredict;
 pub use world::NightMode;
 
@@ -73,6 +73,13 @@ pub struct FovCircleView {
     pub radius: f32,
 }
 
+/// Local-player kill notices to keep alive in the HUD killfeed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct KillfeedPreserverView {
+    pub curtime: f32,
+    pub round_start_time: f32,
+}
+
 /// Screen-space box for a player (foundation for an ESP overlay).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PlayerBox {
@@ -109,6 +116,7 @@ pub struct Frame {
     pub plant_alert: Option<PlantAlertView>,
     pub player_boxes: Vec<PlayerBox>,
     pub spectators: Vec<SpectatorView>,
+    pub killfeed_preserver: Option<KillfeedPreserverView>,
     pub chams: Vec<ChamsTarget>,
     pub night_mode: Option<NightModeView>,
     pub fov_circle: Option<FovCircleView>,
@@ -132,6 +140,7 @@ impl Frame {
         self.plant_alert = None;
         self.player_boxes.clear();
         self.spectators.clear();
+        self.killfeed_preserver = None;
         self.chams.clear();
         self.night_mode = None;
         self.fov_circle = None;
@@ -151,6 +160,7 @@ pub fn default_features() -> Vec<Box<dyn Feature>> {
         Box::new(BombTimer::default()),
         Box::new(BombPlantAlert::default()),
         Box::new(SpectatorList::default()),
+        Box::new(KillfeedPreserver::default()),
         Box::new(Esp::default()),
         Box::new(Chams::default()),
         Box::new(NightMode::default()),
@@ -298,6 +308,33 @@ mod tests {
                 steam_id: Some(76561198000000000),
             }]
         );
+    }
+
+    #[test]
+    fn killfeed_preserver_requires_enabled_and_round_start() {
+        let mut world = world();
+        world.round_start_time = Some(5.0);
+        world.curtime = 12.0;
+
+        let mut config = Config::default();
+        let mut frame = Frame::default();
+        KillfeedPreserver::default().update(&config, &world, &mut frame);
+        assert!(frame.killfeed_preserver.is_none(), "disabled by default");
+
+        config.killfeed_preserver_enabled = true;
+        KillfeedPreserver::default().update(&config, &world, &mut frame);
+        assert_eq!(
+            frame.killfeed_preserver,
+            Some(KillfeedPreserverView {
+                curtime: 12.0,
+                round_start_time: 5.0,
+            })
+        );
+
+        world.round_start_time = None;
+        frame.killfeed_preserver = None;
+        KillfeedPreserver::default().update(&config, &world, &mut frame);
+        assert!(frame.killfeed_preserver.is_none(), "needs a round start");
     }
 
     #[test]

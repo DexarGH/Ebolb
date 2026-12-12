@@ -10,9 +10,9 @@ third-party or "foreign" work to preserve. When asked to commit, stage the
 whole working tree — do not split out or temporarily revert files to protect
 "someone else's" changes.
 
-## Verified state (2026-12-03)
+## Verified state (2026-12-12)
 
-- `cargo test --all-targets` → **158 unit tests + 3 diag tests pass**.
+- `cargo test --all-targets` → **161 unit tests + 3 diag tests pass**.
 - `cargo build --release` → `.so` + `ebolb-diag` built on Linux.
 - CLI smoke test: `EBOLB_DIAG=1 ebolb-diag --self --module libc.so.6`
    prints 23 signatures, JSON parses, exit code 2 (patterns absent in libc).
@@ -309,6 +309,22 @@ them when present and `Offsets::resolve_bomb_info` scans for the ones an older
 build-time dump lacks. Calling
 the bombsite-center getters is restricted to the game thread; a missing
 signature just drops the colour or the icon, never the whole feature.
+
+## Killfeed preserver
+
+`features/hud/killfeed_preserver.rs` publishes `KillfeedPreserverView { curtime,
+round_start_time }` only while `killfeed_preserver.enabled` and the round start
+was readable. `game/mod.rs` adds `Snapshot::round_start_time`, read from
+`GameRules` with the same optional-signature rules as the bomb info; a missing
+value drops the feature for that tick.
+
+`ui/panorama/mod.rs` walks `HudDeathNotice` → `VisibleNotices`, then keeps every
+notice whose class list contains `DeathNotice_Killer` and whose `SpawnTime`
+attribute is at or after the round start by rewriting `SpawnTime` to
+`<curtime as u64>.0` (Osiris' `markAsJustSpawned`). The child-panel, panel-id and
+panel-class offsets are optional in `PanoramaOffsets`: `ChildPanelsVectorOffset`,
+`OffsetToPanelId` and `PanelClassesVectorOffset` resolve to 0 with a warning when
+absent, which disables only the killfeed instead of the whole HUD.
 
 ## Spectator list
 
@@ -856,5 +872,5 @@ Nothing tests real game memory, material creation, or the `DrawArray` vtable pat
 
 Chams for non-player entities, ImGui rendering, entity class
 lookup/names, ConVars, client mode hooks,
-inline hooks, SDL PeepEvents, DefusingAlert, PostRoundTimer, KillfeedPreserver,
+inline hooks, SDL PeepEvents, DefusingAlert, PostRoundTimer,
 PlayerInfoInWorld, SniperRifles, custom allocator.

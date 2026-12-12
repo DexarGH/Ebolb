@@ -1945,6 +1945,13 @@ fn build(config: &Config) -> Vec<Tab> {
                     Vec::new(),
                 ),
                 module(
+                    "Killfeed Saver",
+                    "Keep your kill notices visible across the round",
+                    "killfeed_preserver.enabled",
+                    config.killfeed_preserver_enabled,
+                    Vec::new(),
+                ),
+                module(
                     "FOV Circle",
                     "Aimbot FOV circle",
                     "aimbot.fov_circle",
@@ -2707,6 +2714,12 @@ mod tests {
                 .iter()
                 .any(|module| module.key == "game_info.enabled"),
             "HUD tab is missing Game Info"
+        );
+        assert!(
+            hud.modules
+                .iter()
+                .any(|module| module.key == "killfeed_preserver.enabled"),
+            "HUD tab is missing Killfeed Saver"
         );
     }
 }
