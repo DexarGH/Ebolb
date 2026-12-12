@@ -12,7 +12,7 @@ whole working tree — do not split out or temporarily revert files to protect
 
 ## Verified state (2026-12-03)
 
-- `cargo test --all-targets` → **153 unit tests + 3 diag tests pass**.
+- `cargo test --all-targets` → **158 unit tests + 3 diag tests pass**.
 - `cargo build --release` → `.so` + `ebolb-diag` built on Linux.
 - CLI smoke test: `EBOLB_DIAG=1 ebolb-diag --self --module libc.so.6`
    prints 23 signatures, JSON parses, exit code 2 (patterns absent in libc).
@@ -662,9 +662,29 @@ signatures (the offsets file's signatures are Windows RVAs).
 map loads, on the polling thread; until it is available the check falls back to
 the game's `m_entitySpottedState::m_bSpottedByMask` flag. Penetration
 (`estimate_penetration_damage`) is ported but not wired into the aimbot, so
-penetration fields stay absent from the config. FFA
-(`mp_teammates_are_enemies`) is not read; `target_friendlies` controls
-friendly fire instead.
+penetration fields stay absent from the config. FFA is exposed as
+`Snapshot::is_ffa`; when it is on, ESP, aimbot and triggerbot treat every
+other player as a target regardless of team. `target_friendlies` still
+controls friendly fire in normal modes. Two sources feed it:
+
+- Deathmatch comes from `libmatchmaking.so`. The `CGameTypes` vtable getters
+  read the static `ConVarRefAbstract` objects at `+0x39a200` (`game_type`) and
+  `+0x39a1f0` (`game_mode`); `m_ConVarData` is at `+0x08` and the live int at
+  `+0x58`. `game_type == 1 && game_mode == 2` is FFA. A background resolver
+  validates the cached `ConVarData` name and falls back to a name scan for
+  `game_type`/`game_mode` if an update moves the refs.
+- `mp_teammates_are_enemies` is ORed with the game-mode result, so custom
+  servers can enable FFA in any mode. The primary source is the static client
+  `ConVar` at `libclient.so +0x47715d0`: `ConVarData*` at `+0x08`, boolean at
+  `+0x58`. The game's own FFA check reads the same object (e.g. the getter at
+  `libclient.so +0x150a6a0`), so this value is what the HUD "Enemy" label uses.
+  The reader validates the `ConVarData` name before trusting the value. If the
+  static object is not registered, `cs2/cvar.rs` falls back to the `g_pCVar`
+  global (cheap sanity probe) and then to decoding `VEngineCvar0` from the
+  `CreateInterface` registration list, so a moved RVA does not break FFA. The
+  camera convar keeps the full layout check. If the server registers the convar
+  after the first scan, a throttled background retry resolves it without walking
+  the convar list on the game thread.
 
 ## Render hook
 

@@ -253,6 +253,9 @@ pub struct Snapshot {
     pub in_game: bool,
     pub local_pawn: Option<usize>,
     pub local_team: Option<u8>,
+    /// True when the server runs a free-for-all mode (`mp_teammates_are_enemies
+    /// 1`), where every other player is a valid target regardless of team.
+    pub is_ffa: bool,
     pub local_ping: Option<u32>,
     pub players: Vec<Player>,
     pub spectators: Vec<Spectator>,
@@ -1104,7 +1107,11 @@ impl<'offsets> Game<'offsets> {
         )
     }
 
-    unsafe fn players(&self, local_pawn: Option<usize>) -> (Vec<Player>, Vec<Spectator>) {
+    unsafe fn players(
+        &self,
+        local_pawn: Option<usize>,
+        is_ffa: bool,
+    ) -> (Vec<Player>, Vec<Spectator>) {
         let mut players = Vec::with_capacity(16);
         let mut spectators = Vec::new();
         let mut spectator_controllers = Vec::new();
@@ -1199,7 +1206,7 @@ impl<'offsets> Game<'offsets> {
                     team,
                     position: self.origin(entity),
                     is_local: local_pawn == Some(entity),
-                    is_enemy: local_team.map(|local_team| local_team != team),
+                    is_enemy: local_team.map(|local_team| is_ffa || local_team != team),
                     player_color_index: self.player_color_index(entity),
                     weapon_id,
                     ammo,
@@ -2643,12 +2650,16 @@ impl<'offsets> Game<'offsets> {
         let local_pawn = self.local_pawn();
         let local_team =
             local_pawn.and_then(|pawn| platform::read::<u8>(add(pawn, self.offsets.team)?));
+        // Deathmatch and other free-for-all modes set `mp_teammates_are_enemies`
+        // while still assigning T/CT teams, so the team check alone would drop
+        // every opponent. `None` means the convar is not resolved yet.
+        let is_ffa = crate::cs2::cvar::is_ffa().unwrap_or(false);
         let local_ping = self.offsets.game_info.as_ref().and_then(|game_info| {
             let controller = self.local_controller()?;
             let address = add(controller, game_info.ping)?;
             platform::read::<u32>(address)
         });
-        let (players, spectators) = self.players(local_pawn);
+        let (players, spectators) = self.players(local_pawn, is_ffa);
         let aim = self.offsets.aim.as_ref();
         let local_origin = local_pawn.and_then(|pawn| self.origin(pawn));
         let local_eye_position = local_pawn.and_then(|pawn| {
@@ -2693,6 +2704,7 @@ impl<'offsets> Game<'offsets> {
             in_game: curtime > 0.0 && (local_pawn.is_some() || !players.is_empty()),
             local_pawn,
             local_team,
+            is_ffa,
             local_ping,
             players,
             spectators,

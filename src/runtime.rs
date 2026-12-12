@@ -493,7 +493,9 @@ impl Shared {
         let enemies = snapshot
             .players
             .iter()
-            .filter(|p| !p.is_local && p.team != snapshot.local_team.unwrap_or(0))
+            .filter(|p| {
+                !p.is_local && (snapshot.is_ffa || p.team != snapshot.local_team.unwrap_or(0))
+            })
             .count();
         let weapon_idx = snapshot
             .local_pawn

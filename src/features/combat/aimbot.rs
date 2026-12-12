@@ -187,7 +187,7 @@ impl Game<'_> {
         // silently fall back to friendlies when no enemy is in FOV, otherwise
         // the aimbot would lock onto allies (and through walls, because the
         // game's spotted flag is often set for teammates).
-        let include_friendlies = settings.target_friendlies;
+        let include_friendlies = settings.target_friendlies || world.is_ffa;
 
         for player in &world.players {
             if player.is_local {

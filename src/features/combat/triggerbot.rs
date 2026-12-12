@@ -233,7 +233,7 @@ impl Game<'_> {
             state.reset_shot();
             return false;
         };
-        if !self.trigger_target_valid(settings, target, local_team, aim) {
+        if !self.trigger_target_valid(settings, target, local_team, world.is_ffa, aim) {
             state.reset_shot();
             return false;
         }
@@ -322,7 +322,7 @@ impl Game<'_> {
         };
 
         if let Some(entity) = state.visible_target {
-            if self.trigger_target_valid(settings, entity, local_team, aim) {
+            if self.trigger_target_valid(settings, entity, local_team, world.is_ffa, aim) {
                 if self.trigger_target_visible(local_pawn, entity, world, aim) {
                     if state.visible_since.is_none() {
                         state.visible_since = Some(now);
@@ -341,7 +341,7 @@ impl Game<'_> {
         let Some(target) = self.crosshair_target(local_pawn, aim) else {
             return;
         };
-        if !self.trigger_target_valid(settings, target, local_team, aim) {
+        if !self.trigger_target_valid(settings, target, local_team, world.is_ffa, aim) {
             return;
         }
         if state.visible_target != Some(target) {
@@ -501,6 +501,7 @@ impl Game<'_> {
         settings: &TriggerbotSettings,
         target: usize,
         local_team: u8,
+        is_ffa: bool,
         _aim: &AimOffsets,
     ) -> bool {
         let Some(health) = self.read_field::<i32>(target, self.offsets.health) else {
@@ -515,7 +516,7 @@ impl Game<'_> {
         if !(1..=MAX_HEALTH).contains(&health) || life != 0 || !(2..=3).contains(&team) {
             return false;
         }
-        settings.target_friendlies || team != local_team
+        settings.target_friendlies || is_ffa || team != local_team
     }
 
     /// Angle to the head, the current FOV distance to it and the distance

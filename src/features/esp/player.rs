@@ -88,7 +88,7 @@ impl Feature for Esp {
             if player.is_local {
                 continue;
             }
-            if config.esp_hide_teammates && Some(player.team) == local_team {
+            if config.esp_hide_teammates && !world.is_ffa && Some(player.team) == local_team {
                 continue;
             }
             let Some(origin) = player.position else {
