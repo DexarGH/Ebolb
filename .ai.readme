@@ -717,6 +717,18 @@ runs while the aimbot is idle so the two features do not fight over the same
 field. `aimbot.pitch_scale` and `aimbot.yaw_scale` scale the aimbot's angle
 step per axis.
 
+When a feature publishes a command angle with `preserve_mouse`, the hook reads
+the live input angle right before the original `CreateMove`, lets it run, then
+reads the command view and folds `command_view - pre_input` into the published
+angle before re-asserting it. Folding against the pre-call input (instead of the
+angle the feature derived its correction from) avoids both losing the tick's
+mouse movement and counting the correction twice when the render-time write
+persists. Writing the stale absolute angle before/after the original was what
+discarded the player's look for as long as RCS kept correcting after a spray (it
+felt like the mouse sensitivity collapsed). `STRENGTH_GAIN = 2.0`, so the
+working full correction is `rcs.strength_* = 0.5` (the default); `1.0`
+overcompensates and pulls the view down.
+
 Required pawn/skeleton offsets come from `libschemasystem.so` at startup
 (`cs2/schema.rs`), with a built-in fallback for a closed/missing schema:
 `v_angle`, `m_vecViewOffset`, `m_pGameSceneNode`,

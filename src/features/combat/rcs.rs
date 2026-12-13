@@ -335,7 +335,9 @@ impl Game<'_> {
             local_pawn,
             aim,
             next,
-            CommitMode::Command,
+            CommitMode::Command {
+                preserve_mouse: true,
+            },
         )
     }
 }

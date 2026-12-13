@@ -28,18 +28,46 @@ const HISTORY_ENTRY_VIEW: usize = 0x18;
 
 /// View angle the next command should carry, packed as two `f32` bit patterns.
 static COMMAND_ANGLES: AtomicU64 = AtomicU64::new(0);
+/// Whether the hook should fold in the mouse delta the original `CreateMove`
+/// applied, so re-asserting the compensated angle does not throw away the look.
+static COMMAND_FOLD: AtomicBool = AtomicBool::new(false);
 static COMMAND_ANGLES_VALID: AtomicBool = AtomicBool::new(false);
+/// The view angle captured right before the original `CreateMove` ran. The
+/// delta between the command the original built and this value is the mouse
+/// movement of the tick.
+static PRE_INPUT_ANGLES: AtomicU64 = AtomicU64::new(0);
+static PRE_INPUT_VALID: AtomicBool = AtomicBool::new(false);
+/// Absolute angle prepared for the current `CreateMove` (command angle plus the
+/// tick's mouse movement). Re-used after the original call so the hook does not
+/// read a clobbered input again.
+static PREPARED_ANGLES: AtomicU64 = AtomicU64::new(0);
+static PREPARED_VALID: AtomicBool = AtomicBool::new(false);
 /// `CCSGOInput` singleton and its `m_angViewAngles` offset.
 static INPUT_INSTANCE: AtomicUsize = AtomicUsize::new(0);
 static INPUT_VIEW_ANGLES: AtomicUsize = AtomicUsize::new(0);
 
 /// How a feature commits its next angle.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug)]
 pub enum CommitMode {
     /// Write the game fields only. The next `CreateMove` may rebuild them.
     Direct,
     /// Write the fields and make the `CreateMove` hook re-assert them.
-    Command,
+    ///
+    /// When `preserve_mouse` is set, the hook adds the mouse movement the
+    /// original `CreateMove` applied so an active correction never blocks the
+    /// player's aim.
+    Command { preserve_mouse: bool },
+}
+
+fn pack(angles: Vec2) -> u64 {
+    (angles.x.to_bits() as u64) | ((angles.y.to_bits() as u64) << 32)
+}
+
+fn unpack(bits: u64) -> Vec2 {
+    Vec2::new(
+        f32::from_bits(bits as u32),
+        f32::from_bits((bits >> 32) as u32),
+    )
 }
 
 impl Game<'_> {
@@ -118,7 +146,7 @@ pub(crate) unsafe fn commit_angles(
     let wrote = game.write_angles(pawn, aim, angles);
     match mode {
         CommitMode::Direct => {}
-        CommitMode::Command => publish_command_angles(angles),
+        CommitMode::Command { preserve_mouse } => publish_command_angles(angles, preserve_mouse),
     }
     wrote
 }
@@ -130,23 +158,41 @@ pub(crate) fn set_input_offsets(instance: usize, view_angles: i32) {
 }
 
 /// Publishes the absolute view angle the next command should use.
-pub(crate) fn publish_command_angles(angles: Vec2) {
-    let bits = (angles.x.to_bits() as u64) | ((angles.y.to_bits() as u64) << 32);
-    COMMAND_ANGLES.store(bits, Ordering::Release);
+///
+/// When `preserve_mouse` is set, the hook folds the tick's mouse delta into the
+/// angle before writing it.
+pub(crate) fn publish_command_angles(angles: Vec2, preserve_mouse: bool) {
+    COMMAND_ANGLES.store(pack(angles), Ordering::Release);
+    COMMAND_FOLD.store(preserve_mouse, Ordering::Release);
     COMMAND_ANGLES_VALID.store(true, Ordering::Release);
 }
 
 /// Stops re-asserting a stale angle when no feature has an active correction.
 pub(crate) fn clear_command_angles() {
     COMMAND_ANGLES_VALID.store(false, Ordering::Release);
+    PREPARED_VALID.store(false, Ordering::Release);
 }
 
-/// Re-asserts the published angle on `CCSGOInput::m_angViewAngles` so the
-/// original `CreateMove` rebuilds the command from the compensated angle.
-pub(crate) unsafe fn apply_input_angle() {
-    let Some((pitch, yaw)) = published_angle() else {
-        return;
-    };
+/// Reads `CCSGOInput::m_angViewAngles` from the hook.
+unsafe fn read_input_angle() -> Option<Vec2> {
+    let input = INPUT_INSTANCE.load(Ordering::SeqCst);
+    let offset = INPUT_VIEW_ANGLES.load(Ordering::SeqCst);
+    if input == 0 || offset == 0 {
+        return None;
+    }
+    let address = input.checked_add(offset)?;
+    let ranges = platform::readable_ranges();
+    if !platform::contains_readable(&ranges, address, 2 * size_of::<f32>()) {
+        return None;
+    }
+    let angles = Vec2::new(
+        platform::read::<f32>(address)?,
+        platform::read::<f32>(address + size_of::<f32>())?,
+    );
+    (angles.x.is_finite() && angles.y.is_finite()).then_some(angles)
+}
+
+unsafe fn write_input_angle(angles: Vec2) {
     let input = INPUT_INSTANCE.load(Ordering::SeqCst);
     let offset = INPUT_VIEW_ANGLES.load(Ordering::SeqCst);
     if input == 0 || offset == 0 {
@@ -159,14 +205,95 @@ pub(crate) unsafe fn apply_input_angle() {
     if !platform::contains_readable(&ranges, address, 2 * size_of::<f32>()) {
         return;
     }
-    let _ = platform::write::<f32>(address, pitch);
-    let _ = platform::write::<f32>(address + size_of::<f32>(), yaw);
+    let _ = platform::write::<f32>(address, angles.x);
+    let _ = platform::write::<f32>(address + size_of::<f32>(), angles.y);
 }
 
-/// Re-asserts the published angle on the outgoing command and its newest
+/// Reads the view angle the original `CreateMove` wrote into the command.
+///
+/// The engine adds the player's mouse delta while building the command, so this
+/// is the only place that reliably contains this tick's look movement. Falls
+/// back to the live input angle when the command cannot be read.
+unsafe fn read_command_view() -> Option<Vec2> {
+    let command = super::create_move::current_command();
+    if command != 0 {
+        let ranges = platform::readable_ranges();
+        let readable = |address: usize, len: usize| {
+            address != 0 && platform::contains_readable(&ranges, address, len)
+        };
+        if let Some(base) = read_usize_checked(command + CMD_BASE_CMD, &readable) {
+            if let Some(view) = read_usize_checked(base + BASE_CMD_VIEW_ANGLES, &readable) {
+                if let Some(angles) = view.checked_add(MSG_ANGLE_VALUE) {
+                    if readable(angles, 2 * size_of::<f32>()) {
+                        if let (Some(pitch), Some(yaw)) = (
+                            platform::read::<f32>(angles),
+                            platform::read::<f32>(angles + size_of::<f32>()),
+                        ) {
+                            if pitch.is_finite() && yaw.is_finite() {
+                                return Some(Vec2::new(pitch, yaw));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    read_input_angle()
+}
+
+/// Captures the input angle right before the original `CreateMove` runs.
+pub(crate) unsafe fn begin_input_angle() {
+    match read_input_angle() {
+        Some(angles) => {
+            PRE_INPUT_ANGLES.store(pack(angles), Ordering::Release);
+            PRE_INPUT_VALID.store(true, Ordering::Release);
+        }
+        None => PRE_INPUT_VALID.store(false, Ordering::Release),
+    }
+}
+
+/// Builds the mouse-aware absolute angle for this `CreateMove` and writes it to
+/// `m_angViewAngles`.
+///
+/// The engine applies mouse deltas while the original `CreateMove` runs, so the
+/// published angle must be folded with the command's view *after* the original.
+/// Writing a stale absolute angle before the original (and re-asserting it
+/// afterwards) was what discarded the player's mouse movement for as long as
+/// RCS kept correcting after a spray.
+pub(crate) unsafe fn commit_input_angle() {
+    PREPARED_VALID.store(false, Ordering::Release);
+    if !COMMAND_ANGLES_VALID.load(Ordering::Acquire) {
+        return;
+    }
+    let target = unpack(COMMAND_ANGLES.load(Ordering::Acquire));
+    let mut out = target;
+    if COMMAND_FOLD.load(Ordering::Acquire) && PRE_INPUT_VALID.load(Ordering::Acquire) {
+        let pre = unpack(PRE_INPUT_ANGLES.load(Ordering::Acquire));
+        if let Some(current) = read_command_view() {
+            let delta = current - pre;
+            // Ignore absurd jumps (a respawn or a server reconciliation) but
+            // keep normal and fast flicks.
+            if delta.x.is_finite()
+                && delta.y.is_finite()
+                && delta.x.abs() <= 90.0
+                && delta.y.abs() <= 180.0
+            {
+                out = target + delta;
+            }
+        }
+    }
+    if !out.x.is_finite() || !out.y.is_finite() {
+        return;
+    }
+    PREPARED_ANGLES.store(pack(out), Ordering::Release);
+    PREPARED_VALID.store(true, Ordering::Release);
+    write_input_angle(out);
+}
+
+/// Re-asserts the prepared angle on the outgoing command and its newest
 /// subtick history entry.
 pub(crate) unsafe fn apply_command_angles() {
-    let Some((pitch, yaw)) = published_angle() else {
+    let Some((pitch, yaw)) = prepared_angle().or_else(published_angle) else {
         return;
     };
     let command = super::create_move::current_command();
@@ -207,17 +334,27 @@ pub(crate) unsafe fn apply_command_angles() {
     }
 }
 
-fn published_angle() -> Option<(f32, f32)> {
-    if !COMMAND_ANGLES_VALID.load(Ordering::Acquire) {
-        return None;
-    }
-    let bits = COMMAND_ANGLES.load(Ordering::Acquire);
+fn angle_tuple(bits: u64) -> Option<(f32, f32)> {
     let pitch = f32::from_bits(bits as u32);
     let yaw = f32::from_bits((bits >> 32) as u32);
     if !pitch.is_finite() || !yaw.is_finite() || pitch.abs() > 90.0 || yaw.abs() > 360.0 {
         return None;
     }
     Some((pitch, yaw))
+}
+
+fn published_angle() -> Option<(f32, f32)> {
+    if !COMMAND_ANGLES_VALID.load(Ordering::Acquire) {
+        return None;
+    }
+    angle_tuple(COMMAND_ANGLES.load(Ordering::Acquire))
+}
+
+fn prepared_angle() -> Option<(f32, f32)> {
+    if !PREPARED_VALID.load(Ordering::Acquire) {
+        return None;
+    }
+    angle_tuple(PREPARED_ANGLES.load(Ordering::Acquire))
 }
 
 unsafe fn read_usize_checked(

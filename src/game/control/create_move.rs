@@ -181,7 +181,7 @@ unsafe extern "C" fn create_move_hook(this: *mut c_void, slot: i32, active: bool
         return false;
     }
     let original: CreateMove = std::mem::transmute(original);
-    super::angles::apply_input_angle();
+    super::angles::begin_input_angle();
     let result = original(this, slot, active);
 
     let mut press = 0;
@@ -198,7 +198,7 @@ unsafe extern "C" fn create_move_hook(this: *mut c_void, slot: i32, active: bool
     if press != 0 || release != 0 {
         set_buttons(press, release);
     }
-    super::angles::apply_input_angle();
+    super::angles::commit_input_angle();
     super::angles::apply_command_angles();
     result
 }

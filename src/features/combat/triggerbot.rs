@@ -804,7 +804,9 @@ impl Game<'_> {
             local_pawn,
             aim,
             next,
-            crate::game::control::angles::CommitMode::Command,
+            crate::game::control::angles::CommitMode::Command {
+                preserve_mouse: false,
+            },
         )
     }
 
