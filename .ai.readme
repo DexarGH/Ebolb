@@ -12,7 +12,7 @@ whole working tree — do not split out or temporarily revert files to protect
 
 ## Verified state (2026-12-12)
 
-- `cargo test --all-targets` → **164 unit tests + 3 diag tests pass**.
+- `cargo test --all-targets` → **165 unit tests + 3 diag tests pass**.
 - `cargo build --release` → `.so` + `ebolb-diag` built on Linux.
 - CLI smoke test: `EBOLB_DIAG=1 ebolb-diag --self --module libc.so.6`
    prints 23 signatures, JSON parses, exit code 2 (patterns absent in libc).
@@ -50,7 +50,7 @@ src/cs2/schema.rs   runtime schema reader; resolves aimbot, night-mode and
 src/cs2/input.rs    RTTI lookup of the live CCSGOInput (m_angViewAngles)
 src/game/mod.rs     Game<'offsets>, entity list/handles, players, bomb, C4
 src/game/control/   view-angle I/O + the single CreateMove hook/buttons
-src/game/chams_hook.rs DrawArray vtable hook + native chams materials
+src/game/chams_hook.rs GeneratePrimitives + DrawArray vtable hooks + native chams materials
 src/game/dump.rs    world/entity dump
 src/game/w2s.rs     clip_space + world_to_screen (pure math)
 src/game/world_light.rs night-mode light scales
@@ -223,6 +223,52 @@ independent passes:
   colour and a through-wall colour.
 - Filters: not local, health > 0, team 2/3, and `only_enemies` treats an
   unknown enemy relation as enemy (`value_or(true)` upstream).
+- Root cause of red bleed on `metallic`/`glow`/`texture`: each part is a
+  separate `DrawArray` call with `count=1` (body, head, mask, gloves, belt,
+  knife...) and the engine draws a protruding part (mask) before the part behind
+  it (head). All hidden primitives for a part are emitted before that part's
+  visible primitive, so a later part's hidden pass repaints an earlier part's
+  already-drawn visible pass. `flat` is immune because its translucent passes
+  blend and write no depth, so the visible pass still paints over the red.
+  Setting `F_IGNOREZ` / depth-write flags on the visible materials changed
+  nothing; the interleaving is fixed at the primitive level.
+- Visible lit materials keep the depth **test** but disable the depth **write**
+  (`F_DISABLE_Z_WRITE = 1`) and the prepass (`F_DISABLE_Z_PREPASS = 1`), and
+  drop `F_RENDER_BACKFACES` (without depth write, back faces would overdraw
+  front faces); hidden keeps it for the full silhouette. Wireframe visible
+  (`wireframe_text` else-branch and `OTHERMODELS_VISIBLE`) also sets
+  `F_DISABLE_Z_WRITE`.
+- The SceneSystem sorts generated primitives by material pointer, so draw order
+  relies on it: `create_text_pair` now allocates the hidden material first and
+  the visible material second, retrying (`MATERIAL_ORDER_ATTEMPTS`) until
+  `visible > hidden` so the visible pass sorts last and draws on top. `flat`
+  stays translucent; through-wall keeps `F_IGNOREZ` + `F_DISABLE_Z_*`. `glow`
+  hidden no longer sets `F_SELF_ILLUM` (its `[10,10,10,10]` tint went through
+  bloom and could not be covered).
+- MEASUREMENT RESULT: `F_IGNOREZ = 1` on the visible lit materials changed
+  nothing, so the visible pass was not being depth-rejected by its own material
+  state. The real cause was `DrawArray` interleaving: every body part is a
+  separate `count=1` call, so a later part's hidden pass repainted an earlier
+  part's already-drawn visible pass.
+- The animatable vtable's `GeneratePrimitives` (slot 4) is now hooked:
+  `generate_hook` calls the original twice (hidden first, visible second) and
+  rewrites each newly appended primitive range's material/material2/colour.
+  Because both passes share one buffer that the engine then sorts by material
+  pointer, all visible primitives draw after all hidden primitives instead of
+  per-part interleaving. The old slot-1 `animatable_hook` stays as a fallback
+  and bails out once `GENERATE_ACTIVE` is set, so passes are not applied twice.
+  `log_vtable_slots` still dumps slots 0..12 for offset discovery.
+- `mesh_colors` no longer early-returns a partial pair: when the scene/owner
+  resolves to an entity it merges the missing side from the handle map and from
+  `targets.entities[entity]`. The visible pass also restores the original
+  material for any mesh still missing a visible colour. The hidden pass gives
+  meshes with a visible colour but no through-wall colour the visible material.
+  These are safety nets; the actual `count=1` frame had `hidden_only = 0`.
+- `othermodels` far-side wireframe edges still need stencil or
+  `GeneratePrimitives`; visible lines do not write dense depth and line thickness
+  is identical for both passes.
+- All chams materials set `F_RENDER_BACKFACES = 1` so inner/silhouette faces
+  (knife, defuse kit, glasses, hood) cannot stay uncovered.
 - Player entities carry `entity` (address) and `is_enemy`; `Snapshot` carries
   `local_team`.
 
@@ -256,6 +302,14 @@ material and colour and calls the original, then applies the visible material
 and colour and calls the original again, then restores the backup. If only one
 pass is enabled it calls the original once. A `try_lock` failure or any invalid
 read falls back to the original draw.
+
+**GeneratePrimitives.** For animatable player objects the hook also patches the
+`CAnimatableSceneObjectDesc` vtable slot `4`. `generate_hook` reads the
+`CMeshPrimitiveOutputBuffer` (`m_out` at `+0x0`, `m_max_output_primitives` at
+`+0x8`, `m_start_primitive` at `+0xC`), resolves the object's colours, then
+calls the original twice and rewrites each appended `0x70`-stride record's
+material, material2 and colour. `GENERATE_ACTIVE` makes the slot-1
+`animatable_hook` pass straight through so meshes are not recoloured twice.
 
 **Materials.** `create_materials` uses
 `VMaterialSystem2_001` from `libmaterialsystem2.so` (vfunc 28 returns a

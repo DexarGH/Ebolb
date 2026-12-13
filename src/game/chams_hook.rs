@@ -22,6 +22,10 @@ const PVS_ENABLED_OFFSET: usize = 0x2C;
 const ENGINE_PVS_MANAGER: usize = 0xA90200;
 const ANIMATABLE_TYPE_NAME: &str = "CAnimatableSceneObjectDesc";
 const ANIMATABLE_RENDER_SLOT: usize = 1;
+/// `GeneratePrimitives` produces the primitive list the engine later draws;
+/// hooking it lets both passes share one sorted buffer instead of interleaving
+/// per part like `DrawArray` does.
+const GENERATE_PRIMITIVES_SLOT: usize = 4;
 const ENTITY_OWNER: usize = 0x698;
 const ENTITY_READ_SPAN: usize = 0x1800;
 const UTIL_VECTOR_SIZE: usize = 0x00;
@@ -29,6 +33,9 @@ const UTIL_VECTOR_MEMORY: usize = 0x08;
 const UTIL_VECTOR_MIN_LEN: usize = 0x10;
 const ENTITY_IDENTITY: usize = 0x10;
 const MAX_MESHES: i32 = 4096;
+/// The SceneSystem sorts primitives by material pointer, so the visible
+/// material must sort *after* the hidden one. Retry allocations until it does.
+const MATERIAL_ORDER_ATTEMPTS: usize = 16;
 const VTABLE_TYPE_NAME: &str = "CAggregateSceneObjectDesc";
 const MATERIAL_SYSTEM_INTERFACE: &[u8] = b"VMaterialSystem2_001\0";
 const KV3_UNK0: u64 = 0x4698_06E9_7412_167C;
@@ -39,6 +46,7 @@ const FLAT_VISIBLE: &str = r#"<!-- kv3 encoding:text:version{e21c7f3c-8a33-41c5-
     shader = "csgo_unlitgeneric.vfx"
     F_PAINT_VERTEX_COLORS = 1
     F_TRANSLUCENT = 1
+    F_RENDER_BACKFACES = 1
     F_BLEND_MODE = 1
     g_vColorTint = [1, 1, 1, 1]
     g_tColor = resource:"materials/default/default_mask_tga_fde710a5.vtex"
@@ -46,10 +54,11 @@ const FLAT_VISIBLE: &str = r#"<!-- kv3 encoding:text:version{e21c7f3c-8a33-41c5-
 }"#;
 
 const FLAT_HIDDEN: &str = r#"<!-- kv3 encoding:text:version{e21c7f3c-8a33-41c5-9977-a76d3a32aa0d} format:generic:version{7412167c-06e9-4698-aff2-e63eb59037e7} -->
-{
+ {
     shader = "csgo_unlitgeneric.vfx"
     F_PAINT_VERTEX_COLORS = 1
     F_TRANSLUCENT = 1
+    F_RENDER_BACKFACES = 1
     F_BLEND_MODE = 1
     F_DISABLE_Z_PREPASS = 1
     F_DISABLE_Z_WRITE = 1
@@ -60,12 +69,13 @@ const FLAT_HIDDEN: &str = r#"<!-- kv3 encoding:text:version{e21c7f3c-8a33-41c5-9
 }"#;
 
 const METALLIC_VISIBLE: &str = r#"<!-- kv3 encoding:text:version{e21c7f3c-8a33-41c5-9977-a76d3a32aa0d} format:generic:version{7412167c-06e9-4698-aff2-e63eb59037e7} -->
-{
+ {
     shader = "csgo_complex.vfx"
     F_PAINT_VERTEX_COLORS = 1
-    F_TRANSLUCENT = 1
     F_METALNESS_TEXTURE = 0
     F_ROUGHNESS_TEXTURE = 0
+    F_DISABLE_Z_PREPASS = 1
+    F_DISABLE_Z_WRITE = 1
     g_vColorTint = [1, 1, 1, 1]
     g_flMetalness = 1.0
     g_flRoughness = 0.18
@@ -80,7 +90,8 @@ const METALLIC_HIDDEN: &str = r#"<!-- kv3 encoding:text:version{e21c7f3c-8a33-41
     F_PAINT_VERTEX_COLORS = 1
     F_METALNESS_TEXTURE = 0
     F_ROUGHNESS_TEXTURE = 0
-    F_TRANSLUCENT = 1
+    F_RENDER_BACKFACES = 1
+    F_IGNOREZ = 1
     F_DISABLE_Z_PREPASS = 1
     F_DISABLE_Z_WRITE = 1
     F_DISABLE_Z_BUFFERING = 1
@@ -93,12 +104,12 @@ const METALLIC_HIDDEN: &str = r#"<!-- kv3 encoding:text:version{e21c7f3c-8a33-41
 }"#;
 
 const GLOW_VISIBLE: &str = r#"<!-- kv3 encoding:text:version{e21c7f3c-8a33-41c5-9977-a76d3a32aa0d} format:generic:version{7412167c-06e9-4698-aff2-e63eb59037e7} -->
-{
+ {
     shader = "csgo_complex.vfx"
     F_SELF_ILLUM = 1
     F_PAINT_VERTEX_COLORS = 1
-    F_TRANSLUCENT = 1
-    F_BLEND_MODE = 1
+    F_DISABLE_Z_PREPASS = 1
+    F_DISABLE_Z_WRITE = 1
     g_vColorTint = [1, 1, 1, 1]
     g_tColor = resource:"materials/default/default_mask_tga_fde710a5.vtex"
     g_tNormal = resource:"materials/default/default_normal_tga_b3f4ec4c.vtex"
@@ -113,10 +124,8 @@ const GLOW_VISIBLE: &str = r#"<!-- kv3 encoding:text:version{e21c7f3c-8a33-41c5-
 const GLOW_HIDDEN: &str = r#"<!-- kv3 encoding:text:version{e21c7f3c-8a33-41c5-9977-a76d3a32aa0d} format:generic:version{7412167c-06e9-4698-aff2-e63eb59037e7} -->
 {
     shader = "csgo_complex.vfx"
-    F_SELF_ILLUM = 1
     F_PAINT_VERTEX_COLORS = 1
-    F_TRANSLUCENT = 1
-    F_BLEND_MODE = 1
+    F_RENDER_BACKFACES = 1
     F_IGNOREZ = 1
     F_DISABLE_Z_PREPASS = 1
     F_DISABLE_Z_WRITE = 1
@@ -133,11 +142,12 @@ const GLOW_HIDDEN: &str = r#"<!-- kv3 encoding:text:version{e21c7f3c-8a33-41c5-9
 }"#;
 
 const TEXTURE_VISIBLE: &str = r#"<!-- kv3 encoding:text:version{e21c7f3c-8a33-41c5-9977-a76d3a32aa0d} format:generic:version{7412167c-06e9-4698-aff2-e63eb59037e7} -->
-{
+ {
     shader = "csgo_complex.vfx"
     F_PAINT_VERTEX_COLORS = 1
-    F_TRANSLUCENT = 1
     F_SPECULAR = 1
+    F_DISABLE_Z_PREPASS = 1
+    F_DISABLE_Z_WRITE = 1
     g_vColorTint = [1, 1, 1, 1]
     g_flMetalness = 0.0
     g_flRoughness = 0.55
@@ -150,7 +160,7 @@ const TEXTURE_HIDDEN: &str = r#"<!-- kv3 encoding:text:version{e21c7f3c-8a33-41c
 {
     shader = "csgo_complex.vfx"
     F_PAINT_VERTEX_COLORS = 1
-    F_TRANSLUCENT = 1
+    F_RENDER_BACKFACES = 1
     F_SPECULAR = 1
     F_IGNOREZ = 1
     F_DISABLE_Z_PREPASS = 1
@@ -172,8 +182,9 @@ const OTHERMODELS_VISIBLE: &str = r#"<!-- kv3 encoding:text:version{e21c7f3c-8a3
     F_WIREFRAME = 1
     F_RENDER_BACKFACES = 1
     F_NO_CULLING = 1
+    F_DISABLE_Z_WRITE = 1
     g_DepthBiasAmount = 0.0
-    g_LineThickness = 0.5
+    g_LineThickness = 0.2
     g_OverrideColorFactor = 1.0
     g_vOverrideColor = [0.9, 0.96, 1.0, 1.0]
 }"#;
@@ -206,6 +217,8 @@ type DrawArray = unsafe extern "C" fn(
     *mut c_void,
     *mut c_void,
 );
+type GeneratePrimitives =
+    unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, *mut c_void) -> bool;
 type CreateInterface = unsafe extern "C" fn(*const c_char, *mut i32) -> *mut c_void;
 type LoadKv3 = unsafe extern "C" fn(
     *mut c_void,
@@ -274,6 +287,9 @@ struct Backup {
 static STATE: OnceLock<State> = OnceLock::new();
 static ORIGINAL_DRAW: AtomicUsize = AtomicUsize::new(0);
 static ORIGINAL_ANIMATABLE: AtomicUsize = AtomicUsize::new(0);
+static ORIGINAL_GENERATE: AtomicUsize = AtomicUsize::new(0);
+static GENERATE_ACTIVE: AtomicBool = AtomicBool::new(false);
+static GENERATE_HOOK_CALLED: AtomicBool = AtomicBool::new(false);
 static INSTALLED: AtomicBool = AtomicBool::new(false);
 static INSTALL_LOCK: Mutex<()> = Mutex::new(());
 /// `(vtable entry, original function)` for every slot `install` patched.
@@ -286,6 +302,7 @@ static ANIMATABLE_MATCH_LOGGED: AtomicBool = AtomicBool::new(false);
 static NO_MATCH_LOGGED: AtomicBool = AtomicBool::new(false);
 static WIREFRAME_LOGGED: AtomicBool = AtomicBool::new(false);
 static HOOK_WITH_TARGETS: AtomicUsize = AtomicUsize::new(0);
+static PARTS_LOGGED: AtomicBool = AtomicBool::new(false);
 static SCENE_MATCH_LOGGED: AtomicBool = AtomicBool::new(false);
 static SCENE_PVS_LOGGED: AtomicBool = AtomicBool::new(false);
 static GLOBAL_PVS_LOGGED: AtomicBool = AtomicBool::new(false);
@@ -293,6 +310,32 @@ static PVS_MANAGER: AtomicUsize = AtomicUsize::new(0);
 static SCENE_OFFSETS_LOGGED: AtomicBool = AtomicBool::new(false);
 static OWNER_SLOTS_LOGGED: AtomicBool = AtomicBool::new(false);
 static ANIMATABLE_OWNER_SLOTS_LOGGED: AtomicBool = AtomicBool::new(false);
+
+/// Dumps the first slots of every hooked vtable so the depth-only prepass slot
+/// can be identified from the logged module offsets.
+fn log_vtable_slots(module: &platform::Module, entries: &[(usize, usize, bool)]) {
+    let word = std::mem::size_of::<usize>();
+    for (entry, slot, animatable) in entries {
+        let Some(vtable) = entry.checked_sub(slot * word) else {
+            continue;
+        };
+        for index in 0..12usize {
+            let Some(address) = vtable.checked_add(index * word) else {
+                continue;
+            };
+            let function = unsafe { platform::read::<usize>(address) }.unwrap_or(0);
+            logging::info(format!(
+                "chams: vtable {} slot {index} func={function:#x} off={:#x}",
+                if *animatable {
+                    "animatable"
+                } else {
+                    "aggregate"
+                },
+                function.wrapping_sub(module.base()),
+            ));
+        }
+    }
+}
 
 pub fn install() -> bool {
     if INSTALLED.load(Ordering::Acquire) {
@@ -333,6 +376,7 @@ pub fn install() -> bool {
         logging::warn("chams: DrawArray vtable entry not found");
         return false;
     }
+    log_vtable_slots(&scenesystem, &entries);
     let Some(factory) = material_factory() else {
         logging::warn("chams: could not resolve material system");
         return false;
@@ -378,6 +422,29 @@ pub fn install() -> bool {
                 "chams: patched {} vtable entry {entry:#x} (slot {slot}) func={original:#x}",
                 if animatable { "animatable" } else { "draw" }
             ));
+        }
+    }
+    let word = std::mem::size_of::<usize>();
+    if let Some(entry) = animatable_entry {
+        let generate_entry = entry
+            .checked_sub(ANIMATABLE_RENDER_SLOT * word)
+            .and_then(|base| base.checked_add(GENERATE_PRIMITIVES_SLOT * word));
+        if let Some(generate_entry) = generate_entry {
+            if let Some(original) = unsafe { platform::read::<usize>(generate_entry) } {
+                if original != 0
+                    && patch_vtable_entry(generate_entry, generate_hook as *const () as usize)
+                {
+                    ORIGINAL_GENERATE.store(original, Ordering::Release);
+                    PATCHED
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .push((generate_entry, original));
+                    patched += 1;
+                    logging::info(format!(
+                        "chams: patched generate primitives entry {generate_entry:#x} (slot {GENERATE_PRIMITIVES_SLOT}) func={original:#x}"
+                    ));
+                }
+            }
         }
     }
     if patched == 0 {
@@ -996,8 +1063,7 @@ fn symbol(module: &platform::Module, name: &std::ffi::CStr) -> Option<usize> {
 }
 
 fn create_pair(factory: &MaterialFactory, style: ChamsStyle) -> Option<MaterialPair> {
-    let visible_name = format!("materials/ebolb/chams_{}_visible.vmat", style.as_str());
-    let hidden_name = format!("materials/ebolb/chams_{}_hidden.vmat", style.as_str());
+    let base = format!("chams_{}", style.as_str());
     let (visible_text, hidden_text) = match style {
         ChamsStyle::Flat => (FLAT_VISIBLE, FLAT_HIDDEN),
         ChamsStyle::Metallic => (METALLIC_VISIBLE, METALLIC_HIDDEN),
@@ -1005,8 +1071,33 @@ fn create_pair(factory: &MaterialFactory, style: ChamsStyle) -> Option<MaterialP
         ChamsStyle::Texture => (TEXTURE_VISIBLE, TEXTURE_HIDDEN),
         ChamsStyle::OtherModels => (OTHERMODELS_VISIBLE, OTHERMODELS_HIDDEN),
     };
-    let visible = create_material(factory, &visible_name, visible_text)?;
+    create_text_pair(factory, &base, visible_text, hidden_text)
+}
+
+fn create_text_pair(
+    factory: &MaterialFactory,
+    base: &str,
+    visible_text: &str,
+    hidden_text: &str,
+) -> Option<MaterialPair> {
+    let hidden_name = format!("materials/ebolb/{base}_hidden.vmat");
     let hidden = create_material(factory, &hidden_name, hidden_text)?;
+    let visible_name = format!("materials/ebolb/{base}_visible.vmat");
+    let mut visible = create_material(factory, &visible_name, visible_text)?;
+    let mut attempt = 0;
+    while visible <= hidden && attempt < MATERIAL_ORDER_ATTEMPTS {
+        attempt += 1;
+        let name = format!("materials/ebolb/{base}_visible{attempt}.vmat");
+        let Some(candidate) = create_material(factory, &name, visible_text) else {
+            break;
+        };
+        visible = candidate;
+    }
+    if visible <= hidden {
+        logging::warn(format!(
+            "chams: {base} visible material {visible:#x} sorts before hidden {hidden:#x}"
+        ));
+    }
     Some(MaterialPair { visible, hidden })
 }
 
@@ -1071,9 +1162,9 @@ fn create_material(factory: &MaterialFactory, name: &str, text: &str) -> Option<
 fn wireframe_text(rgb: [u8; 3], hidden: bool) -> String {
     let [r, g, b] = rgb.map(|channel| channel as f32 / 255.0);
     let depth = if hidden {
-        "    F_IGNOREZ = 1\n    F_NO_ZTEST = 1\n    F_DISABLE_Z_BUFFERING = 1\n    F_DISABLE_Z_PREPASS = 1\n    F_DISABLE_Z_WRITE = 1\n"
+        "    F_IGNOREZ = 1\n    F_NO_ZTEST = 1\n    F_DISABLE_Z_BUFFERING = 1\n    F_DISABLE_Z_PREPASS = 1\n    F_DISABLE_Z_WRITE = 1\n    g_DepthBiasAmount = 0.0\n"
     } else {
-        ""
+        "    F_DISABLE_Z_WRITE = 1\n    g_DepthBiasAmount = 0.0\n"
     };
     format!(
         r#"<!-- kv3 encoding:text:version{{e21c7f3c-8a33-41c5-9977-a76d3a32aa0d}} format:generic:version{{7412167c-06e9-4698-aff2-e63eb59037e7}} -->
@@ -1083,8 +1174,7 @@ fn wireframe_text(rgb: [u8; 3], hidden: bool) -> String {
     F_WIREFRAME = 1
     F_RENDER_BACKFACES = 1
     F_NO_CULLING = 1
-{depth}    g_DepthBiasAmount = 0.0
-    g_LineThickness = 0.7
+{depth}    g_LineThickness = 0.7
     g_OverrideColorFactor = 1.0
     g_vOverrideColor = [{r:.4}, {g:.4}, {b:.4}, 1.0]
 }}"#
@@ -1112,26 +1202,23 @@ fn ensure_wireframe_materials(
         .lock()
         .unwrap_or_else(|error| error.into_inner());
     for key in colors {
-        for hidden in [false, true] {
-            if cache.contains_key(&(key, hidden)) {
-                continue;
+        if cache.contains_key(&(key, false)) && cache.contains_key(&(key, true)) {
+            continue;
+        }
+        let base = format!(
+            "chams_othermodels_{:02x}{:02x}{:02x}",
+            key[0], key[1], key[2]
+        );
+        let visible_text = wireframe_text(key, false);
+        let hidden_text = wireframe_text(key, true);
+        match create_text_pair(&state.factory, &base, &visible_text, &hidden_text) {
+            Some(pair) => {
+                cache.insert((key, false), pair.visible);
+                cache.insert((key, true), pair.hidden);
             }
-            let text = wireframe_text(key, hidden);
-            let name = format!(
-                "materials/ebolb/chams_othermodels_{:02x}{:02x}{:02x}_{}.vmat",
-                key[0],
-                key[1],
-                key[2],
-                if hidden { "hidden" } else { "visible" }
-            );
-            match create_material(&state.factory, &name, &text) {
-                Some(material) => {
-                    cache.insert((key, hidden), material);
-                }
-                None => {
-                    if !WIREFRAME_LOGGED.swap(true, Ordering::Relaxed) {
-                        logging::warn(format!("chams: could not create wireframe material {name}"));
-                    }
+            None => {
+                if !WIREFRAME_LOGGED.swap(true, Ordering::Relaxed) {
+                    logging::warn(format!("chams: could not create wireframe material {base}"));
                 }
             }
         }
@@ -1300,22 +1387,46 @@ unsafe fn render_hook(
     }
 
     let pair = state.materials[style_index(targets.style)];
+    if !PARTS_LOGGED.swap(true, Ordering::Relaxed) {
+        let hidden_only = backups
+            .iter()
+            .filter(|backup| backup.visible.is_none() && backup.invisible.is_some())
+            .count();
+        logging::info(format!(
+            "chams: meshes={} hidden_only={hidden_only}",
+            backups.len()
+        ));
+        for backup in backups.iter().take(24) {
+            logging::info(format!(
+                "  mesh={:#x} scene={:#x} mat={:#x} vis={} inv={}",
+                backup.mesh,
+                unsafe { platform::read::<usize>(backup.mesh + MESH_SCENE_ANIMATABLE) }
+                    .unwrap_or(0),
+                backup.material,
+                backup.visible.is_some(),
+                backup.invisible.is_some()
+            ));
+        }
+    }
     if backups.iter().any(|backup| backup.invisible.is_some()) {
         for backup in &backups {
-            if let Some(color) = backup.invisible {
-                let material = material_for(&targets, pair, color, true);
-                let material = if material != 0 {
-                    material
-                } else {
-                    backup.material
-                };
-                unsafe {
-                    platform::write::<usize>(backup.mesh + MESH_MATERIAL, material);
-                    if backup.material2.is_some() {
-                        platform::write::<usize>(backup.mesh + MESH_MATERIAL2, material);
-                    }
-                    platform::write::<[u8; 4]>(backup.mesh + MESH_COLOR, color);
+            let (color, hidden) = match (backup.invisible, backup.visible) {
+                (Some(color), _) => (color, true),
+                (None, Some(color)) => (color, false),
+                (None, None) => continue,
+            };
+            let material = material_for(&targets, pair, color, hidden);
+            let material = if material != 0 {
+                material
+            } else {
+                backup.material
+            };
+            unsafe {
+                platform::write::<usize>(backup.mesh + MESH_MATERIAL, material);
+                if backup.material2.is_some() {
+                    platform::write::<usize>(backup.mesh + MESH_MATERIAL2, material);
                 }
+                platform::write::<[u8; 4]>(backup.mesh + MESH_COLOR, color);
             }
         }
         original(
@@ -1332,9 +1443,14 @@ unsafe fn render_hook(
 
     if backups.iter().any(|backup| backup.visible.is_some()) {
         for backup in &backups {
-            if let Some(color) = backup.visible {
-                let material = material_for(&targets, pair, color, false);
-                if material != 0 {
+            match backup.visible {
+                Some(color) => {
+                    let material = material_for(&targets, pair, color, false);
+                    let material = if material != 0 {
+                        material
+                    } else {
+                        backup.material
+                    };
                     unsafe {
                         platform::write::<usize>(backup.mesh + MESH_MATERIAL, material);
                         if backup.material2.is_some() {
@@ -1342,15 +1458,14 @@ unsafe fn render_hook(
                         }
                         platform::write::<[u8; 4]>(backup.mesh + MESH_COLOR, color);
                     }
-                } else {
-                    unsafe {
-                        platform::write::<usize>(backup.mesh + MESH_MATERIAL, backup.material);
-                        if let Some(material2) = backup.material2 {
-                            platform::write::<usize>(backup.mesh + MESH_MATERIAL2, material2);
-                        }
-                        platform::write::<[u8; 4]>(backup.mesh + MESH_COLOR, color);
-                    }
                 }
+                None => unsafe {
+                    platform::write::<usize>(backup.mesh + MESH_MATERIAL, backup.material);
+                    if let Some(material2) = backup.material2 {
+                        platform::write::<usize>(backup.mesh + MESH_MATERIAL2, material2);
+                    }
+                    platform::write::<u32>(backup.mesh + MESH_COLOR, backup.color);
+                },
             }
         }
         original(
@@ -1423,6 +1538,24 @@ unsafe extern "C" fn animatable_hook(
             mesh_array as usize
         ));
     }
+    if GENERATE_ACTIVE.load(Ordering::Acquire) {
+        let original = ORIGINAL_ANIMATABLE.load(Ordering::Relaxed);
+        if original == 0 {
+            return;
+        }
+        let original: DrawArray = std::mem::transmute(original);
+        original(
+            descriptor,
+            render_context,
+            mesh_array,
+            count,
+            scene_view,
+            scene_layer,
+            draw_context,
+            frame_stats,
+        );
+        return;
+    }
     render_hook(
         ORIGINAL_ANIMATABLE.load(Ordering::Relaxed),
         true,
@@ -1435,6 +1568,136 @@ unsafe extern "C" fn animatable_hook(
         draw_context,
         frame_stats,
     );
+}
+
+/// Rewrites the primitives appended by one `GeneratePrimitives` call.
+unsafe fn rewrite_primitives(
+    output: usize,
+    start: i32,
+    end: i32,
+    max: i32,
+    material: usize,
+    color: [u8; 4],
+    ranges: &[(usize, usize)],
+) {
+    if material == 0 || start < 0 || end <= start || end > max {
+        return;
+    }
+    for index in start..end {
+        let Some(mesh) = output.checked_add(index as usize * MESH_STRIDE) else {
+            continue;
+        };
+        if !platform::contains_readable(ranges, mesh, MESH_STRIDE) {
+            continue;
+        }
+        platform::write::<usize>(mesh + MESH_MATERIAL, material);
+        if let Some(material2) = platform::read::<usize>(mesh + MESH_MATERIAL2) {
+            if material2 != 0 {
+                platform::write::<usize>(mesh + MESH_MATERIAL2, material);
+            }
+        }
+        platform::write::<[u8; 4]>(mesh + MESH_COLOR, color);
+    }
+}
+
+/// Hooks `GeneratePrimitives` (vtable slot 4). The engine appends the object's
+/// primitives to a shared buffer and draws that buffer sorted by material, so
+/// emitting the hidden pass first and the visible pass second keeps every
+/// visible primitive on top of the hidden ones instead of interleaving passes
+/// per body part like `DrawArray` does.
+unsafe extern "C" fn generate_hook(
+    this: *mut c_void,
+    object: *mut c_void,
+    a3: *mut c_void,
+    buffer: *mut c_void,
+) -> bool {
+    let _hook = crate::runtime::HookCall::new();
+    let original: GeneratePrimitives =
+        std::mem::transmute(ORIGINAL_GENERATE.load(Ordering::Relaxed));
+    if original as usize == 0 {
+        return false;
+    }
+    if object.is_null() || buffer.is_null() {
+        return original(this, object, a3, buffer);
+    }
+
+    let ranges = platform::readable_ranges();
+    let buffer_address = buffer as usize;
+    if !platform::contains_readable(&ranges, buffer_address, 0x10) {
+        return original(this, object, a3, buffer);
+    }
+    let Some(output) = (unsafe { platform::read::<usize>(buffer_address) }) else {
+        return original(this, object, a3, buffer);
+    };
+    let Some(max) = (unsafe { platform::read::<i32>(buffer_address + 8) }) else {
+        return original(this, object, a3, buffer);
+    };
+    if output == 0 || max <= 0 {
+        return original(this, object, a3, buffer);
+    }
+
+    let Some(state) = STATE.get() else {
+        return original(this, object, a3, buffer);
+    };
+    let targets = state
+        .targets
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if targets.visible.is_empty() && targets.invisible.is_empty() {
+        return original(this, object, a3, buffer);
+    }
+
+    let object_address = object as usize;
+    let Some((visible, invisible)) =
+        scene_colors(object_address, object_address, &targets, &ranges, true)
+    else {
+        return original(this, object, a3, buffer);
+    };
+    if visible.is_none() && invisible.is_none() {
+        return original(this, object, a3, buffer);
+    }
+
+    GENERATE_ACTIVE.store(true, Ordering::Release);
+    if !GENERATE_HOOK_CALLED.swap(true, Ordering::Relaxed) {
+        logging::info(format!(
+            "chams: generate hook fired object={object_address:#x} out={output:#x} max={max}"
+        ));
+    }
+
+    let pair = state.materials[style_index(targets.style)];
+    let Some(mut start) = (unsafe { platform::read::<i32>(buffer_address + 0xC) }) else {
+        return original(this, object, a3, buffer);
+    };
+    if start < 0 || start >= max {
+        return original(this, object, a3, buffer);
+    }
+
+    let mut handled = false;
+    if let Some(color) = invisible {
+        let before = start;
+        if !original(this, object, a3, buffer) {
+            return handled;
+        }
+        let after = (unsafe { platform::read::<i32>(buffer_address + 0xC) }).unwrap_or(before);
+        let material = material_for(&targets, pair, color, true);
+        unsafe { rewrite_primitives(output, before, after, max, material, color, &ranges) };
+        start = after;
+        handled = true;
+    }
+    if let Some(color) = visible {
+        let before = start;
+        if !original(this, object, a3, buffer) {
+            return handled;
+        }
+        let after = (unsafe { platform::read::<i32>(buffer_address + 0xC) }).unwrap_or(before);
+        let material = material_for(&targets, pair, color, false);
+        unsafe { rewrite_primitives(output, before, after, max, material, color, &ranges) };
+        handled = true;
+    }
+    if !handled {
+        return original(this, object, a3, buffer);
+    }
+    true
 }
 
 fn mesh_colors(
@@ -1451,48 +1714,61 @@ fn mesh_colors(
     if scene == 0 {
         return None;
     }
+    scene_colors(scene, mesh, targets, ranges, animatable)
+}
 
-    if let Some((visible, invisible)) = targets.scenes.get(&scene).copied() {
-        if !SCENE_MATCH_LOGGED.swap(true, Ordering::Relaxed) {
-            logging::info(format!(
-                "chams: matched scene mesh={mesh:#x} scene={scene:#x} visible={} invisible={}",
-                visible.is_some(),
-                invisible.is_some()
-            ));
-        }
-        return Some((visible, invisible));
+fn scene_colors(
+    scene: usize,
+    mesh: usize,
+    targets: &Targets,
+    ranges: &[(usize, usize)],
+    animatable: bool,
+) -> Option<(Option<[u8; 4]>, Option<[u8; 4]>)> {
+    let cached = targets.scenes.get(&scene).copied();
+    let mut colors = cached.unwrap_or((None, None));
+    if cached.is_some() && !SCENE_MATCH_LOGGED.swap(true, Ordering::Relaxed) {
+        logging::info(format!(
+            "chams: matched scene mesh={mesh:#x} scene={scene:#x} visible={} invisible={}",
+            colors.0.is_some(),
+            colors.1.is_some()
+        ));
     }
 
-    let mut slots = [0u32; SCENE_OWNERS.len()];
-    let mut resolved = [None; SCENE_OWNERS.len()];
-    for (slot, offset) in SCENE_OWNERS.iter().copied().enumerate() {
-        let Some(owner_address) = scene.checked_add(offset) else {
-            continue;
-        };
-        if !platform::contains_readable(ranges, owner_address, std::mem::size_of::<u32>()) {
-            continue;
-        }
-        let Some(handle) = (unsafe { platform::read::<u32>(owner_address) }) else {
-            continue;
-        };
-        slots[slot] = handle;
-        resolved[slot] = entity_from_handle(targets, handle, ranges);
-        if let Some((visible, invisible)) = handle_colors(targets, handle) {
-            let logged = if animatable {
-                ANIMATABLE_MATCH_LOGGED.swap(true, Ordering::Relaxed)
-            } else {
-                MATCH_LOGGED.swap(true, Ordering::Relaxed)
+    if colors.0.is_none() || colors.1.is_none() {
+        let mut slots = [0u32; SCENE_OWNERS.len()];
+        let mut resolved = [None; SCENE_OWNERS.len()];
+        for (slot, offset) in SCENE_OWNERS.iter().copied().enumerate() {
+            let Some(owner_address) = scene.checked_add(offset) else {
+                continue;
             };
-            if !logged {
-                logging::info(format!(
-                    "chams: matched handle [{}] mesh={mesh:#x} scene={scene:#x} offset={offset:#x} owner={handle:#x}",
-                    if animatable { "animatable" } else { "draw" }
-                ));
+            if !platform::contains_readable(ranges, owner_address, std::mem::size_of::<u32>()) {
+                continue;
             }
-            return Some((visible, invisible));
-        }
-        if offset == 0xB8 {
-            if let Some((visible, invisible)) = owner_colors(targets, handle, ranges) {
+            let Some(handle) = (unsafe { platform::read::<u32>(owner_address) }) else {
+                continue;
+            };
+            slots[slot] = handle;
+            let entity = entity_from_handle(targets, handle, ranges);
+            resolved[slot] = entity;
+
+            let mut found = false;
+            if let Some(found_colors) = handle_colors(targets, handle) {
+                merge_colors(&mut colors, found_colors);
+                found = true;
+            }
+            if let Some(found_colors) =
+                entity.and_then(|entity| targets.entities.get(&entity).copied())
+            {
+                merge_colors(&mut colors, found_colors);
+                found = true;
+            }
+            if offset == 0xB8 {
+                if let Some(found_colors) = owner_colors(targets, handle, ranges) {
+                    merge_colors(&mut colors, found_colors);
+                    found = true;
+                }
+            }
+            if found {
                 let logged = if animatable {
                     ANIMATABLE_MATCH_LOGGED.swap(true, Ordering::Relaxed)
                 } else {
@@ -1500,29 +1776,48 @@ fn mesh_colors(
                 };
                 if !logged {
                     logging::info(format!(
-                        "chams: matched owner [{}] mesh={mesh:#x} scene={scene:#x} offset={offset:#x} owner={handle:#x}",
-                        if animatable { "animatable" } else { "draw" }
+                        "chams: matched handle [{}] mesh={mesh:#x} scene={scene:#x} offset={offset:#x} owner={handle:#x} visible={} invisible={}",
+                        if animatable { "animatable" } else { "draw" },
+                        colors.0.is_some(),
+                        colors.1.is_some()
                     ));
                 }
-                return Some((visible, invisible));
+            }
+            if colors.0.is_some() && colors.1.is_some() {
+                break;
             }
         }
+        if colors.0.is_none() && colors.1.is_none() {
+            let logged = if animatable {
+                ANIMATABLE_OWNER_SLOTS_LOGGED.swap(true, Ordering::Relaxed)
+            } else {
+                OWNER_SLOTS_LOGGED.swap(true, Ordering::Relaxed)
+            };
+            if !logged {
+                let samples: Vec<usize> = targets.entities.keys().take(4).copied().collect();
+                logging::info(format!(
+                    "chams: owner slots [{}] mesh={mesh:#x} scene={scene:#x} raw={slots:x?} resolved={resolved:x?} targets={samples:x?} entity_system={:#x} entity_list={:#x}",
+                    if animatable { "animatable" } else { "draw" },
+                    targets.entity_system,
+                    targets.entity_list
+                ));
+            }
+            return None;
+        }
     }
-    let logged = if animatable {
-        ANIMATABLE_OWNER_SLOTS_LOGGED.swap(true, Ordering::Relaxed)
-    } else {
-        OWNER_SLOTS_LOGGED.swap(true, Ordering::Relaxed)
-    };
-    if !logged {
-        let samples: Vec<usize> = targets.entities.keys().take(4).copied().collect();
-        logging::info(format!(
-            "chams: owner slots [{}] mesh={mesh:#x} scene={scene:#x} raw={slots:x?} resolved={resolved:x?} targets={samples:x?} entity_system={:#x} entity_list={:#x}",
-            if animatable { "animatable" } else { "draw" },
-            targets.entity_system,
-            targets.entity_list
-        ));
+    Some(colors)
+}
+
+fn merge_colors(
+    colors: &mut (Option<[u8; 4]>, Option<[u8; 4]>),
+    extra: (Option<[u8; 4]>, Option<[u8; 4]>),
+) {
+    if colors.0.is_none() {
+        colors.0 = extra.0;
     }
-    None
+    if colors.1.is_none() {
+        colors.1 = extra.1;
+    }
 }
 
 fn handle_colors(targets: &Targets, handle: u32) -> Option<(Option<[u8; 4]>, Option<[u8; 4]>)> {
