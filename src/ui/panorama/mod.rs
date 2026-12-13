@@ -13,6 +13,7 @@ pub use patterns::PanoramaOffsets;
 
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::mem::{size_of, transmute};
+use std::time::{Duration, Instant};
 
 use crate::config::Config;
 use crate::core::logging;
@@ -37,6 +38,10 @@ const HUD_DIAG_ATTRIBUTE: &CStr = c"vk_hud_diag";
 const KILLFEED_KILLER_CLASS: &CStr = c"DeathNotice_Killer";
 const KILLFEED_SPAWN_TIME: &CStr = c"SpawnTime";
 const FRAME_FLAG_HAS_OWN_LAYOUT_FILE: u8 = 0x40;
+/// The HUD is a DOM/JS layer; rewriting it every rendered frame makes Panorama
+/// relayout and repaint at 300+ Hz. 30 Hz is indistinguishable in game and
+/// takes the UI cost off the render thread's critical path.
+const HUD_UPDATE_INTERVAL: Duration = Duration::from_millis(33);
 
 /// Deletes every panel this cheat created. Runs against both the HUD and the
 /// main-menu context so it works no matter which one is alive.
@@ -66,6 +71,7 @@ pub struct Panorama {
     available_logged: bool,
     hud_warned: bool,
     hud_was_ready: bool,
+    next_update: Option<Instant>,
 }
 
 impl Panorama {
@@ -81,11 +87,18 @@ impl Panorama {
             available_logged: false,
             hud_warned: false,
             hud_was_ready: false,
+            next_update: None,
         }
     }
 
     /// Updates the Panorama HUD from the latest frame.
-    pub fn update(&mut self, config: &Config, frame: &Frame, in_game: bool, debug_text: &str) {
+    pub fn update(&mut self, config: &Config, frame: &Frame, in_game: bool) {
+        let now = Instant::now();
+        if self.next_update.is_some_and(|next| now < next) {
+            return;
+        }
+        self.next_update = Some(now + HUD_UPDATE_INTERVAL);
+
         let Some(engine) = self.engine() else {
             return;
         };
@@ -137,7 +150,6 @@ impl Panorama {
             in_game,
             config.screen_width,
             config.screen_height,
-            debug_text,
             config.debug_enabled,
             native_bombs,
         );

@@ -18,21 +18,21 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::config::{AimKeyMode, ConfigStore};
+use crate::config::{AimHotkey, AimKeyMode, Config, ConfigStore};
 use crate::core::build;
 use crate::core::logging;
 use crate::core::paths;
 use crate::core::pattern::MemSegment;
 use crate::core::platform::{self, Module};
+use crate::core::profile;
 use crate::core::render_hook;
 use crate::cs2::{Diagnostics, Offsets};
 use crate::features::combat::aimbot::AimbotState;
 use crate::features::combat::rcs::RcsState;
 use crate::features::combat::triggerbot::TriggerbotState;
-use crate::features::{default_features, Feature, Frame};
+use crate::features::{default_features, DebugCombatRow, DebugView, Feature, Frame};
 use crate::game::control::create_move as control_create_move;
-use crate::game::Game;
-use crate::game::NightModeState;
+use crate::game::{Game, NightModeState, Snapshot};
 use crate::ui::panorama::{Panorama, PanoramaOffsets};
 use crate::ui::{self, UiStatus};
 
@@ -151,6 +151,7 @@ impl Shared {
             }
             return;
         }
+        let tick_start = Instant::now();
         // Resolve a profile switch before applying the menu's edited copy, so a
         // click and an edit in the same frame land in the newly selected file.
         if let Some(action) = ui::take_config_action() {
@@ -180,7 +181,9 @@ impl Shared {
         // The egui menu owns Insert now. Sample it before the features run so
         // opening the menu stops combat in the same tick, and keep the pointer
         // grab in sync even before the render hook is installed.
+        let input_start = Instant::now();
         crate::ui::egui::maintain_input();
+        profile::record("runtime", "input.menu", input_start.elapsed());
         let ui_open = crate::ui::egui::menu_open();
 
         // Collision geometry: prefer the live physics world (real collision,
@@ -210,6 +213,11 @@ impl Shared {
                         self.loaded_mesh_path.clear();
                         self.mesh_retry_at = now;
                     }
+                    // Lighting entities belong to the previous map; clear the
+                    // cached addresses so the next night-mode apply scans the
+                    // new map instead of writing into reused memory.
+                    self.night_mode.invalidate();
+                    crate::game::clear_grenade_class_cache();
                     // Server convars are registered when the map loads, which
                     // can be later than the first startup attempt.
                     crate::cs2::cvar::retry_grenade_camera();
@@ -283,7 +291,9 @@ impl Shared {
 
         self.frame.clear();
         for feature in &mut self.features {
+            let feature_start = Instant::now();
             feature.update(&settings, &snapshot, &mut self.frame);
+            profile::record(feature.name(), "update", feature_start.elapsed());
         }
 
         // The world dumper is a diagnostic, not a feature: on the rising edge of
@@ -359,6 +369,7 @@ impl Shared {
         // The polling tick must not touch aimbot/RCS state: calling them there
         // (or resetting) wipes the smoothing/target between game-thread ticks and
         // makes the aimbot flicker. Only the game thread may drive them.
+        let aim_start = Instant::now();
         let aim_wrote = if !game_thread {
             false
         } else if !settings.aimbot_enabled {
@@ -370,6 +381,7 @@ impl Shared {
             self.aimbot.reset();
             false
         };
+        profile::record("combat.aimbot", "update", aim_start.elapsed());
         if game_thread {
             self.last_aim_wrote = aim_wrote;
         }
@@ -378,6 +390,7 @@ impl Shared {
         // sense on the game thread. The polling tick must not reset them (it
         // would wipe the RCS smoothing history) and must not clear the fire
         // flag between game ticks.
+        let rcs_start = Instant::now();
         let rcs_wrote = if !game_thread {
             crate::game::control::angles::clear_command_angles();
             false
@@ -388,17 +401,25 @@ impl Shared {
             crate::game::control::angles::clear_command_angles();
             false
         };
+        profile::record("combat.rcs", "update", rcs_start.elapsed());
         // Poll triggerbot target visibility on every tick, including the
         // polling tick, so the delay is measured from when the enemy became
         // visible and the check is sampled at the full polling rate.
         let trigger = &settings.triggerbot;
+        let trigger_visibility_start = Instant::now();
         if trigger.enabled && !ui_open {
             unsafe { game.triggerbot_visibility(trigger, &snapshot, &mut self.triggerbot) };
         } else {
             self.triggerbot.clear_visibility();
             self.triggerbot.reset_shot();
         }
+        profile::record(
+            "combat.triggerbot",
+            "visibility",
+            trigger_visibility_start.elapsed(),
+        );
 
+        let mut trigger_active = false;
         if game_thread {
             self.last_rcs_wrote = rcs_wrote;
 
@@ -419,7 +440,7 @@ impl Shared {
                     })
                     .unwrap_or(true)
             };
-            let trigger_active = if !trigger.enabled || ui_open {
+            trigger_active = if !trigger.enabled || ui_open {
                 false
             } else if trigger.hotkey.is_none() {
                 true
@@ -439,6 +460,7 @@ impl Shared {
                 self.triggerbot_hotkey_active = false;
             }
 
+            let trigger_start = Instant::now();
             let fire = if trigger_active {
                 unsafe { game.triggerbot(trigger, &snapshot, &mut self.triggerbot) }
             } else {
@@ -447,6 +469,7 @@ impl Shared {
                 self.triggerbot.reset_shot();
                 false
             };
+            profile::record("combat.triggerbot", "update", trigger_start.elapsed());
             control_create_move::set_fire(fire);
         } else {
             // Polling tick must not clear the fire flag between game ticks.
@@ -454,19 +477,9 @@ impl Shared {
 
         // The feature only publishes the flag; the CreateMove hook injects the
         // alternating `IN_JUMP` taps itself.
+        let bhop_start = Instant::now();
         crate::features::misc::auto_bhop::tick(settings.auto_bhop_enabled, ui_open);
-
-        // Use cached wrote flags for HUD so polling ticks don't flicker.
-        let hud_aim_wrote = if game_thread {
-            aim_wrote
-        } else {
-            self.last_aim_wrote
-        };
-        let hud_rcs_wrote = if game_thread {
-            rcs_wrote
-        } else {
-            self.last_rcs_wrote
-        };
+        profile::record("misc.auto_bhop", "tick", bhop_start.elapsed());
 
         let collect = |pass: crate::features::ChamsPass| {
             let mut colors: Vec<(usize, [u8; 4])> = Vec::new();
@@ -490,6 +503,7 @@ impl Shared {
         };
         let invisible = collect(crate::features::ChamsPass::Invisible);
         let visible = collect(crate::features::ChamsPass::Visible);
+        let chams_start = Instant::now();
         crate::game::chams_hook::update_targets(
             &visible,
             &invisible,
@@ -497,6 +511,7 @@ impl Shared {
             game.offsets,
             game_thread,
         );
+        profile::record("chams", "update_targets", chams_start.elapsed());
 
         unsafe {
             // Night mode writes entity fields and periodically scans the entity
@@ -504,49 +519,23 @@ impl Shared {
             // so doing that there stalls the game thread's `try_lock`; keep it
             // on the render hook.
             if game_thread {
+                let night_start = Instant::now();
                 game.apply_night_mode(self.frame.night_mode.as_ref(), &mut self.night_mode);
+                profile::record("world.night_mode", "apply", night_start.elapsed());
             }
         }
 
-        // Publish a small debug HUD for diagnosing aimbot/RCS.
-        let local_pos = snapshot
-            .players
-            .iter()
-            .find(|p| p.is_local)
-            .and_then(|p| p.position)
-            .map(|p| format!("{:.0},{:.0},{:.0}", p.x, p.y, p.z))
-            .unwrap_or_else(|| "n/a".to_string());
-        let enemies = snapshot
-            .players
-            .iter()
-            .filter(|p| {
-                !p.is_local && (snapshot.is_ffa || p.team != snapshot.local_team.unwrap_or(0))
-            })
-            .count();
-        let weapon_idx = snapshot
-            .local_pawn
-            .and_then(|pawn| unsafe { game.weapon_item_index(pawn, self.offsets.aim.as_ref()?) })
-            .map(|i| i.to_string())
-            .unwrap_or_else(|| "none".to_string());
-        let aim_target = self
-            .aimbot
-            .target
-            .map(|e| format!("{:#x}", e))
-            .unwrap_or_else(|| "none".to_string());
-        let debug_text = format!(
-            "pos: {}\ntick: {}\nweapon: {}\nenemies: {}\naimbot: {} (wrote: {}) target: {}\nrcs: wrote: {}",
-            local_pos,
-            self.ticks,
-            weapon_idx,
-            enemies,
-            if aim_active { "ON" } else { "OFF" },
-            hud_aim_wrote,
-            aim_target,
-            hud_rcs_wrote,
-        );
+        if settings.debug_enabled {
+            let debug =
+                self.debug_view(&settings, &snapshot, aim_active, trigger_active, ui_open);
+            self.frame.debug = Some(debug);
+        }
+
         if game_thread {
             if let Some(panorama) = self.panorama.as_mut() {
-                panorama.update(&settings, &self.frame, snapshot.in_game, &debug_text);
+                let panorama_start = Instant::now();
+                panorama.update(&settings, &self.frame, snapshot.in_game);
+                profile::record("ui.panorama", "update", panorama_start.elapsed());
             }
         }
 
@@ -581,16 +570,167 @@ impl Shared {
             ticks: self.ticks,
         };
         let active_config = self.config.active_name();
+        let egui_start = Instant::now();
         crate::ui::egui::publish_frame(
             &settings,
             &self.frame,
             snapshot.in_game,
-            &debug_text,
             status.clone(),
             self.config.names(),
             active_config.as_deref(),
         );
+        profile::record("ui.egui", "publish_frame", egui_start.elapsed());
         ui::publish_status(status);
+        profile::record("runtime", "tick.total", tick_start.elapsed());
+        profile::end_tick();
+    }
+
+    fn debug_view(
+        &self,
+        settings: &Config,
+        snapshot: &Snapshot,
+        aim_active: bool,
+        trigger_active: bool,
+        ui_open: bool,
+    ) -> DebugView {
+        let weapon = snapshot
+            .local_weapon_id
+            .map(|id| {
+                crate::game::weapon_name(id)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("Item #{id}"))
+            })
+            .unwrap_or_else(|| "--".to_owned());
+        let speed = snapshot
+            .local_velocity
+            .filter(|velocity| velocity.is_finite())
+            .map(|velocity| velocity.length())
+            .filter(|speed| speed.is_finite());
+        let enemies = snapshot
+            .players
+            .iter()
+            .filter(|player| {
+                !player.is_local
+                    && (snapshot.is_ffa || player.team != snapshot.local_team.unwrap_or(0))
+            })
+            .count();
+
+        let mut enabled = Vec::new();
+        if settings.aimbot_enabled {
+            enabled.push("aim");
+        }
+        if settings.triggerbot.enabled {
+            enabled.push("trigger");
+        }
+        if settings.rcs.enabled {
+            enabled.push("rcs");
+        }
+        if settings.esp_enabled {
+            enabled.push("esp");
+        }
+        if settings.chams.enabled {
+            enabled.push("chams");
+        }
+        if settings.night_mode.enabled {
+            enabled.push("night");
+        }
+        if settings.auto_bhop_enabled {
+            enabled.push("bhop");
+        }
+        if settings.grenade_predict_enabled {
+            enabled.push("nades");
+        }
+        if settings.bomb_timer_enabled {
+            enabled.push("bomb");
+        }
+        if settings.bomb_plant_alert_enabled {
+            enabled.push("plant");
+        }
+        if settings.spectator_list_enabled {
+            enabled.push("spec");
+        }
+        if settings.killfeed_preserver_enabled {
+            enabled.push("killfeed");
+        }
+        if settings.game_info_enabled {
+            enabled.push("info");
+        }
+        if settings.debug_enabled {
+            enabled.push("debug");
+        }
+        let enabled = if enabled.is_empty() {
+            "none".to_owned()
+        } else {
+            enabled.join(" · ")
+        };
+
+        let aim_state = if !settings.aimbot_enabled {
+            "OFF"
+        } else if aim_active {
+            "ACTIVE"
+        } else {
+            "IDLE"
+        };
+        let trigger_state = if !settings.triggerbot.enabled {
+            "OFF"
+        } else if trigger_active {
+            "ACTIVE"
+        } else {
+            "IDLE"
+        };
+        let rcs_state = if settings.rcs.enabled && !ui_open {
+            "ACTIVE"
+        } else {
+            "OFF"
+        };
+
+        let mut hot = profile::top(5);
+        let draw_millis = crate::ui::egui::last_draw_millis();
+        if draw_millis.is_finite() && draw_millis > 0.001 {
+            hot.push(crate::core::profile::ProfileRow {
+                module: "ui.egui".to_owned(),
+                function: "draw".to_owned(),
+                millis: draw_millis,
+            });
+            hot.sort_by(|a, b| {
+                b.millis
+                    .partial_cmp(&a.millis)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            hot.truncate(5);
+        }
+
+        DebugView {
+            weapon,
+            speed,
+            players: snapshot.players.len(),
+            enemies,
+            enabled,
+            combat: vec![
+                DebugCombatRow {
+                    name: "AIMBOT".to_owned(),
+                    bind: combat_bind(settings.aimbot.hotkey, settings.aimbot.mode),
+                    state: aim_state.to_owned(),
+                    target: target_label(snapshot, self.aimbot.target),
+                    active: aim_state == "ACTIVE",
+                },
+                DebugCombatRow {
+                    name: "TRIGGER".to_owned(),
+                    bind: combat_bind(settings.triggerbot.hotkey, settings.triggerbot.mode),
+                    state: trigger_state.to_owned(),
+                    target: target_label(snapshot, self.triggerbot.target()),
+                    active: trigger_state == "ACTIVE",
+                },
+                DebugCombatRow {
+                    name: "RCS".to_owned(),
+                    bind: "always".to_owned(),
+                    state: rcs_state.to_owned(),
+                    target: "self".to_owned(),
+                    active: rcs_state == "ACTIVE",
+                },
+            ],
+            hot,
+        }
     }
 
     /// Panic path: undo every game-side change, remove the renderer hooks and
@@ -1013,7 +1153,9 @@ fn spawn_swapchain_watchdog() {
 /// timer; the polling fallback still uses [`build::TICK_HZ`].
 pub fn on_game_frame() {
     let _hook = HookCall::new();
+    let input_start = Instant::now();
     crate::ui::input::refresh_window_state();
+    profile::record("runtime", "input.window", input_start.elapsed());
     let Ok(mut guard) = SHARED.try_lock() else {
         return;
     };
@@ -1548,5 +1690,31 @@ fn run() {
             shutdown("runtime stopped");
             return;
         }
+    }
+}
+
+fn combat_bind(hotkey: AimHotkey, mode: AimKeyMode) -> String {
+    if hotkey.is_none() {
+        "always".to_owned()
+    } else {
+        format!("{} {}", hotkey.label(), mode.as_str())
+    }
+}
+
+fn target_label(snapshot: &crate::game::Snapshot, target: Option<usize>) -> String {
+    let Some(entity) = target else {
+        return "--".to_owned();
+    };
+    if let Some(player) = snapshot.players.iter().find(|player| player.entity == entity) {
+        let relation = if player.is_local {
+            "self"
+        } else if player.is_enemy.unwrap_or(false) {
+            "enemy"
+        } else {
+            "team"
+        };
+        format!("#{} {} {}hp", player.entity_index, relation, player.health)
+    } else {
+        format!("{entity:#x}")
     }
 }

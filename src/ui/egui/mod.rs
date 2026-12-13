@@ -14,8 +14,9 @@ mod weapons;
 
 use crate::ui::input::x11 as input;
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
+use std::time::Instant;
 
 use tracing::field::{Field, Visit};
 use tracing::span::{Attributes, Id, Record};
@@ -31,7 +32,6 @@ struct State {
     frame: Frame,
     status: UiStatus,
     in_game: bool,
-    debug_text: String,
     menu_open: bool,
     menu_anim: f32,
     menu_pos: Option<egui::Pos2>,
@@ -47,7 +47,6 @@ impl State {
             frame: Frame::default(),
             status: UiStatus::default(),
             in_game: false,
-            debug_text: String::new(),
             menu_open: false,
             menu_anim: 0.0,
             menu_pos: None,
@@ -59,6 +58,30 @@ impl State {
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
+
+/// Whether the overlay has anything to render. When it does not, hiding it
+/// skips egui's per-frame UI pass and keeps the swapchain present path short.
+fn needed(state: &State) -> bool {
+    state.menu_open
+        || state.menu_anim > 0.0
+        || state.config.esp_enabled
+        || state.config.grenade_predict_enabled
+}
+/// CPU time of the last overlay draw, published for the debug HUD.
+static DRAW_NANOS: AtomicU64 = AtomicU64::new(0);
+
+/// Last overlay draw duration in milliseconds (0 before the first draw).
+pub fn last_draw_millis() -> f32 {
+    DRAW_NANOS.load(Ordering::Relaxed) as f32 / 1_000_000.0
+}
+
+struct DrawTimer(Instant);
+
+impl Drop for DrawTimer {
+    fn drop(&mut self) {
+        DRAW_NANOS.store(self.0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+}
 
 /// Installs the overlay hooks. Call once from the runtime thread.
 pub fn start() {
@@ -151,7 +174,6 @@ pub fn publish_frame(
     config: &Config,
     frame: &Frame,
     in_game: bool,
-    debug_text: &str,
     status: UiStatus,
     configs: &[String],
     active_config: Option<&str>,
@@ -168,10 +190,12 @@ pub fn publish_frame(
     hao_egui_overlay::set_scale(config.ui_scale);
     state.frame = frame.clone();
     state.in_game = in_game;
-    state.debug_text = debug_text.to_owned();
     state.status = status;
     state.configs = configs.to_vec();
     state.active_config = active_config.unwrap_or("in memory").to_owned();
+    let visible = needed(state);
+    drop(guard);
+    hao_egui_overlay::set_visible(visible);
 }
 
 /// Whether the menu is currently open. The runtime gates combat features on
@@ -193,6 +217,9 @@ pub fn toggle_menu() {
     state.menu_open = !state.menu_open;
     let open = state.menu_open;
     drop(guard);
+    if open {
+        hao_egui_overlay::set_visible(true);
+    }
     input::maintain(open);
 }
 
@@ -236,10 +263,14 @@ pub fn maintain_input() {
         state.insert_down = down;
         state.menu_open
     };
+    if open {
+        hao_egui_overlay::set_visible(true);
+    }
     input::maintain(open);
 }
 
 fn draw(ctx: &egui::Context) {
+    let _timer = DrawTimer(Instant::now());
     static DREW: AtomicBool = AtomicBool::new(false);
     if !DREW.swap(true, Ordering::Relaxed) {
         logging::info(format!(
@@ -305,6 +336,13 @@ fn draw(ctx: &egui::Context) {
             }
         }
     }
+
+    let visible = STATE
+        .lock()
+        .ok()
+        .and_then(|guard| guard.as_ref().map(needed))
+        .unwrap_or(true);
+    hao_egui_overlay::set_visible(visible);
 
     if let Some(config) = submitted {
         ui::submit_config(&config);

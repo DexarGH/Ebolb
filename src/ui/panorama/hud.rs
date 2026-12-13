@@ -42,7 +42,7 @@ pub const CREATE_SCRIPT: &str = r##"(function(){
   var bombHost = score || host;
   try { hud.SetAttributeString('vk_hud_diag', 'team=' + (team ? 1 : 0) + ' score=' + (score ? 1 : 0) + ' status=' + (bombStatus ? 1 : 0) + ' planted=' + (planted ? 1 : 0)); } catch (e) {}
   var root = find(host, 'VK_HUD_ROOT');
-  if (root && find(root, 'VK_FovCircle') && find(root, 'VK_Spectators') && find(root, 'VK_GameInfo') && find(bombHost, 'VK_BombTimer') && find(bombHost, 'VK_PlantAlert')) {
+  if (root && find(root, 'VK_FovCircle') && find(root, 'VK_Spectators') && find(root, 'VK_GameInfo') && find(root, 'VK_Debug') && find(bombHost, 'VK_BombTimer') && find(bombHost, 'VK_PlantAlert')) {
     hud.SetAttributeString('vk_hud_ready', '1');
     return;
   }
@@ -166,13 +166,6 @@ pub const CREATE_SCRIPT: &str = r##"(function(){
     });
   }
 
-  var debug = $.CreatePanel('Label', root, 'VK_Debug', {
-    hittest: false,
-    text: '',
-    style: 'position:20px 96px 0px; font-size:14px; color:#eeeeeeff; background-color:#0a0a10b0; border-radius:5px; padding:6px 10px; text-shadow:0px 1px 2px 2 #000000ff; white-space:nowrap;'
-  });
-  debug.visible = false;
-
   var fov = $.CreatePanel('Panel', root, 'VK_FovCircle', {
     hittest: false,
     style: 'width:2px; height:2px; position:0px 0px 0px; border:2px solid #ffffffb4; border-radius:1000px;'
@@ -218,6 +211,39 @@ pub const CREATE_SCRIPT: &str = r##"(function(){
   var br = mkBlock('VK_GI_BottomRight', 'right', 'bottom', 0, 20, 0, 0, 'right');
   mkMetric(br, 'VK_GI_MemMetric', 'VK_GI_MemTitle', 'MEM', 'VK_GI_Mem', 0, value + 'font-size:15px;');
 
+  var dbg = $.CreatePanel('Panel', root, 'VK_Debug', {
+    hittest: false,
+    style: 'width:318px; height:fit-children; horizontal-align:center; vertical-align:bottom; margin-bottom:200px; flow-children:down; padding:9px 11px 10px; border-radius:5px; background-color:gradient(linear, 0% 0%, 0% 100%, from(#0000008c), to(#00000014));'
+  });
+  dbg.visible = false;
+  dbg.style.worldBlur = 'gaussian(2, 2, 2)';
+  var dbgTitle = 'width:100%; font-family:Stratum2 Bold TF, "Arial Unicode MS"; font-size:12px; letter-spacing:1.2px; color:#d8e2e8ff; text-shadow:0px 1px 2px 2 #000000ff; padding-bottom:3px; margin-bottom:4px; border-bottom:1px solid #ffffff18;';
+  var dbgHead = 'width:auto; font-family:Stratum2 Bold TF, "Arial Unicode MS"; font-size:9px; letter-spacing:1.2px; color:#8ea0adff; text-shadow:0px 1px 2px 2 #000000ff; white-space:nowrap; vertical-align:center;';
+  var dbgVal = 'width:auto; font-family:Stratum2 Bold TF, "Arial Unicode MS"; font-size:13px; color:#f4f8fbff; text-shadow:0px 1px 2px 2 #000000ff; white-space:nowrap; vertical-align:center;';
+  var dbgSmall = 'width:auto; font-family:Stratum2, notosans, "Arial Unicode MS"; font-size:11px; color:#d8e2e8ff; text-shadow:0px 1px 2px 2 #000000ff; white-space:nowrap; vertical-align:center;';
+  mkLine(dbg, 'VK_DbgTitle', 'DEBUG', dbgTitle);
+  var dbgStats = $.CreatePanel('Panel', dbg, 'VK_DbgStats', { hittest:false, style:'width:100%; height:fit-children; flow-children:right; margin-bottom:1px;' });
+  mkMetric(dbgStats, 'VK_DbgWeaponMetric', 'VK_DbgWeaponTitle', 'WEAPON', 'VK_DbgWeapon', 12, dbgVal);
+  mkMetric(dbgStats, 'VK_DbgSpeedMetric', 'VK_DbgSpeedTitle', 'SPEED', 'VK_DbgSpeed', 0, dbgVal);
+  var dbgCounts = $.CreatePanel('Panel', dbg, 'VK_DbgCounts', { hittest:false, style:'width:100%; height:fit-children; flow-children:right; margin-bottom:3px;' });
+  mkMetric(dbgCounts, 'VK_DbgPlayersMetric', 'VK_DbgPlayersTitle', 'PLAYERS', 'VK_DbgPlayers', 12, dbgVal);
+  mkMetric(dbgCounts, 'VK_DbgEnemiesMetric', 'VK_DbgEnemiesTitle', 'ENEMIES', 'VK_DbgEnemies', 0, dbgVal);
+  mkLine(dbg, 'VK_DbgEnabled', '', dbgSmall + 'width:100%; margin-bottom:4px; text-overflow:ellipsis;');
+  mkLine(dbg, 'VK_DbgCombatTitle', 'COMBAT', dbgHead + 'width:100%; margin-top:2px; margin-bottom:2px;');
+  for (var ci = 0; ci < 3; ci++) {
+    var crow = $.CreatePanel('Panel', dbg, 'VK_DbgCombatRow' + ci, { hittest:false, style:'width:100%; height:fit-children; flow-children:right; margin-bottom:1px;' });
+    crow.visible = false;
+    mkLine(crow, 'VK_DbgCombatName' + ci, '', dbgHead + 'width:62px;');
+    mkLine(crow, 'VK_DbgCombatDetail' + ci, '', dbgSmall + 'width:fill-parent-flow(1.0); text-align:right;');
+  }
+  mkLine(dbg, 'VK_DbgHotTitle', 'TOP 5 MODULES', dbgHead + 'width:100%; margin-top:3px; margin-bottom:2px;');
+  for (var hi = 0; hi < 5; hi++) {
+    var hrow = $.CreatePanel('Panel', dbg, 'VK_DbgHotRow' + hi, { hittest:false, style:'width:100%; height:fit-children; flow-children:right; margin-bottom:1px;' });
+    hrow.visible = false;
+    mkLine(hrow, 'VK_DbgHotName' + hi, '', dbgSmall + 'width:fill-parent-flow(1.0); text-overflow:ellipsis;');
+    mkLine(hrow, 'VK_DbgHotMs' + hi, '', dbgSmall + 'width:52px; text-align:right; color:#8ea0adff;');
+  }
+
   hud.SetAttributeString('vk_hud_ready', '1');
 })();"##;
 
@@ -227,7 +253,6 @@ pub fn update_script(
     in_game: bool,
     _screen_width: u32,
     _screen_height: u32,
-    debug_text: &str,
     debug_enabled: bool,
     hide_bombs: bool,
 ) -> String {
@@ -294,10 +319,77 @@ pub fn update_script(
         script.push_str("plant.visible=false;");
     }
 
-    if debug_enabled && !debug_text.is_empty() {
-        script.push_str("var dbg=find(root,'VK_Debug');if(dbg){dbg.visible=true;dbg.text=");
-        script.push_str(&js_str(debug_text));
-        script.push_str(";}");
+    if let (true, Some(debug)) = (debug_enabled, &frame.debug) {
+        script.push_str("var dbg=find(root,'VK_Debug');if(dbg){dbg.visible=true;");
+        let speed = debug
+            .speed
+            .map(|speed| format!("{speed:.0} u/s"))
+            .unwrap_or_else(|| "--".to_owned());
+        let players = debug.players.to_string();
+        let enemies = debug.enemies.to_string();
+        for (id, text) in [
+            ("VK_DbgWeapon", debug.weapon.as_str()),
+            ("VK_DbgSpeed", speed.as_str()),
+            ("VK_DbgPlayers", players.as_str()),
+            ("VK_DbgEnemies", enemies.as_str()),
+            ("VK_DbgEnabled", debug.enabled.as_str()),
+        ] {
+            script.push_str("var x=find(dbg,'");
+            script.push_str(id);
+            script.push_str("');if(x)x.text=");
+            script.push_str(&js_str(text));
+            script.push(';');
+        }
+        for (index, row) in debug.combat.iter().take(3).enumerate() {
+            let detail = format!("{} · {} · {}", row.bind, row.state, row.target);
+            script.push_str("var r=find(dbg,'VK_DbgCombatRow");
+            script.push_str(&index.to_string());
+            script.push_str("');if(r){r.visible=true;");
+            for (id, text) in [
+                (format!("VK_DbgCombatName{index}"), row.name.clone()),
+                (format!("VK_DbgCombatDetail{index}"), detail),
+            ] {
+                script.push_str("var x=find(r,'");
+                script.push_str(&id);
+                script.push_str("');if(x){x.text=");
+                script.push_str(&js_str(&text));
+                if id.starts_with("VK_DbgCombatDetail") {
+                    script.push_str(";x.style.color=");
+                    script.push_str(&js_str(if row.active { "#7cff9cff" } else { "#d8e2e8ff" }));
+                }
+                script.push_str(";}");
+            }
+            script.push('}');
+        }
+        for index in debug.combat.len().min(3)..3 {
+            script.push_str("var r=find(dbg,'VK_DbgCombatRow");
+            script.push_str(&index.to_string());
+            script.push_str("');if(r)r.visible=false;");
+        }
+        for (index, row) in debug.hot.iter().take(5).enumerate() {
+            let name = format!("{}.{}", row.module, row.function);
+            let millis = format!("{:.2} ms", row.millis);
+            script.push_str("var r=find(dbg,'VK_DbgHotRow");
+            script.push_str(&index.to_string());
+            script.push_str("');if(r){r.visible=true;");
+            for (id, text) in [
+                (format!("VK_DbgHotName{index}"), name),
+                (format!("VK_DbgHotMs{index}"), millis),
+            ] {
+                script.push_str("var x=find(r,'");
+                script.push_str(&id);
+                script.push_str("');if(x)x.text=");
+                script.push_str(&js_str(&text));
+                script.push(';');
+            }
+            script.push('}');
+        }
+        for index in debug.hot.len().min(5)..5 {
+            script.push_str("var r=find(dbg,'VK_DbgHotRow");
+            script.push_str(&index.to_string());
+            script.push_str("');if(r)r.visible=false;");
+        }
+        script.push('}');
     } else {
         script.push_str("var dbg=find(root,'VK_Debug');if(dbg)dbg.visible=false;");
     }
@@ -534,11 +626,15 @@ fn js_str(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::features::{BombTimerView, GameInfoView, PlantAlertView, PlayerBox, SpectatorView};
+    use crate::features::{
+        BombTimerView, DebugCombatRow, DebugView, GameInfoView, PlantAlertView, PlayerBox,
+        SpectatorView,
+    };
+    use crate::core::profile::ProfileRow;
 
     #[test]
     fn empty_frame_hides_everything() {
-        let script = update_script(&Frame::default(), true, 1920, 1080, "", false, false);
+        let script = update_script(&Frame::default(), true, 1920, 1080, false, false);
         assert!(script.contains("root.visible=true"));
         assert!(script.contains("bomb.visible=false"));
         assert!(script.contains("plant.visible=false"));
@@ -548,7 +644,7 @@ mod tests {
 
     #[test]
     fn update_clears_the_ready_flag_when_the_root_is_gone() {
-        let script = update_script(&Frame::default(), true, 1920, 1080, "", false, false);
+        let script = update_script(&Frame::default(), true, 1920, 1080, false, false);
         assert!(script.contains("hud.SetAttributeString('vk_hud_ready','0')"));
     }
 
@@ -587,13 +683,38 @@ mod tests {
                 bombsite: Some(1),
                 can_finish_arming_before_round_end: Some(false),
             }),
+            debug: Some(DebugView {
+                weapon: "AK-47".to_owned(),
+                speed: Some(250.0),
+                players: 10,
+                enemies: 5,
+                enabled: "aim · esp".to_owned(),
+                combat: vec![DebugCombatRow {
+                    name: "AIMBOT".to_owned(),
+                    bind: "Mouse 5 hold".to_owned(),
+                    state: "ACTIVE".to_owned(),
+                    target: "#7 enemy 87hp".to_owned(),
+                    active: true,
+                }],
+                hot: vec![ProfileRow {
+                    module: "game".to_owned(),
+                    function: "snapshot.players".to_owned(),
+                    millis: 1.23,
+                }],
+            }),
             ..Frame::default()
         };
-        let script = update_script(&frame, true, 1920, 1080, "tick: 1", true, false);
+        let script = update_script(&frame, true, 1920, 1080, true, false);
         assert!(script.contains("12.3"));
         assert!(script.contains("4.5"));
         assert!(script.contains("2.1"));
-        assert!(script.contains("tick: 1"));
+        assert!(script.contains("VK_DbgWeapon"));
+        assert!(script.contains("AK-47"));
+        assert!(script.contains("250 u/s"));
+        assert!(script.contains("#7 enemy 87hp"));
+        assert!(script.contains("game.snapshot.players"));
+        assert!(script.contains("1.23 ms"));
+        assert!(script.contains("#7cff9cff"));
         assert!(script.contains("VK_PlantIconB"));
         assert!(script.contains("#4d00007f"));
         assert!(script.contains("#ff0000ff"));
@@ -614,7 +735,7 @@ mod tests {
             ],
             ..Frame::default()
         };
-        let script = update_script(&frame, true, 1920, 1080, "", false, false);
+        let script = update_script(&frame, true, 1920, 1080, false, false);
         assert!(script.contains("VK_SpecRow0"));
         assert!(script.contains("observer"));
         assert!(script.contains("76561198000000000"));
@@ -641,7 +762,7 @@ mod tests {
             }),
             ..Frame::default()
         };
-        let script = update_script(&frame, true, 1920, 1080, "", false, false);
+        let script = update_script(&frame, true, 1920, 1080, false, false);
         assert!(script.contains("VK_GameInfo"));
         assert!(script.contains("27 ms"));
         assert!(script.contains("0.4%"));

@@ -94,8 +94,12 @@ src/bin/ebolb-diag.rs read-only signature report for a PID
    menu and player ESP. ESP projection uses the live SDL window size
    (`ui::input::sdl::screen_size()`), falling back to `esp.screen_width/height`.
 9. `Panorama::update()` runs on the game thread after the features tick and
-   handles only the Panorama HUD. The egui overlay owns INSERT, the settings
-   menu and the player ESP.
+   handles only the Panorama HUD. It rewrites the JS/DOM layer at 30 Hz
+   (`HUD_UPDATE_INTERVAL`), not every rendered frame; rewriting at 300+ Hz
+   made Panorama relayout/repaint on the critical path. The egui overlay owns
+   INSERT, the settings menu and the player ESP, and is hidden
+   (`set_visible(false)`) whenever the menu is closed and neither ESP nor
+   grenade prediction is enabled, so an idle injection skips egui's UI pass.
    The menu is shown/hidden in both hosts at once; each host reports
    `vk_menu_open`/`vk_menu_failed` through panel attributes.
 
@@ -278,6 +282,14 @@ calls `game::chams::update_targets` every tick. That module resolves the entity
 handle (`entity + 0x10` -> identity, `identity + IDENTITY_HANDLE`) and keeps
 two `HashMap<u32, [u8; 4]>` maps keyed by the full `CBaseHandle`.
 
+Global PVS is disabled (`CEnginePVSManager::SetPvsEnabled(false)`) only while
+chams actually has targets, and is re-enabled when the target lists become
+empty. Doing this unconditionally every tick even with chams disabled forced
+the engine to render without PVS culling and cost a large part of the game's
+frame rate. The vtable hooks also take an atomic fast path
+(`TARGETS_ACTIVE`) and call the original immediately when there are no targets,
+so an injected but idle cheat does not pay the per-primitive target lookup.
+
 **What the hook patches.** `game::chams::install` scans `libscenesystem.so`
 for `SCENE_DRAW_ARRAY`, finds the pointer to `DrawArray` in the module image,
 and validates the surrounding Itanium vtable: `offset-to-top == 0`, RTTI
@@ -447,9 +459,13 @@ the tracked entity is still the active one. Writes go through
 `Game::writable` (`platform::writable_ranges`), not just the readable check.
 
 `night_mode.sky` additionally changes the map entities, not the screen:
-`Game::refresh_night_entities` scans the entity list (cached for 2 s) and keeps
+`Game::refresh_night_entities` scans the entity list (cached for 10 s, and
+invalidated immediately when `runtime::Shared` sees a map change) and keeps
 entity handles for `C_EnvSky`, `C_EnvCombinedLightProbeVolume`, the
 `env_global_light` entity, `C_GradientFog` and every dynamic `light_*` class.
+The scan classifies each entity by its shared `class_info` pointer, so the
+schema-name chain and its string allocation run once per class instead of once
+per entity.
 It writes a dim blue sky tint/brightness (with `m_bStartDisabled` cleared), a
 low pale-blue sun/moon angle+colour+low intensity, a cold blue light-probe
 tint (`PROBE_TINT`) at `PROBE_DIM` (0.35) of the baked brightness, a dark blue
@@ -460,14 +476,18 @@ Every `C_EnvCombinedLightProbeVolume` is tracked, not the last one found: a
 modern CS2 map ships dozens (90 on `de_ancient`, one per region), and writing
 a single volume left the rest of the map at full daylight brightness — the
 in-game symptom was "only the sky changes". Probe volumes and lamps are also
-rebuilt through `PostDataUpdate` after the write (throttled to 1 s per
-entity), because their render state is cached the same way the sky's is; the
-write alone only shows up in the readback, never on screen.
+rebuilt through `PostDataUpdate` after the write, because their render state is
+cached the same way the sky's is; the write alone only shows up in the
+readback, never on screen. Both the write and the refresh are spread over
+eight handle buckets and repeat every 1–1.9 s per entity instead of touching
+all 200+ lamps and 100+ probes every rendered frame (that was a measured
+0.5–3 ms per frame).
 `night_mode.lights` controls only the dynamic-light pass. Dimming, not
 disabling: a reference night map keeps all of its lamps on, and a lamp's baked
 glow is part of the lightmap, so switching the entity off never removes it.
-The write is computed from the stored original every frame, so it is
-idempotent and disabling night mode restores the map values exactly.
+The write is computed from the stored original and re-applied on the same
+per-entity schedule, so it stays idempotent and disabling night mode restores
+the map values exactly.
 
 **The probe volume does NOT darken the map.** Valve's lighting docs split the
 two systems: static world geometry is lit by baked **lightmap textures**, while
@@ -869,7 +889,10 @@ list; the runtime refreshes it every 2 s and after a create.
 - Every pointer read out of game data is validated with
   `platform::contains_readable(&platform::readable_ranges(), ...)` before it is
   dereferenced. `readable_ranges()` caches `/proc/self/maps` for one second, so
-  this is cheap enough for the 60 Hz loop. Do not drop these checks: a single
+  this is cheap enough for the 60 Hz loop. `platform::find_module()` caches
+  `/proc/self/maps` lookups too (1 s for hits, 250 ms for misses); calling it
+  uncached from `is_ffa` on every snapshot cost about 2.5 ms per tick. Do not
+  drop these checks: a single
   bad identity pointer raised SIGSEGV in the game, which then wrote a multi-GB
   core dump for minutes and looked like a dead freeze.
 - `CEntityIdentity` layout is confirmed from the game's own handle resolver:

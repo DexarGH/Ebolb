@@ -139,6 +139,12 @@ impl TriggerbotState {
         self.after_shot = AfterShotGate::Ready;
     }
 
+    /// Entity currently under the crosshair, or the last one whose visibility
+    /// is being tracked. Used by the debug HUD.
+    pub fn target(&self) -> Option<usize> {
+        self.target.or(self.visible_target)
+    }
+
     /// Clears the firing state but keeps the visibility tracking, so the delay
     /// still reflects how long the enemy has been visible after the crosshair
     /// briefly leaves them.

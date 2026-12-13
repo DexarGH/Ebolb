@@ -297,6 +297,8 @@ static PATCHED: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
 static DRAW_HOOK_CALLED: AtomicBool = AtomicBool::new(false);
 static ANIMATABLE_HOOK_CALLED: AtomicBool = AtomicBool::new(false);
 static TARGETS_LOGGED: AtomicBool = AtomicBool::new(false);
+static TARGETS_ACTIVE: AtomicBool = AtomicBool::new(false);
+static PVS_DISABLED: AtomicBool = AtomicBool::new(false);
 static MATCH_LOGGED: AtomicBool = AtomicBool::new(false);
 static ANIMATABLE_MATCH_LOGGED: AtomicBool = AtomicBool::new(false);
 static NO_MATCH_LOGGED: AtomicBool = AtomicBool::new(false);
@@ -474,6 +476,7 @@ pub fn uninstall() {
     }
     drop(patched);
     INSTALLED.store(false, Ordering::Release);
+    TARGETS_ACTIVE.store(false, Ordering::Release);
     if let Some(state) = STATE.get() {
         if let Ok(mut targets) = state.targets.lock() {
             *targets = Targets::default();
@@ -491,8 +494,15 @@ pub fn update_targets(
     let Some(state) = STATE.get() else {
         return;
     };
+    let has_targets = !visible.is_empty() || !invisible.is_empty();
     if game_thread {
-        ensure_pvs_disabled();
+        if has_targets {
+            if ensure_pvs_disabled() {
+                PVS_DISABLED.store(true, Ordering::Relaxed);
+            }
+        } else if PVS_DISABLED.swap(false, Ordering::Relaxed) {
+            ensure_pvs_enabled();
+        }
     }
     let mut targets = Targets {
         entity_list: offsets.entity_list,
@@ -565,17 +575,21 @@ pub fn update_targets(
         .targets
         .lock()
         .unwrap_or_else(|error| error.into_inner());
+    TARGETS_ACTIVE.store(
+        !targets.visible.is_empty() || !targets.invisible.is_empty(),
+        Ordering::Release,
+    );
     *current = targets;
 }
 
-fn ensure_pvs_disabled() {
+fn ensure_pvs_disabled() -> bool {
     let mut manager = PVS_MANAGER.load(Ordering::Acquire);
     if manager == 0 {
         let Some(found) = resolve_pvs_manager() else {
             if !GLOBAL_PVS_LOGGED.swap(true, Ordering::Relaxed) {
                 logging::warn("chams: CEnginePVSManager instance not found");
             }
-            return;
+            return false;
         };
         manager = found;
         PVS_MANAGER.store(manager, Ordering::Release);
@@ -583,27 +597,16 @@ fn ensure_pvs_disabled() {
     }
 
     let Some(enabled) = (unsafe { platform::read::<u8>(manager + PVS_ENABLED_OFFSET) }) else {
-        return;
+        return false;
     };
     if enabled == 0 {
-        return;
+        return true;
     }
-    let Some(vtable) = (unsafe { platform::read::<usize>(manager) }) else {
-        return;
+    let Some(set_state) = pvs_set_state(manager) else {
+        return false;
     };
-    let Some(slot) = vtable.checked_add(PVS_SET_STATE_SLOT * std::mem::size_of::<usize>()) else {
-        return;
-    };
-    let Some(function) = (unsafe { platform::read::<usize>(slot) }) else {
-        return;
-    };
-    if function == 0 {
-        return;
-    }
-    let set_state: unsafe extern "C" fn(*mut c_void, bool) =
-        unsafe { std::mem::transmute(function) };
     logging::info(format!(
-        "chams: calling SetPvsEnabled(false) manager={manager:#x} vtable={vtable:#x} function={function:#x} enabled={enabled}"
+        "chams: calling SetPvsEnabled(false) manager={manager:#x} enabled={enabled}"
     ));
     unsafe { set_state(manager as *mut c_void, false) };
     if !GLOBAL_PVS_LOGGED.swap(true, Ordering::Relaxed) {
@@ -612,6 +615,37 @@ fn ensure_pvs_disabled() {
             "chams: global PVS disabled manager={manager:#x} enabled={enabled}->{now}"
         ));
     }
+    true
+}
+
+fn ensure_pvs_enabled() {
+    let manager = PVS_MANAGER.load(Ordering::Acquire);
+    if manager == 0 {
+        return;
+    }
+    let Some(enabled) = (unsafe { platform::read::<u8>(manager + PVS_ENABLED_OFFSET) }) else {
+        return;
+    };
+    if enabled != 0 {
+        return;
+    }
+    let Some(set_state) = pvs_set_state(manager) else {
+        return;
+    };
+    logging::info(format!(
+        "chams: restoring SetPvsEnabled(true) manager={manager:#x}"
+    ));
+    unsafe { set_state(manager as *mut c_void, true) };
+}
+
+fn pvs_set_state(manager: usize) -> Option<unsafe extern "C" fn(*mut c_void, bool)> {
+    let vtable = (unsafe { platform::read::<usize>(manager) })?;
+    let slot = vtable.checked_add(PVS_SET_STATE_SLOT * std::mem::size_of::<usize>())?;
+    let function = (unsafe { platform::read::<usize>(slot) })?;
+    if function == 0 {
+        return None;
+    }
+    Some(unsafe { std::mem::transmute::<usize, unsafe extern "C" fn(*mut c_void, bool)>(function) })
 }
 
 fn resolve_pvs_manager() -> Option<usize> {
@@ -1280,6 +1314,19 @@ unsafe fn render_hook(
         );
         return;
     }
+    if !TARGETS_ACTIVE.load(Ordering::Acquire) {
+        original(
+            descriptor,
+            render_context,
+            mesh_array,
+            count,
+            scene_view,
+            scene_layer,
+            draw_context,
+            frame_stats,
+        );
+        return;
+    }
 
     let Some(state) = STATE.get() else {
         original(
@@ -1618,6 +1665,9 @@ unsafe extern "C" fn generate_hook(
         return false;
     }
     if object.is_null() || buffer.is_null() {
+        return original(this, object, a3, buffer);
+    }
+    if !TARGETS_ACTIVE.load(Ordering::Acquire) {
         return original(this, object, a3, buffer);
     }
 

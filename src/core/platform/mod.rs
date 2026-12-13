@@ -7,8 +7,10 @@
 //! `linux.rs` implements the OS-specific part; everything else uses the small
 //! API below.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 #[cfg(target_os = "linux")]
 mod linux;
@@ -135,9 +137,40 @@ impl Process {
     }
 }
 
+/// How long a positive module lookup is reused. Module mappings only change on
+/// load/unload, and the hot paths (`is_ffa`, input, chams) ask for the same
+/// already-loaded client modules every tick.
+const MODULE_CACHE_TTL: Duration = Duration::from_secs(1);
+/// Missing modules are retried sooner because startup waits for them.
+const MODULE_MISS_TTL: Duration = Duration::from_millis(250);
+
+type ModuleCache = Mutex<Option<HashMap<String, (Instant, Option<Module>)>>>;
+static MODULE_CACHE: ModuleCache = Mutex::new(None);
+
 /// Finds a module by file name (`libclient.so`, ...).
+///
+/// `/proc/self/maps` is parsed on a cache miss only: reading and parsing the
+/// whole mapping table used to cost milliseconds when `is_ffa` did it on every
+/// snapshot.
 pub fn find_module(name: &str) -> Option<Module> {
-    imp::find_module(name)
+    let now = Instant::now();
+    let mut cache = MODULE_CACHE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let cache = cache.get_or_insert_with(HashMap::new);
+    if let Some((at, module)) = cache.get(name) {
+        let ttl = if module.is_some() {
+            MODULE_CACHE_TTL
+        } else {
+            MODULE_MISS_TTL
+        };
+        if now.duration_since(*at) < ttl {
+            return module.clone();
+        }
+    }
+    let module = imp::find_module(name);
+    cache.insert(name.to_owned(), (now, module.clone()));
+    module
 }
 
 /// Checks that `[address, address + len)` is mapped readable.

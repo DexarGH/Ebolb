@@ -159,6 +159,60 @@ pub struct Player {
     pub flash_seconds: Option<f32>,
 }
 
+/// Display name for a CS2 item definition index.
+///
+/// Only the weapon ids the debug HUD can encounter are mapped; an unknown id
+/// stays `None` so the caller can show the raw number.
+pub fn weapon_name(index: u16) -> Option<&'static str> {
+    Some(match index {
+        1 => "Desert Eagle",
+        2 => "Dual Berettas",
+        3 => "Five-SeveN",
+        4 => "Glock-18",
+        7 => "AK-47",
+        8 => "AUG",
+        9 => "AWP",
+        10 => "FAMAS",
+        11 => "G3SG1",
+        13 => "Galil AR",
+        14 => "M249",
+        16 => "M4A4",
+        17 => "MAC-10",
+        19 => "P90",
+        23 => "MP5-SD",
+        24 => "UMP-45",
+        25 => "XM1014",
+        26 => "PP-Bizon",
+        27 => "MAG-7",
+        28 => "Negev",
+        29 => "Sawed-Off",
+        30 => "Tec-9",
+        31 => "Zeus x27",
+        32 => "P2000",
+        33 => "MP7",
+        34 => "MP9",
+        35 => "Nova",
+        36 => "P250",
+        38 => "SCAR-20",
+        39 => "SG 553",
+        40 => "SSG 08",
+        42 | 59 | 500..=526 => "Knife",
+        43 => "Flashbang",
+        44 => "HE Grenade",
+        45 => "Smoke Grenade",
+        46 => "Molotov",
+        47 => "Decoy Grenade",
+        48 => "Incendiary Grenade",
+        49 => "C4",
+        57 => "Health Shot",
+        60 => "M4A1-S",
+        61 => "USP-S",
+        63 => "CZ75-Auto",
+        64 => "R8 Revolver",
+        _ => return None,
+    })
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Spectator {
     /// Controller name. Empty when the controller could not be resolved.
@@ -198,6 +252,28 @@ pub enum GrenadeKind {
     Smoke,
     Molotov,
     Decoy,
+}
+
+/// Persistent `class_info -> grenade kind` cache.
+///
+/// The entity walk used to resolve the schema name (and allocate a `String`)
+/// for every live entity on every tick. Class-info pointers are shared and
+/// stable for the process, so one lookup per class is enough.
+fn grenade_class_cache(
+) -> &'static std::sync::Mutex<std::collections::HashMap<usize, Option<GrenadeKind>>> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<usize, Option<GrenadeKind>>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Drops the cached class pointers when the map changes, because the engine
+/// may reuse class-info addresses for a different set of entities.
+pub(crate) fn clear_grenade_class_cache() {
+    grenade_class_cache()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clear();
 }
 
 impl GrenadeKind {
@@ -322,6 +398,10 @@ const LIGHT_DIM: f32 = 0.25;
 /// probe volume per region, so all of them have to be written.
 const PROBE_TINT: [u8; 4] = [64, 80, 132, 255];
 const PROBE_DIM: f32 = 0.35;
+/// Entity discovery is only needed when the map (and therefore its lighting
+/// entities) changes. A periodic scan is kept as a safety net so a missed map
+/// transition still recovers, but it is far apart because the walk is not free.
+const NIGHT_SCAN_INTERVAL: Duration = Duration::from_secs(10);
 static NIGHT_CUBEMAP_FOG_LOGGED: AtomicBool = AtomicBool::new(false);
 static NIGHT_PROBE_LAYOUT_WARNED: AtomicBool = AtomicBool::new(false);
 static NIGHT_SKYBOX_LOGGED: AtomicBool = AtomicBool::new(false);
@@ -518,6 +598,27 @@ pub struct NightModeState {
     last_scan_counts: Option<(usize, bool, bool, usize, usize, bool, usize, usize)>,
 }
 
+impl NightModeState {
+    /// Drops every cached map entity without touching it.
+    ///
+    /// Called when the map changes: the old addresses may already belong to
+    /// new entities, and restoring the old night values would write into
+    /// unrelated memory. The next apply scans the new map from scratch.
+    pub fn invalidate(&mut self) {
+        self.post_process.clear();
+        self.tonemap = None;
+        self.sky.clear();
+        self.global_light = None;
+        self.fog = None;
+        self.cubemap_fog.clear();
+        self.probe.clear();
+        self.lights.clear();
+        self.tonemap_target = None;
+        self.last_scan = None;
+        self.last_scan_counts = None;
+    }
+}
+
 fn is_light_class(class: &str) -> bool {
     matches!(
         class,
@@ -568,12 +669,29 @@ fn is_cubemap_fog_class(class: &str) -> bool {
     class.contains("EnvCubemapFog")
 }
 
-/// Whether a tracked entity is due for its `PostDataUpdate` refresh.
+/// Result of classifying one entity class during the night-mode scan.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LightingClass {
+    Sky,
+    Probe,
+    Tonemap,
+    PostProcess,
+    CubemapFog,
+    GlobalLight,
+    Fog,
+    Light,
+    /// A class name that looks light-related but is not one we write.
+    OtherLight,
+    Ignore,
+}
+
+/// Whether a tracked entity is due to be re-written and refreshed.
 ///
-/// A map ships dozens of probe volumes and hundreds of lamps, so refreshing
-/// them all in one frame would be a visible hitch once per second. The period
-/// is spread over eight buckets by handle, which keeps the refresh rate at
-/// roughly one per second per entity without a burst.
+/// A map ships dozens of probe volumes and hundreds of lamps, so touching them
+/// all every frame dominated the night-mode tick. The period is spread over
+/// eight buckets by handle, which keeps the write/`PostDataUpdate` rate at
+/// roughly one per second per entity without a burst. Values are constants, so
+/// skipping the untouched frames does not change the final lighting.
 fn refresh_due(last: Option<Instant>, handle: u32) -> bool {
     let period = Duration::from_millis(1000 + (handle as u64 % 8) * 125);
     last.map_or(true, |at| at.elapsed() >= period)
@@ -734,6 +852,14 @@ impl<'offsets> Game<'offsets> {
             return None;
         }
         let class_info = platform::read_ptr(identity + 0x8)?;
+        self.schema_name_from_class_info(class_info)
+    }
+
+    /// Resolves a schema class name from the cached `class_info` pointer.
+    ///
+    /// The night-mode scan sees the same class pointer thousands of times, so
+    /// callers can cache the classification per pointer and skip this chain.
+    unsafe fn schema_name_from_class_info(&self, class_info: usize) -> Option<String> {
         if !self.readable(class_info, std::mem::size_of::<usize>() * 2) {
             return None;
         }
@@ -1128,15 +1254,27 @@ impl<'offsets> Game<'offsets> {
         &self,
         local_pawn: Option<usize>,
         is_ffa: bool,
-    ) -> (Vec<Player>, Vec<Spectator>) {
+        scan_grenades: bool,
+    ) -> (Vec<Player>, Vec<Spectator>, Vec<GrenadeProjectile>) {
         let mut players = Vec::with_capacity(16);
         let mut spectators = Vec::new();
         let mut spectator_controllers = Vec::new();
+        let mut grenades = Vec::with_capacity(4);
+        let grenade_velocity = if scan_grenades {
+            self.offsets.aim.as_ref().map(|aim| aim.velocity)
+        } else {
+            None
+        };
+        let mut grenade_cache = grenade_velocity.is_some_and(|velocity| velocity > 0).then(|| {
+            grenade_class_cache()
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+        });
         let local_team =
             local_pawn.and_then(|pawn| platform::read::<u8>(add(pawn, self.offsets.team)?));
         let spectator_offsets = self.offsets.spectators.as_ref();
         let Some(list) = self.entity_list() else {
-            return (players, spectators);
+            return (players, spectators, grenades);
         };
         let readable = platform::readable_ranges();
         if !platform::contains_readable(
@@ -1144,7 +1282,7 @@ impl<'offsets> Game<'offsets> {
             list,
             cs2::ENTITY_CHUNKS * std::mem::size_of::<usize>(),
         ) {
-            return (players, spectators);
+            return (players, spectators, grenades);
         }
 
         for chunk_index in 0..cs2::ENTITY_CHUNKS {
@@ -1173,6 +1311,41 @@ impl<'offsets> Game<'offsets> {
                 let Some(handle) = platform::read::<u32>(identity + cs2::IDENTITY_HANDLE) else {
                     continue;
                 };
+
+                if let (Some(velocity_offset), Some(cache)) =
+                    (grenade_velocity.filter(|offset| *offset > 0), grenade_cache.as_mut())
+                {
+                    if let Some(class_info) = platform::read_ptr(identity + 0x8) {
+                        let kind = match cache.get(&class_info) {
+                            Some(kind) => *kind,
+                            None => {
+                                let kind = self
+                                    .schema_name_from_class_info(class_info)
+                                    .and_then(|name| GrenadeKind::from_class_name(&name));
+                                cache.insert(class_info, kind);
+                                kind
+                            }
+                        };
+                        if let Some(kind) = kind {
+                            if let Some(position) = self.body_origin(entity) {
+                                if let Some(velocity) = self.read_field::<Vec3>(entity, velocity_offset)
+                                {
+                                    if position.is_finite()
+                                        && velocity.is_finite()
+                                        && velocity.length() <= 20_000.0
+                                    {
+                                        grenades.push(GrenadeProjectile {
+                                            entity,
+                                            kind,
+                                            position,
+                                            velocity,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
 
                 let Some(health_address) = add(entity, self.offsets.health) else {
                     continue;
@@ -1232,7 +1405,7 @@ impl<'offsets> Game<'offsets> {
             }
         }
 
-        (players, spectators)
+        (players, spectators, grenades)
     }
 
     /// Checks whether a pawn is actively observing `local_pawn` and resolves
@@ -1348,9 +1521,11 @@ impl<'offsets> Game<'offsets> {
         let use_lights = view.is_some_and(|view| view.lights);
         let use_post_process = view.is_some_and(|view| view.post_processing);
 
+        let scan_start = Instant::now();
         if use_sky || use_lights || use_post_process {
             self.refresh_night_entities(state);
         }
+        crate::core::profile::record("night_mode", "scan", scan_start.elapsed());
 
         if let Some(world) = self.offsets.world.as_ref().filter(|world| world.is_ready()) {
             let mut camera_pp = None;
@@ -1365,6 +1540,7 @@ impl<'offsets> Game<'offsets> {
                 }
             }
 
+            let post_start = Instant::now();
             if use_post_process {
                 if let Some(view) = view {
                     self.apply_post_process(world, view, state, camera_pp);
@@ -1372,6 +1548,7 @@ impl<'offsets> Game<'offsets> {
             } else {
                 self.restore_post_process(world, state);
             }
+            crate::core::profile::record("night_mode", "post", post_start.elapsed());
 
             // `env_tonemap_controller2` is a world entity and the camera's
             // `m_hTonemapController` handle is null on most maps, which is why
@@ -1382,6 +1559,7 @@ impl<'offsets> Game<'offsets> {
                 .and_then(|(handle, entity)| self.night_entity(handle, entity))
                 .or(camera_tonemap);
             let use_tonemap = view.is_some_and(|view| view.tonemap_controller);
+            let tonemap_start = Instant::now();
             if use_tonemap {
                 if let (Some(view), Some(controller)) = (view, tonemap) {
                     self.apply_tonemap(controller, world, view, state);
@@ -1389,31 +1567,54 @@ impl<'offsets> Game<'offsets> {
             } else {
                 self.restore_tonemap(world, tonemap, state);
             }
+            crate::core::profile::record("night_mode", "tonemap", tonemap_start.elapsed());
         }
 
         let Some(lighting) = self.offsets.lighting.as_ref() else {
             return;
         };
 
+        let sky_start = Instant::now();
         if use_sky {
             self.apply_night_sky(lighting, state);
+        } else {
+            self.restore_night_sky(lighting, state);
+        }
+        crate::core::profile::record("night_mode", "sky", sky_start.elapsed());
+
+        let probe_start = Instant::now();
+        if use_sky {
             self.apply_night_probe(lighting, state);
+        } else {
+            self.restore_night_probe(lighting, state);
+        }
+        crate::core::profile::record("night_mode", "probe", probe_start.elapsed());
+
+        let global_start = Instant::now();
+        if use_sky {
             self.apply_night_global_light(lighting, state);
+        } else {
+            self.restore_night_global_light(lighting, state);
+        }
+        crate::core::profile::record("night_mode", "global_light", global_start.elapsed());
+
+        let fog_start = Instant::now();
+        if use_sky {
             self.apply_night_fog(lighting, state);
             self.apply_night_cubemap_fog(lighting, state);
         } else {
-            self.restore_night_sky(lighting, state);
-            self.restore_night_probe(lighting, state);
-            self.restore_night_global_light(lighting, state);
             self.restore_night_fog(lighting, state);
             self.restore_night_cubemap_fog(lighting, state);
         }
+        crate::core::profile::record("night_mode", "fog", fog_start.elapsed());
 
+        let lights_start = Instant::now();
         if use_lights {
             self.apply_night_lights(lighting, state);
         } else {
             self.restore_night_lights(lighting, state);
         }
+        crate::core::profile::record("night_mode", "lights", lights_start.elapsed());
 
         // Baked lighting is not an entity field, so the world itself is dimmed
         // through the renderer's own light scales (see `world_light`).
@@ -1433,7 +1634,7 @@ impl<'offsets> Game<'offsets> {
     unsafe fn refresh_night_entities(&self, state: &mut NightModeState) {
         if state
             .last_scan
-            .is_some_and(|at| at.elapsed() < Duration::from_secs(2))
+            .is_some_and(|at| at.elapsed() < NIGHT_SCAN_INTERVAL)
         {
             return;
         }
@@ -1464,6 +1665,12 @@ impl<'offsets> Game<'offsets> {
         // feature writes. Logged with the counts so a map that spells its sun
         // entity differently can be diagnosed from ebolb.log.
         let mut other_light_classes: Vec<String> = Vec::new();
+        // Class info pointers are shared by every instance of a class. A single
+        // map has a few hundred unique classes but thousands of entities, so
+        // resolving the name once per pointer removes the string allocations
+        // that made the scan visible in the frame time.
+        let mut class_cache: std::collections::HashMap<usize, LightingClass> =
+            std::collections::HashMap::new();
 
         for chunk_index in 0..cs2::ENTITY_CHUNKS {
             let chunk =
@@ -1491,31 +1698,57 @@ impl<'offsets> Game<'offsets> {
                 let Some(handle) = platform::read::<u32>(identity + cs2::IDENTITY_HANDLE) else {
                     continue;
                 };
-                let Some(class) = self.entity_schema_name(entity) else {
+                let Some(class_info) = platform::read_ptr(identity + 0x8) else {
                     continue;
                 };
+                let kind = match class_cache.get(&class_info) {
+                    Some(kind) => *kind,
+                    None => {
+                        let Some(class) = self.schema_name_from_class_info(class_info) else {
+                            continue;
+                        };
+                        let kind = if is_sky_class(&class) {
+                            LightingClass::Sky
+                        } else if is_probe_class(&class) {
+                            LightingClass::Probe
+                        } else if is_tonemap_class(&class) {
+                            LightingClass::Tonemap
+                        } else if is_post_process_class(&class) {
+                            LightingClass::PostProcess
+                        } else if is_cubemap_fog_class(&class) {
+                            LightingClass::CubemapFog
+                        } else if is_global_light_class(&class) {
+                            LightingClass::GlobalLight
+                        } else if is_fog_class(&class) {
+                            LightingClass::Fog
+                        } else if is_light_class(&class) {
+                            LightingClass::Light
+                        } else if class.contains("light") || class.contains("Light") {
+                            LightingClass::OtherLight
+                        } else {
+                            LightingClass::Ignore
+                        };
+                        if kind == LightingClass::OtherLight
+                            && other_light_classes.len() < 8
+                            && !other_light_classes.iter().any(|known| known == &class)
+                        {
+                            other_light_classes.push(class);
+                        }
+                        class_cache.insert(class_info, kind);
+                        kind
+                    }
+                };
 
-                if is_sky_class(&class) {
-                    skies.push((handle, entity));
-                } else if is_probe_class(&class) {
-                    probes.push((handle, entity));
-                } else if is_tonemap_class(&class) {
-                    tonemap = Some((handle, entity));
-                } else if is_post_process_class(&class) {
-                    post_process.push(handle);
-                } else if is_cubemap_fog_class(&class) {
-                    cubemap_fogs.push((handle, entity));
-                } else if is_global_light_class(&class) {
-                    global_light = Some((handle, entity));
-                } else if is_fog_class(&class) {
-                    fog = Some((handle, entity));
-                } else if is_light_class(&class) {
-                    lights.push((handle, entity));
-                } else if (class.contains("light") || class.contains("Light"))
-                    && other_light_classes.len() < 8
-                    && !other_light_classes.iter().any(|known| known == &class)
-                {
-                    other_light_classes.push(class);
+                match kind {
+                    LightingClass::Sky => skies.push((handle, entity)),
+                    LightingClass::Probe => probes.push((handle, entity)),
+                    LightingClass::Tonemap => tonemap = Some((handle, entity)),
+                    LightingClass::PostProcess => post_process.push(handle),
+                    LightingClass::CubemapFog => cubemap_fogs.push((handle, entity)),
+                    LightingClass::GlobalLight => global_light = Some((handle, entity)),
+                    LightingClass::Fog => fog = Some((handle, entity)),
+                    LightingClass::Light => lights.push((handle, entity)),
+                    LightingClass::OtherLight | LightingClass::Ignore => {}
                 }
             }
         }
@@ -1672,10 +1905,15 @@ impl<'offsets> Game<'offsets> {
         state: &mut NightModeState,
     ) {
         for target in &mut state.sky {
+            if !refresh_due(target.last_refresh, target.handle) {
+                continue;
+            }
             let Some(entity) = self.night_entity(target.handle, target.entity) else {
                 continue;
             };
-            if target.original.is_none() {
+            target.last_refresh = Some(Instant::now());
+            let first = target.original.is_none();
+            if first {
                 target.original = self.read_sky_original(entity, lighting);
             }
             let Some(original) = target.original else {
@@ -1704,13 +1942,9 @@ impl<'offsets> Game<'offsets> {
                     lighting.sky.enabled,
                 ));
             }
-            let refresh = target
-                .last_refresh
-                .map_or(true, |last| last.elapsed() >= Duration::from_secs(1));
-            if refresh {
+            if first {
                 self.refresh_entity_state(entity, "C_EnvSky");
                 self.refresh_skybox(entity);
-                target.last_refresh = Some(Instant::now());
             }
         }
     }
@@ -1729,10 +1963,15 @@ impl<'offsets> Game<'offsets> {
     ) {
         let volume_count = state.probe.len();
         for target in &mut state.probe {
+            if !refresh_due(target.last_refresh, target.handle) {
+                continue;
+            }
             let Some(entity) = self.night_entity(target.handle, target.entity) else {
                 continue;
             };
-            if target.original.is_none() {
+            target.last_refresh = Some(Instant::now());
+            let first = target.original.is_none();
+            if first {
                 target.original = self.read_probe_original(entity, lighting);
             }
             let Some(original) = target.original else {
@@ -1775,9 +2014,8 @@ impl<'offsets> Game<'offsets> {
             // volume's render state is rebuilt from its change callback
             // (`PostDataUpdate`), exactly like the sky. Without this call the
             // readback shows the new brightness while the world stays lit.
-            if refresh_due(target.last_refresh, target.handle) {
+            if first {
                 self.refresh_entity_state(entity, "C_EnvCombinedLightProbeVolume");
-                target.last_refresh = Some(Instant::now());
             }
         }
     }
@@ -1790,10 +2028,15 @@ impl<'offsets> Game<'offsets> {
         let Some(target) = state.global_light.as_mut() else {
             return;
         };
+        if !refresh_due(target.last_refresh, target.handle) {
+            return;
+        }
         let Some(entity) = self.night_entity(target.handle, target.entity) else {
             return;
         };
-        if target.original.is_none() {
+        target.last_refresh = Some(Instant::now());
+        let first = target.original.is_none();
+        if first {
             target.original = self.read_global_light_original(entity, lighting);
         }
         let Some(original) = target.original else {
@@ -1839,12 +2082,8 @@ impl<'offsets> Game<'offsets> {
                 light.light_color, light.light_scale, original.light_scale
             ));
         }
-        let refresh = target
-            .last_refresh
-            .map_or(true, |last| last.elapsed() >= Duration::from_secs(1));
-        if refresh {
+        if first {
             self.refresh_entity_state(entity, "C_GlobalLight");
-            target.last_refresh = Some(Instant::now());
         }
     }
 
@@ -1856,10 +2095,15 @@ impl<'offsets> Game<'offsets> {
         let Some(target) = state.fog.as_mut() else {
             return;
         };
+        if !refresh_due(target.last_refresh, target.handle) {
+            return;
+        }
         let Some(entity) = self.night_entity(target.handle, target.entity) else {
             return;
         };
-        if target.original.is_none() {
+        target.last_refresh = Some(Instant::now());
+        let first = target.original.is_none();
+        if first {
             target.original = self.read_fog_original(entity, lighting);
         }
         let Some(original) = target.original else {
@@ -1902,12 +2146,8 @@ impl<'offsets> Game<'offsets> {
             ));
         }
 
-        let refresh = target
-            .last_refresh
-            .map_or(true, |last| last.elapsed() >= Duration::from_secs(1));
-        if refresh {
+        if first {
             self.refresh_entity_state(entity, "C_GradientFog");
-            target.last_refresh = Some(Instant::now());
         }
     }
 
@@ -1918,9 +2158,13 @@ impl<'offsets> Game<'offsets> {
     ) {
         let light_count = state.lights.len();
         for target in &mut state.lights {
+            if !refresh_due(target.last_refresh, target.handle) {
+                continue;
+            }
             let Some(entity) = self.night_entity(target.handle, target.entity) else {
                 continue;
             };
+            target.last_refresh = Some(Instant::now());
             if target.original.is_none() {
                 let original = self.read_barn_light_original(entity, lighting);
                 // A wrong layout would read garbage; do not write it back.
@@ -2120,10 +2364,15 @@ impl<'offsets> Game<'offsets> {
         state: &mut NightModeState,
     ) {
         for target in &mut state.cubemap_fog {
+            if !refresh_due(target.last_refresh, target.handle) {
+                continue;
+            }
             let Some(entity) = self.night_entity(target.handle, target.entity) else {
                 continue;
             };
-            if target.original.is_none() {
+            target.last_refresh = Some(Instant::now());
+            let first = target.original.is_none();
+            if first {
                 target.original = self.read_cubemap_fog_original(entity, lighting);
             }
             let Some(original) = target.original else {
@@ -2152,12 +2401,8 @@ impl<'offsets> Game<'offsets> {
                     fog.max_opacity
                 ));
             }
-            let refresh = target
-                .last_refresh
-                .map_or(true, |last| last.elapsed() >= Duration::from_secs(1));
-            if refresh {
+            if first {
                 self.refresh_entity_state(entity, "C_EnvCubemapFog");
-                target.last_refresh = Some(Instant::now());
             }
         }
     }
@@ -2432,10 +2677,10 @@ impl<'offsets> Game<'offsets> {
         view: &crate::features::NightModeView,
         state: &mut NightModeState,
     ) {
-        let Some(original) = self.read_tonemap(controller, world) else {
-            return;
-        };
         if state.tonemap.map(|(address, _)| address) != Some(controller) {
+            let Some(original) = self.read_tonemap(controller, world) else {
+                return;
+            };
             state.tonemap = Some((controller, original));
         }
 
@@ -2585,84 +2830,8 @@ impl<'offsets> Game<'offsets> {
         platform::read::<f32>(address).filter(|value| value.is_finite())
     }
 
-    /// Walks the entity list and returns the live grenade projectiles.
-    ///
-    /// Only the projectile class name, its origin and `m_vecVelocity` are
-    /// needed: the prediction feature simulates forward from the current state,
-    /// so the schema fields that describe the original throw are optional.
-    unsafe fn grenade_projectiles(&self) -> Vec<GrenadeProjectile> {
-        let Some(aim) = self.offsets.aim.as_ref() else {
-            return Vec::new();
-        };
-        if aim.velocity <= 0 {
-            return Vec::new();
-        }
-        let Some(list) = self.entity_list() else {
-            return Vec::new();
-        };
-        let readable = platform::readable_ranges();
-        if !platform::contains_readable(
-            &readable,
-            list,
-            cs2::ENTITY_CHUNKS * std::mem::size_of::<usize>(),
-        ) {
-            return Vec::new();
-        }
-
-        let mut grenades = Vec::with_capacity(4);
-        for chunk_index in 0..cs2::ENTITY_CHUNKS {
-            let chunk =
-                match platform::read::<usize>(list + chunk_index * std::mem::size_of::<usize>()) {
-                    Some(chunk)
-                        if platform::contains_readable(
-                            &readable,
-                            chunk,
-                            cs2::IDENTITIES_PER_CHUNK * cs2::ENTITY_IDENTITY_SIZE,
-                        ) =>
-                    {
-                        chunk
-                    }
-                    _ => continue,
-                };
-
-            for index_in_chunk in 0..cs2::IDENTITIES_PER_CHUNK {
-                let identity = chunk + index_in_chunk * cs2::ENTITY_IDENTITY_SIZE;
-                let Some(entity) = platform::read_ptr(identity + cs2::IDENTITY_ENTITY) else {
-                    continue;
-                };
-                if !platform::contains_readable(&readable, entity, ENTITY_READ_SPAN) {
-                    continue;
-                }
-                let Some(kind) = self
-                    .entity_schema_name(entity)
-                    .and_then(|name| GrenadeKind::from_class_name(&name))
-                else {
-                    continue;
-                };
-                let Some(position) = self.body_origin(entity) else {
-                    continue;
-                };
-                let Some(velocity) = self.read_field::<Vec3>(entity, aim.velocity) else {
-                    continue;
-                };
-                if !position.is_finite() || !velocity.is_finite() {
-                    continue;
-                }
-                if velocity.length() > 20_000.0 {
-                    continue;
-                }
-                grenades.push(GrenadeProjectile {
-                    entity,
-                    kind,
-                    position,
-                    velocity,
-                });
-            }
-        }
-        grenades
-    }
-
     pub unsafe fn snapshot(&self, scan_grenades: bool) -> Snapshot {
+        let snapshot_start = Instant::now();
         let curtime = self.curtime().unwrap_or(0.0);
         let local_pawn = self.local_pawn();
         let local_team =
@@ -2676,7 +2845,9 @@ impl<'offsets> Game<'offsets> {
             let address = add(controller, game_info.ping)?;
             platform::read::<u32>(address)
         });
-        let (players, spectators) = self.players(local_pawn, is_ffa);
+        let players_start = Instant::now();
+        let (players, spectators, grenades) = self.players(local_pawn, is_ffa, scan_grenades);
+        crate::core::profile::record("game", "snapshot.players", players_start.elapsed());
         let aim = self.offsets.aim.as_ref();
         let local_origin = local_pawn.and_then(|pawn| self.origin(pawn));
         let local_eye_position = local_pawn.and_then(|pawn| {
@@ -2694,6 +2865,7 @@ impl<'offsets> Game<'offsets> {
             .iter()
             .find(|player| player.is_local)
             .and_then(|player| player.weapon_id);
+        let carried_start = Instant::now();
         let carried_c4 = local_pawn
             .and_then(|pawn| self.carried_c4(pawn, curtime))
             .or_else(|| {
@@ -2702,6 +2874,7 @@ impl<'offsets> Game<'offsets> {
                     .filter(|player| player.weapon_id == Some(C4_ITEM_INDEX))
                     .find_map(|player| self.carried_c4(player.entity, curtime))
             });
+        crate::core::profile::record("game", "snapshot.carried_c4", carried_start.elapsed());
 
         let local_pawn_present = local_pawn.is_some();
         if local_pawn_present
@@ -2716,28 +2889,34 @@ impl<'offsets> Game<'offsets> {
             }
         }
 
+        let rules_start = Instant::now();
+        let round_start_time = self.round_start_time();
+        crate::core::profile::record("game", "snapshot.rules", rules_start.elapsed());
+        let bomb_start = Instant::now();
+        let bomb = self.bomb();
+        crate::core::profile::record("game", "snapshot.bomb", bomb_start.elapsed());
+        let matrix_start = Instant::now();
+        let view_matrix = self.view_matrix();
+        crate::core::profile::record("game", "snapshot.view_matrix", matrix_start.elapsed());
+        crate::core::profile::record("game", "snapshot.total", snapshot_start.elapsed());
         Snapshot {
             curtime,
             in_game: curtime > 0.0 && (local_pawn.is_some() || !players.is_empty()),
-            round_start_time: self.round_start_time(),
+            round_start_time,
             local_pawn,
             local_team,
             is_ffa,
             local_ping,
             players,
             spectators,
-            bomb: self.bomb(),
+            bomb,
             carried_c4,
-            view_matrix: self.view_matrix(),
+            view_matrix,
             local_eye_position,
             local_view_angles,
             local_velocity,
             local_weapon_id,
-            grenades: if scan_grenades {
-                self.grenade_projectiles()
-            } else {
-                Vec::new()
-            },
+            grenades,
             collision: self.collision_bvh.clone(),
         }
     }

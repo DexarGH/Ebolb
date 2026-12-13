@@ -19,6 +19,7 @@ pub use misc::GrenadePredict;
 pub use world::NightMode;
 
 use crate::config::Config;
+use crate::core::profile::ProfileRow;
 use crate::game::{GrenadeKind, Snapshot};
 
 /// Data for the bomb countdown (original `BombTimerPanel`).
@@ -122,6 +123,7 @@ pub struct Frame {
     pub fov_circle: Option<FovCircleView>,
     pub grenade_predictions: Vec<GrenadePredictionView>,
     pub game_info: Option<GameInfoView>,
+    pub debug: Option<DebugView>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -132,6 +134,34 @@ pub struct GameInfoView {
     pub cpu_percent: f32,
     pub gpu_percent: Option<f32>,
     pub memory_mb: f32,
+}
+
+/// One combat module in the expanded debug HUD.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DebugCombatRow {
+    pub name: String,
+    /// Bind and key mode, e.g. `Mouse 5 hold` or `always`.
+    pub bind: String,
+    /// `ACTIVE`, `IDLE` or `OFF`.
+    pub state: String,
+    /// Target description, e.g. `#7 enemy 87hp`.
+    pub target: String,
+    pub active: bool,
+}
+
+/// Expanded debug HUD: local player data, active modules and the slowest
+/// stages of the current tick.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DebugView {
+    pub weapon: String,
+    pub speed: Option<f32>,
+    pub players: usize,
+    pub enemies: usize,
+    /// Enabled modules, comma separated.
+    pub enabled: String,
+    pub combat: Vec<DebugCombatRow>,
+    /// Already truncated to the hottest entries by the runtime.
+    pub hot: Vec<ProfileRow>,
 }
 
 impl Frame {
@@ -146,6 +176,7 @@ impl Frame {
         self.fov_circle = None;
         self.grenade_predictions.clear();
         self.game_info = None;
+        self.debug = None;
     }
 }
 
