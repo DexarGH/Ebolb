@@ -61,7 +61,11 @@ fn ru(text: &str) -> Option<&'static str> {
             "Подсветка моделей игроков и контур сквозь стены"
         }
         "Night Mode" => "Ночной режим",
-        "Night sky, sun, fog and map lights" => "Ночное небо, солнце, туман и освещение карты",
+        "Dark world, dead sun, night sky" => "Тёмный мир, погасшее солнце, ночное небо",
+        "Impact changer" => "Изменение эффектов",
+        "Recolor shots, explosions, fire and smoke" => {
+            "Перекрашивает выстрелы, взрывы, огонь и дым"
+        }
         "Bomb HUD" => "HUD бомбы",
         "Bomb timer and plant alert" => "Таймер бомбы и оповещение о закладке",
         "Spectator List" => "Список наблюдателей",
@@ -99,12 +103,17 @@ fn ru(text: &str) -> Option<&'static str> {
         "Custom color" => "Свой цвет",
         "Visible color" => "Цвет видимой",
         "Invisible color" => "Цвет невидимой",
-        "Brightness" => "Яркость",
-        "Compensation" => "Компенсация",
-        "Post-processing (exposure)" => "Постобработка (экспозиция)",
-        "Night sky" => "Ночное небо",
-        "Dim map lights" => "Приглушить свет карты",
-        "Dim world lighting" => "Приглушить освещение мира",
+        "Walls color" => "Цвет стен",
+        "Light color" => "Цвет света",
+        "Skybox color" => "Цвет скайбокса",
+        "Skybox map" => "Карта скайбокса",
+        "Current map" => "Текущая карта",
+        "Shots" => "Выстрелы",
+        "Shots color" => "Цвет выстрелов",
+        "Explosions" => "Взрывы",
+        "Explosion color" => "Цвет взрывов",
+        "Fire color" => "Цвет огня",
+        "Smoke color" => "Цвет дыма",
         "Plant Alert" => "Оповещение о закладке",
         "Defuse Countdown" => "Отсчёт разминирования",
         "Keybind" => "Клавиша",
@@ -151,6 +160,11 @@ fn ru(text: &str) -> Option<&'static str> {
         "Metallic" => "Металлик",
         "Glow" => "Свечение",
         "Texture" => "Текстура",
+        "Night" => "Ночь",
+        "Deep night" => "Глубокая ночь",
+        "Dusk" => "Сумерки",
+        "Dawn" => "Рассвет",
+        "Default" => "По умолчанию",
         // Key binds
         "None" => "Нет",
         "Mouse 1" => "Мыш. 1",

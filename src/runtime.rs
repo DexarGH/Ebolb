@@ -217,6 +217,7 @@ impl Shared {
                     // cached addresses so the next night-mode apply scans the
                     // new map instead of writing into reused memory.
                     self.night_mode.invalidate();
+                    crate::game::chams_hook::reset_world_tint_cache();
                     crate::game::clear_grenade_class_cache();
                     // Server convars are registered when the map loads, which
                     // can be later than the first startup attempt.
@@ -520,14 +521,56 @@ impl Shared {
             // on the render hook.
             if game_thread {
                 let night_start = Instant::now();
-                game.apply_night_mode(self.frame.night_mode.as_ref(), &mut self.night_mode);
+                // `light_color` is now a screen filter (egui overlay), so the
+                // world entities are written with a neutral light colour: the
+                // sun keeps its dimming and the clouds stop, but probes, lamps
+                // and the sky light are not tinted twice on top of the filter.
+                let neutral_night = self.frame.night_mode.as_ref().map(|view| {
+                    let mut view = view.clone();
+                    view.light_color = [1.0; 3];
+                    view
+                });
+                game.apply_night_mode(neutral_night.as_ref(), &mut self.night_mode);
                 profile::record("world.night_mode", "apply", night_start.elapsed());
+                game.apply_impact_changer(self.frame.impact_changer.as_ref(), &mut self.night_mode);
+                // The baked scene light-data queue is shared by static and
+                // dynamic objects and is read asynchronously by the renderer,
+                // so it is kept neutral. The static baked half is tinted
+                // through the aggregate per-instance colour and the slot-8
+                // light-data hook; `light_color` is only the screen filter.
+                crate::game::light_hook::configure(
+                    game.offsets.scene_system,
+                    false,
+                    1.0,
+                    [1.0; 3],
+                );
+                // `walls_color` is the per-instance colour of the static
+                // aggregate objects (the only colour world shaders read):
+                // animatable objects and sky/sun materials are skipped, so it
+                // cannot bleed onto players, chickens or the sun. `light_color`
+                // no longer multiplies it: it is a separate screen filter.
+                crate::game::chams_hook::set_world_tint(
+                    self.frame
+                        .night_mode
+                        .as_ref()
+                        .map(|view| view.walls_color),
+                );
             }
         }
 
+        // Particle tinting runs on the engine's particle worker threads, so it
+        // only reads lock-free atomics; this tick publishes the menu values.
+        let (shots, explosion, fire) = self
+            .frame
+            .impact_changer
+            .as_ref()
+            .map_or((None, None, None), |view| {
+                (view.shots, view.explosion, view.fire)
+            });
+        crate::game::particle_hook::configure(shots, explosion, fire);
+
         if settings.debug_enabled {
-            let debug =
-                self.debug_view(&settings, &snapshot, aim_active, trigger_active, ui_open);
+            let debug = self.debug_view(&settings, &snapshot, aim_active, trigger_active, ui_open);
             self.frame.debug = Some(debug);
         }
 
@@ -633,6 +676,9 @@ impl Shared {
         }
         if settings.night_mode.enabled {
             enabled.push("night");
+        }
+        if settings.impact_changer.enabled {
+            enabled.push("effects");
         }
         if settings.auto_bhop_enabled {
             enabled.push("bhop");
@@ -753,6 +799,10 @@ impl Shared {
                     collision_bvh: None,
                 };
                 game.apply_night_mode(None, &mut self.night_mode);
+                game.apply_impact_changer(None, &mut self.night_mode);
+                crate::game::light_hook::configure(self.offsets.scene_system, false, 1.0, [1.0; 3]);
+                crate::game::chams_hook::set_world_tint(None);
+                crate::game::particle_hook::configure(None, None, None);
             }
         }
 
@@ -768,6 +818,7 @@ impl Shared {
             game_thread,
         );
         crate::game::chams_hook::uninstall();
+        crate::game::particle_hook::uninstall();
         control_create_move::uninstall();
         render_hook::uninstall();
 
@@ -1374,11 +1425,16 @@ fn run() {
     offsets.world = crate::cs2::schema::resolve_world_offsets();
     match &offsets.world {
         Some(world) => logging::info(format!(
-            "night mode offsets: camera=+{:#x} volume=+{:#x} pp_exposure=+{:#x} tonemap=+{:#x}",
+            "night mode offsets: camera=+{:#x} volume=+{:#x} pp_exposure=+{:#x} tonemap=+{:#x} post_settings=+{:#x} bloom=has{:#x}/params{:#x}/strength{:#x} smoke=+{:#x}",
             world.camera_services,
             world.active_pp_volume,
             world.pp_min_exposure,
-            world.tonemap_controller
+            world.tonemap_controller,
+            world.post_settings,
+            world.resource_has_bloom,
+            world.resource_bloom_params,
+            world.bloom_strength,
+            world.smoke_color
         )),
         None => {
             logging::warn("night mode offsets: game schema unavailable, using built-in fallback");
@@ -1418,8 +1474,9 @@ fn run() {
     offsets.lighting = Some(crate::cs2::schema::resolve_lighting_offsets());
     if let Some(lighting) = &offsets.lighting {
         logging::info(format!(
-            "night sky offsets: tint=+{:#x} sun=+{:#x} fog=+{:#x} lights=+{:#x} probe=+{:#x} skybox={:#x}",
+            "night sky offsets: tint=+{:#x} material=+{:#x} sun=+{:#x} fog=+{:#x} lights=+{:#x} probe=+{:#x} skybox={:#x}",
             lighting.sky.tint,
+            lighting.sky.sky_material,
             lighting.global_light.light_color,
             lighting.fog.color,
             lighting.barn_light.brightness,
@@ -1453,6 +1510,12 @@ fn run() {
         }
     } else {
         logging::warn("chams: scene/material modules not loaded; chams disabled");
+    }
+
+    if wait_for_module("libparticles.so", Duration::from_secs(20)).is_some() {
+        crate::game::particle_hook::install();
+    } else {
+        logging::warn("particles: libparticles.so not loaded; particle recolour disabled");
     }
 
     if offsets.view_render == 0 {
@@ -1705,7 +1768,11 @@ fn target_label(snapshot: &crate::game::Snapshot, target: Option<usize>) -> Stri
     let Some(entity) = target else {
         return "--".to_owned();
     };
-    if let Some(player) = snapshot.players.iter().find(|player| player.entity == entity) {
+    if let Some(player) = snapshot
+        .players
+        .iter()
+        .find(|player| player.entity == entity)
+    {
         let relation = if player.is_local {
             "self"
         } else if player.is_enemy.unwrap_or(false) {

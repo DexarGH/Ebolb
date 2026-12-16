@@ -94,7 +94,7 @@ cargo build --release
 |---------|-------------|
 | `./inject.sh` | Find `cs2` via `pidof` and `dlopen` the library |
 | `./target/release/ebolb-diag --pid <pid>` | Report on every client signature in another process |
-| `./target/release/ebolb-diag --pid <pid> --all` | Scan every catalog module (client, scenesystem, panorama, schemasystem) |
+| `./target/release/ebolb-diag --pid <pid> --all` | Scan every catalog module (client, scenesystem, panorama, schemasystem, particles) |
 | `./target/release/ebolb-diag --pid <pid> --all --json` | Same, JSON for scripts |
 | `./target/release/ebolb-diag --list` | Print the full signature catalog and fallback offsets without attaching |
 | `./target/release/ebolb-diag --pid <pid> --json` | Same, JSON for scripts |

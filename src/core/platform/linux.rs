@@ -9,6 +9,7 @@ use super::{Module, Protection, Segment};
 
 extern "C" {
     fn mprotect(addr: *mut c_void, len: usize, prot: i32) -> i32;
+    fn munmap(addr: *mut c_void, len: usize) -> i32;
     fn mmap(
         addr: *mut c_void,
         len: usize,
@@ -25,7 +26,12 @@ const PROT_WRITE: i32 = 0x2;
 const PROT_EXEC: i32 = 0x4;
 const MAP_PRIVATE: i32 = 0x02;
 const MAP_ANONYMOUS: i32 = 0x20;
+const MAP_FIXED_NOREPLACE: i32 = 0x10_0000;
 const SC_PAGESIZE: i32 = 30;
+
+/// How far from a patched instruction the trampoline may be placed and still
+/// be reachable by a 32-bit relative branch. Kept below 2 GiB for margin.
+const RELATIVE_REACH: usize = 0x7000_0000;
 
 struct Mapping {
     start: usize,
@@ -263,6 +269,18 @@ mod tests {
     }
 
     #[test]
+    fn allocates_executable_memory_within_branch_reach() {
+        let target = alloc_executable_near as *const () as usize;
+        let memory = alloc_executable_near(target, 32).expect("near allocation");
+        let distance = memory.abs_diff(target);
+        assert!(distance <= RELATIVE_REACH);
+        assert!(is_readable(memory, 32));
+        // The mapping is meant for a rel32 branch, not just any address.
+        assert!((memory as i64 - target as i64).unsigned_abs() <= i32::MAX as u64);
+        unsafe { munmap(memory as *mut c_void, 32) };
+    }
+
+    #[test]
     fn anonymous_tail_is_not_file_backed() {
         let maps = "\
 555555554000-555555555000 r--p 00000000 fd:01 1 /tmp/libfoo.so
@@ -449,6 +467,75 @@ pub(super) fn alloc_executable(len: usize) -> Option<usize> {
     } else {
         Some(address as usize)
     }
+}
+
+/// Allocates executable memory within `RELATIVE_REACH` of `target`.
+///
+/// A call-site patch (`call rel32`) can only reach ±2 GiB, while this library
+/// is usually mapped far away from the game modules. The trampoline therefore
+/// has to live near the patched instruction. Gaps are found in
+/// `/proc/self/maps` and reserved with `MAP_FIXED_NOREPLACE`, so a racing
+/// allocation or an unmapped-but-reserved range cannot be clobbered.
+pub(super) fn alloc_executable_near(target: usize, len: usize) -> Option<usize> {
+    if target == 0 || len == 0 {
+        return None;
+    }
+    let page = page_size();
+    let len = (len + page - 1) & !(page - 1);
+    let low = target.saturating_sub(RELATIVE_REACH).max(page);
+    let high = target.saturating_add(RELATIVE_REACH);
+    if high <= low {
+        return None;
+    }
+
+    let mut occupied: Vec<(usize, usize)> = parse_maps()?
+        .into_iter()
+        .filter_map(|mapping| {
+            let start = mapping.start.max(low);
+            let end = mapping.end.min(high);
+            (start < end).then_some((start, end))
+        })
+        .collect();
+    occupied.sort_unstable();
+
+    let mut candidates = Vec::new();
+    let mut cursor = (low + page - 1) & !(page - 1);
+    for (start, end) in occupied {
+        let candidate = (cursor + page - 1) & !(page - 1);
+        if start > candidate && start - candidate >= len {
+            candidates.push(candidate);
+        }
+        cursor = cursor.max(end);
+    }
+    let candidate = (cursor + page - 1) & !(page - 1);
+    if high > candidate && high - candidate >= len {
+        candidates.push(candidate);
+    }
+
+    candidates.sort_by_key(|start| start.abs_diff(target));
+    for candidate in candidates {
+        let address = unsafe {
+            mmap(
+                candidate as *mut c_void,
+                len,
+                PROT_READ | PROT_WRITE | PROT_EXEC,
+                MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE,
+                -1,
+                0,
+            )
+        };
+        if address.is_null() || address as isize == -1 {
+            continue;
+        }
+        let actual = address as usize;
+        if actual == candidate {
+            return Some(actual);
+        }
+        // The kernel ignored the hint (an old kernel without
+        // MAP_FIXED_NOREPLACE). The result is useless for a near branch.
+        unsafe { munmap(address, len) };
+    }
+    None
 }
 
 pub(super) fn protect(address: usize, len: usize, protection: Protection) -> bool {

@@ -24,14 +24,16 @@ pub enum ModuleId {
     Scenesystem,
     Panorama,
     SchemaSystem,
+    Particles,
 }
 
 impl ModuleId {
-    pub const ALL: [ModuleId; 4] = [
+    pub const ALL: [ModuleId; 5] = [
         ModuleId::Client,
         ModuleId::Scenesystem,
         ModuleId::Panorama,
         ModuleId::SchemaSystem,
+        ModuleId::Particles,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -40,6 +42,7 @@ impl ModuleId {
             ModuleId::Scenesystem => "libscenesystem.so",
             ModuleId::Panorama => "libpanorama.so",
             ModuleId::SchemaSystem => "libschemasystem.so",
+            ModuleId::Particles => "libparticles.so",
         }
     }
 
@@ -106,6 +109,13 @@ pub fn entries() -> Vec<CatalogEntry> {
         name: "scene_draw_array",
         module: ModuleId::Scenesystem,
         spec: patterns::SCENE_DRAW_ARRAY,
+        required: false,
+    });
+
+    entries.push(CatalogEntry {
+        name: "particle_render_call",
+        module: ModuleId::Particles,
+        spec: patterns::PARTICLE_RENDER_CALL,
         required: false,
     });
 

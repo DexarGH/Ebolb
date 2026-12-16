@@ -25,6 +25,9 @@ use crate::core::platform;
 pub const SCHEMA_MODULE: &str = "libschemasystem.so";
 /// Module whose schema scope holds the physics mesh/hull layouts.
 pub const PHYSICS_MODULE: &str = "libvphysics2.so";
+/// Materialsystem schema scope, which holds the post-processing resource
+/// classes (`PostProcessingResource_t` and its bloom parameters).
+pub const MATERIALS_MODULE: &str = "libmaterialsystem2.so";
 
 /// `mov rax, [rip+disp32]; lea rdx, [rip+disp32]; mov r9, r13` — the global
 /// `SchemaSystem*` loader.
@@ -423,6 +426,18 @@ pub struct WorldOffsets {
     pub pp_smoothing: i32,
     /// `C_PostProcessingVolume::m_bExposureControl`.
     pub pp_exposure_control: i32,
+    /// `C_PostProcessingVolume::m_hPostSettings` (a `CStrongHandle` to the
+    /// map's `PostProcessingResource_t`).
+    pub post_settings: i32,
+    /// `PostProcessingResource_t::m_bHasBloomParams`.
+    pub resource_has_bloom: i32,
+    /// `PostProcessingResource_t::m_bloomParams` (the embedded bloom struct).
+    pub resource_bloom_params: i32,
+    /// `PostProcessingBloomParameters_t::m_flBloomStrength`.
+    pub bloom_strength: i32,
+    /// `C_SmokeGrenadeProjectile::m_vSmokeColor` (a `Vector` used by the smoke
+    /// renderer, so writing it recolours a live smoke cloud).
+    pub smoke_color: i32,
     /// `C_TonemapController2::m_flAutoExposureMin`.
     pub tm_min_exposure: i32,
     /// `C_TonemapController2::m_flAutoExposureMax`.
@@ -450,6 +465,17 @@ impl WorldOffsets {
             pp_fade_down: 0x11b4,
             pp_smoothing: 0x11b8,
             pp_exposure_control: 0x11bd,
+            // Bloom lives in the post-processing resource, not in the volume.
+            // The live materialsystem2 schema is preferred; these are the
+            // known Windows/Linux layout values for the current build.
+            post_settings: 0x1190,
+            resource_has_bloom: 0x40,
+            resource_bloom_params: 0x44,
+            // Offset is relative to `m_bloomParams`, so the absolute field is
+            // `0x44 + 0x4 = 0x48` in the resource.
+            bloom_strength: 0x4,
+            // Resolved from the live client schema (absent in the 0 fallback).
+            smoke_color: 0,
             // Linux `C_TonemapController2` layout (the old 0x6xx values were
             // the Windows one and landed outside the entity).
             tm_min_exposure: 0x77c,
@@ -484,6 +510,14 @@ impl WorldOffsets {
         merge(&mut self.pp_fade_down, fallback.pp_fade_down);
         merge(&mut self.pp_smoothing, fallback.pp_smoothing);
         merge(&mut self.pp_exposure_control, fallback.pp_exposure_control);
+        merge(&mut self.post_settings, fallback.post_settings);
+        merge(&mut self.resource_has_bloom, fallback.resource_has_bloom);
+        merge(
+            &mut self.resource_bloom_params,
+            fallback.resource_bloom_params,
+        );
+        merge(&mut self.bloom_strength, fallback.bloom_strength);
+        merge(&mut self.smoke_color, fallback.smoke_color);
         merge(&mut self.tm_min_exposure, fallback.tm_min_exposure);
         merge(&mut self.tm_max_exposure, fallback.tm_max_exposure);
         merge(&mut self.tm_adapt_up, fallback.tm_adapt_up);
@@ -491,8 +525,13 @@ impl WorldOffsets {
         merge(&mut self.tm_smoothing, fallback.tm_smoothing);
     }
 
-    fn from_scope(scope: &ModuleScope) -> Self {
+    fn from_scope(scope: &ModuleScope, materials: Option<&ModuleScope>) -> Self {
         let field = |class: &str, name: &str| scope.offset(class, name).unwrap_or(0);
+        let material_field = |class: &str, name: &str| {
+            materials
+                .and_then(|scope| scope.offset(class, name))
+                .unwrap_or(0)
+        };
         Self {
             camera_services: field("C_BasePlayerPawn", "m_pCameraServices"),
             active_pp_volume: field("CPlayer_CameraServices", "m_hActivePostProcessingVolume"),
@@ -504,6 +543,11 @@ impl WorldOffsets {
             pp_fade_down: field("C_PostProcessingVolume", "m_flExposureFadeSpeedDown"),
             pp_smoothing: field("C_PostProcessingVolume", "m_flTonemapEVSmoothingRange"),
             pp_exposure_control: field("C_PostProcessingVolume", "m_bExposureControl"),
+            post_settings: field("C_PostProcessingVolume", "m_hPostSettings"),
+            resource_has_bloom: material_field("PostProcessingResource_t", "m_bHasBloomParams"),
+            resource_bloom_params: material_field("PostProcessingResource_t", "m_bloomParams"),
+            bloom_strength: material_field("PostProcessingBloomParameters_t", "m_flBloomStrength"),
+            smoke_color: field("C_SmokeGrenadeProjectile", "m_vSmokeColor"),
             tm_min_exposure: field("C_TonemapController2", "m_flAutoExposureMin"),
             tm_max_exposure: field("C_TonemapController2", "m_flAutoExposureMax"),
             tm_adapt_up: field("C_TonemapController2", "m_flExposureAdaptationSpeedUp"),
@@ -546,6 +590,14 @@ pub struct SkyOffsets {
     pub start_disabled: i32,
     /// `C_EnvSky::m_bEnabled`.
     pub enabled: i32,
+    /// `C_EnvSky::m_hSkyMaterial` (`CStrongHandle<InfoForResourceTypeIMaterial2>`).
+    /// Zero when the runtime schema does not expose the field.
+    pub sky_material: i32,
+    /// `C_EnvSky::m_hSkyMaterialLightingOnly` — the material the sky uses for
+    /// the light it casts on the map. The renderer reads it separately from
+    /// `m_hSkyMaterial`, so a skybox swap has to write both. Zero when the
+    /// runtime schema does not expose the field.
+    pub sky_material_lighting: i32,
 }
 
 /// Offset of the embedded `CGlobalLightBase` inside `C_GlobalLight`.
@@ -658,6 +710,9 @@ pub struct BarnLightOffsets {
     pub direct_light: i32,
     /// `C_BarnLight::m_flFogStrength` — the volumetric halo around the light.
     pub fog_strength: i32,
+    /// `C_BarnLight::m_Color` — the emitted light colour (RGBA bytes). Zero
+    /// when the runtime schema does not expose the field.
+    pub color: i32,
 }
 
 impl LightingOffsets {
@@ -671,6 +726,9 @@ impl LightingOffsets {
                 brightness: 0x103c,
                 start_disabled: 0x1030,
                 enabled: 0x1054,
+                // `ForceUpdateSkybox` checks this handle at +0x1020.
+                sky_material: 0x1020,
+                sky_material_lighting: 0,
             },
             global_light: GlobalLightOffsets {
                 angles: GLOBAL_LIGHT_BASE_OFFSET + 0x20,
@@ -718,6 +776,7 @@ impl LightingOffsets {
                 brightness_scale: 0x1034,
                 direct_light: 0x1038,
                 fog_strength: 0x118c,
+                color: 0,
             },
             probe: ProbeOffsets {
                 color: 0x898,
@@ -739,6 +798,11 @@ impl LightingOffsets {
         merge(&mut self.sky.brightness, fallback.sky.brightness);
         merge(&mut self.sky.start_disabled, fallback.sky.start_disabled);
         merge(&mut self.sky.enabled, fallback.sky.enabled);
+        merge(&mut self.sky.sky_material, fallback.sky.sky_material);
+        merge(
+            &mut self.sky.sky_material_lighting,
+            fallback.sky.sky_material_lighting,
+        );
 
         merge(&mut self.global_light.angles, fallback.global_light.angles);
         merge(
@@ -854,6 +918,7 @@ impl LightingOffsets {
             &mut self.barn_light.fog_strength,
             fallback.barn_light.fog_strength,
         );
+        merge(&mut self.barn_light.color, fallback.barn_light.color);
 
         merge(&mut self.probe.color, fallback.probe.color);
         merge(&mut self.probe.brightness, fallback.probe.brightness);
@@ -879,7 +944,8 @@ impl LightingOffsets {
             .unwrap_or(GLOBAL_LIGHT_BASE_OFFSET);
         let light = |name: &str| {
             if let Some(absolute) = scope
-                .offset("C_GlobalLight", name)
+                .offset("C_LightEnvironmentEntity", name)
+                .or_else(|| scope.offset("C_GlobalLight", name))
                 .or_else(|| scope.offset("CEnvGlobalLight", name))
             {
                 return absolute;
@@ -906,6 +972,8 @@ impl LightingOffsets {
                 brightness: sky("m_flBrightnessScale"),
                 start_disabled: sky("m_bStartDisabled"),
                 enabled: sky("m_bEnabled"),
+                sky_material: sky("m_hSkyMaterial"),
+                sky_material_lighting: sky("m_hSkyMaterialLightingOnly"),
             },
             global_light: GlobalLightOffsets {
                 angles: light("m_SpotLightAngles"),
@@ -953,6 +1021,7 @@ impl LightingOffsets {
                 brightness_scale: barn("m_flBrightnessScale"),
                 direct_light: barn("m_nDirectLight"),
                 fog_strength: barn("m_flFogStrength"),
+                color: barn("m_Color"),
             },
             probe: ProbeOffsets {
                 color: probe("m_Entity_Color"),
@@ -995,7 +1064,8 @@ pub fn resolve_world_offsets() -> Option<WorldOffsets> {
 
     let schema = Schema::new(&Reader::new(), schema_system)?;
     let client = schema.library(CLIENT_MODULE)?;
-    let mut offsets = WorldOffsets::from_scope(client);
+    let materials = schema.library(MATERIALS_MODULE);
+    let mut offsets = WorldOffsets::from_scope(client, materials);
     offsets.fill_missing(&WorldOffsets::fallback());
     offsets.is_ready().then_some(offsets)
 }
@@ -1104,6 +1174,34 @@ pub fn punch_classes_remote(
     process: std::sync::Arc<platform::Process>,
     schema_system: usize,
 ) -> Vec<(String, Vec<(String, i32)>)> {
+    classes_remote(process, schema_system, |name| {
+        name.to_ascii_lowercase().contains("punch")
+    })
+}
+
+/// Field tables of every lighting-related client class in another process.
+///
+/// The filter also includes scene-system classes so the offset dumper can show
+/// the light-data layout next to the entity fields.
+pub fn lighting_classes_remote(
+    process: std::sync::Arc<platform::Process>,
+    schema_system: usize,
+) -> Vec<(String, Vec<(String, i32)>)> {
+    classes_remote(process, schema_system, |name| {
+        is_lighting_class_name(name)
+            || name.to_ascii_lowercase().contains("scene")
+            || name.to_ascii_lowercase().contains("envsky")
+    })
+}
+
+/// Every client class whose name matches `filter`, with fields sorted by
+/// offset. Used by the read-only CLI tools to inspect the live schema without
+/// injecting the runtime.
+pub fn classes_remote(
+    process: std::sync::Arc<platform::Process>,
+    schema_system: usize,
+    filter: impl Fn(&str) -> bool,
+) -> Vec<(String, Vec<(String, i32)>)> {
     let reader = Reader::remote(process);
     let Some(schema) = Schema::new(&reader, schema_system) else {
         return Vec::new();
@@ -1115,7 +1213,7 @@ pub fn punch_classes_remote(
     let mut classes: Vec<(String, Vec<(String, i32)>)> = client
         .classes
         .iter()
-        .filter(|(name, _)| name.to_ascii_lowercase().contains("punch"))
+        .filter(|(name, _)| filter(name))
         .map(|(name, class)| {
             let mut fields: Vec<(String, i32)> = class
                 .fields

@@ -89,6 +89,17 @@ mod linux {
             .add(2)
             .read();
 
+    // Particles
+    /// The single `call` to the `CParticleCollection` submit routine inside
+    /// `libparticles.so`'s recursive render walk.
+    ///
+    /// `mov -0x34(%rbp),%ecx; mov %r15,%rdx; mov %r13,%rsi; mov %r12,%rdi;
+    /// call rel32`. The call site is patched, not the callee prologue, so the
+    /// original body stays intact and no instruction needs relocating. `add`
+    /// points at the `E8` opcode.
+    pub const PARTICLE_RENDER_CALL: PatternSpec =
+        PatternSpec::new("8B 4D CC 4C 89 FA 4C 89 EE 4C 89 E7 E8 ? ? ? ? 41 80 7D 3C").add(12);
+
     // Scene objects (chams)
     /// `CAggregateSceneObjectDesc::DrawArray` in `libscenesystem.so`.
     pub const SCENE_DRAW_ARRAY: PatternSpec = PatternSpec::new(
@@ -188,5 +199,12 @@ mod linux {
     /// sub rsp, 0xd8; cmpq $0, 0x1020(rdi)` (the material handle check).
     pub const NIGHT_SKYBOX_UPDATE: PatternSpec = PatternSpec::new(
         "55 48 89 E5 41 57 41 56 41 55 41 54 53 48 89 FB 48 81 EC D8 00 00 00 48 83 BF 20 10 00 00 00",
+    );
+    /// Loose variant of [`NIGHT_SKYBOX_UPDATE`]: a game update can change the
+    /// pushed registers or the stack size, but the material-handle check on
+    /// `0x1020(%rdi)` stays. Without this fallback the sky tint and the sky
+    /// material selection silently do nothing after such an update.
+    pub const NIGHT_SKYBOX_UPDATE_FALLBACK: PatternSpec = PatternSpec::new(
+        "55 48 89 E5 41 ? 41 ? 41 ? 41 ? 53 48 89 FB 48 81 EC ? ? ? ? 48 83 BF 20 10 00 00 00",
     );
 }

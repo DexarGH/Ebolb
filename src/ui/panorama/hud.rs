@@ -626,11 +626,11 @@ fn js_str(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::profile::ProfileRow;
     use crate::features::{
         BombTimerView, DebugCombatRow, DebugView, GameInfoView, PlantAlertView, PlayerBox,
         SpectatorView,
     };
-    use crate::core::profile::ProfileRow;
 
     #[test]
     fn empty_frame_hides_everything() {

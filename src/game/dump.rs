@@ -202,6 +202,7 @@ impl Game<'_> {
             );
             let _ = writeln!(out, "barn_light.direct_light = {:#x}", barn.direct_light);
             let _ = writeln!(out, "barn_light.fog_strength = {:#x}", barn.fog_strength);
+            let _ = writeln!(out, "barn_light.color = {:#x}", barn.color);
             let probe = &lighting.probe;
             let _ = writeln!(out, "probe.color = {:#x}", probe.color);
             let _ = writeln!(out, "probe.brightness = {:#x}", probe.brightness);

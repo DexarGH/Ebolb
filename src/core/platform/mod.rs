@@ -318,3 +318,9 @@ pub unsafe fn protect(address: usize, len: usize, protection: Protection) -> boo
 pub fn alloc_executable(len: usize) -> Option<usize> {
     imp::alloc_executable(len)
 }
+
+/// Allocates RWX memory within ±2 GiB of `target` so a 32-bit relative branch
+/// from a module to the trampoline can reach it.
+pub fn alloc_executable_near(target: usize, len: usize) -> Option<usize> {
+    imp::alloc_executable_near(target, len)
+}

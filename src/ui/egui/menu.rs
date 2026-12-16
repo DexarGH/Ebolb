@@ -5,7 +5,7 @@
 //! [`Config::set_key`], so the rest of the runtime does not care which renderer
 //! produced the change.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use egui::{
     pos2, vec2, Align, Align2, Area, Color32, CornerRadius, FontFamily, FontId, Frame, Layout,
@@ -22,7 +22,6 @@ use super::i18n::{self, tr, tr_owned};
 
 const KEY_MODES: &[(&str, &str)] = &[("hold", "Hold"), ("toggle", "Toggle")];
 const ARROW_COLOR_MODES: &[(&str, &str)] = &[("player", "Player"), ("custom", "Custom")];
-
 const CHOICE_WIDTH: f32 = 210.0;
 
 const PICKER_SV: f32 = 176.0;
@@ -1255,7 +1254,8 @@ fn setting_key(setting: &Setting) -> &str {
         | Setting::Choice { key, .. }
         | Setting::Keybind { key, .. }
         | Setting::Number { key, .. }
-        | Setting::Color { key, .. } => key,
+        | Setting::Color { key, .. }
+        | Setting::Text { key, .. } => key,
     }
 }
 
@@ -1271,7 +1271,8 @@ fn setting_row(
         | Setting::Choice { label, .. }
         | Setting::Keybind { label, .. }
         | Setting::Number { label, .. }
-        | Setting::Color { label, .. } => *label,
+        | Setting::Color { label, .. }
+        | Setting::Text { label, .. } => *label,
     };
     let row_height = 34.0;
     let (rect, _) =
@@ -1359,6 +1360,16 @@ fn setting_row(
                 if text != current {
                     config_set(config, key, text, action);
                 }
+            }
+        }
+        Setting::Text { key, value, .. } => {
+            let mut text = value.clone();
+            let response = child.add_sized(
+                [210.0, 28.0],
+                egui::TextEdit::singleline(&mut text).hint_text("map name"),
+            );
+            if open && response.lost_focus() && text != *value {
+                config_set(config, key, &text, action);
             }
         }
         Setting::Color { key, value, .. } => {
@@ -1637,6 +1648,23 @@ fn choice_value(
         return;
     }
 
+    // Long lists (the skybox selector has every installed map) no longer fit on
+    // a 1080p screen as one column, so spread them over three and keep the
+    // popup inside the screen with a scroll area.
+    let columns = if options.len() > 9 {
+        3
+    } else if options.len() > 4 {
+        2
+    } else {
+        1
+    };
+    let item_width = if columns > 1 {
+        (CHOICE_WIDTH * 0.8).floor()
+    } else {
+        CHOICE_WIDTH
+    };
+    let popup_width = item_width * columns as f32;
+    let max_height = (ui.ctx().content_rect().height() * 0.6).max(140.0);
     let frame = Frame::default()
         .fill(PANEL)
         .stroke(Stroke::new(1.0, BORDER))
@@ -1644,41 +1672,51 @@ fn choice_value(
         .inner_margin(Margin::symmetric(0, 4));
     egui::Popup::menu(&response)
         .id(egui::Id::unique(("vk_choice_popup", key)))
-        .width(CHOICE_WIDTH)
+        .width(popup_width)
         .align(egui::RectAlign::BOTTOM_END)
         .gap(2.0)
         .frame(frame)
         .show(|ui| {
-            ui.set_min_width(CHOICE_WIDTH);
-            for (candidate, label) in options {
-                let selected = *candidate == value;
-                let (item, response) =
-                    ui.allocate_exact_size(Vec2::new(CHOICE_WIDTH, 28.0), Sense::click());
-                let hover = ui.ctx().animate_bool_with_time(
-                    response.id.with("hover"),
-                    response.hovered(),
-                    0.1,
-                );
-                let fill = if selected {
-                    ACCENT_BG
-                } else if hover > 0.0 {
-                    Color32::from_white_alpha((8.0 * hover) as u8)
-                } else {
-                    Color32::TRANSPARENT
-                };
-                ui.painter().rect_filled(item, CornerRadius::ZERO, fill);
-                ui.painter().text(
-                    item.center(),
-                    Align2::CENTER_CENTER,
-                    tr(*label),
-                    body_font(13.0),
-                    if selected { ACCENT } else { TEXT },
-                );
-                if response.clicked() {
-                    config_set(config, key, candidate, action);
-                    ui.close();
-                }
-            }
+            ui.set_min_width(popup_width);
+            egui::ScrollArea::vertical()
+                .max_height(max_height)
+                .show(ui, |ui| {
+                    for row in options.chunks(columns) {
+                        ui.horizontal(|ui| {
+                            for (candidate, label) in row {
+                                let selected = *candidate == value;
+                                let (item, response) = ui.allocate_exact_size(
+                                    Vec2::new(item_width, 28.0),
+                                    Sense::click(),
+                                );
+                                let hover = ui.ctx().animate_bool_with_time(
+                                    response.id.with("hover"),
+                                    response.hovered(),
+                                    0.1,
+                                );
+                                let fill = if selected {
+                                    ACCENT_BG
+                                } else if hover > 0.0 {
+                                    Color32::from_white_alpha((8.0 * hover) as u8)
+                                } else {
+                                    Color32::TRANSPARENT
+                                };
+                                ui.painter().rect_filled(item, CornerRadius::ZERO, fill);
+                                ui.painter().text(
+                                    item.center(),
+                                    Align2::CENTER_CENTER,
+                                    tr(*label),
+                                    body_font(13.0),
+                                    if selected { ACCENT } else { TEXT },
+                                );
+                                if response.clicked() {
+                                    config_set(config, key, candidate, action);
+                                    ui.close();
+                                }
+                            }
+                        });
+                    }
+                });
         });
 }
 
@@ -2002,6 +2040,11 @@ enum Setting {
         key: String,
         value: [u8; 3],
     },
+    Text {
+        label: &'static str,
+        key: String,
+        value: String,
+    },
 }
 
 fn build(config: &Config) -> Vec<Tab> {
@@ -2023,45 +2066,30 @@ fn build(config: &Config) -> Vec<Tab> {
             label: "World",
             modules: vec![module(
                 "Night Mode",
-                "Night sky, sun, fog and map lights",
+                "Dark world, dead sun, night sky",
                 "night_mode.enabled",
                 config.night_mode.enabled,
                 vec![
-                    number(
-                        "Brightness",
-                        "night_mode.brightness",
-                        config.night_mode.brightness,
-                        0.01,
-                        1.0,
-                        0.01,
-                        2,
-                        "",
+                    color_f(
+                        "Walls color",
+                        "night_mode.walls_color",
+                        config.night_mode.walls_color,
                     ),
-                    number(
-                        "Compensation",
-                        "night_mode.compensation",
-                        config.night_mode.compensation,
-                        -2.0,
-                        2.0,
-                        0.05,
-                        2,
-                        "",
+                    color_f(
+                        "Light color",
+                        "night_mode.light_color",
+                        config.night_mode.light_color,
                     ),
-                    flag(
-                        "Post-processing (exposure)",
-                        "night_mode.post_processing",
-                        config.night_mode.post_processing,
+                    color_f(
+                        "Skybox color",
+                        "night_mode.skybox_color",
+                        config.night_mode.skybox_color,
                     ),
-                    flag("Night sky", "night_mode.sky", config.night_mode.sky),
-                    flag(
-                        "Dim map lights",
-                        "night_mode.lights",
-                        config.night_mode.lights,
-                    ),
-                    flag(
-                        "Dim world lighting",
-                        "night_mode.world_light",
-                        config.night_mode.world_light,
+                    choice(
+                        "Skybox map",
+                        "night_mode.skybox_map",
+                        config.night_mode.skybox_map.clone(),
+                        skybox_maps(),
                     ),
                 ],
             )],
@@ -2140,6 +2168,42 @@ fn build(config: &Config) -> Vec<Tab> {
                     "grenade_predict.enabled",
                     config.grenade_predict_enabled,
                     Vec::new(),
+                ),
+                module(
+                    "Impact changer",
+                    "Recolor shots, explosions, fire and smoke",
+                    "impact_changer.enabled",
+                    config.impact_changer.enabled,
+                    vec![
+                        flag("Shots", "impact_changer.shots", config.impact_changer.shots),
+                        color_f(
+                            "Shots color",
+                            "impact_changer.shots_color",
+                            config.impact_changer.shots_color,
+                        ),
+                        flag(
+                            "Explosions",
+                            "impact_changer.explosion",
+                            config.impact_changer.explosion,
+                        ),
+                        color_f(
+                            "Explosion color",
+                            "impact_changer.explosion_color",
+                            config.impact_changer.explosion_color,
+                        ),
+                        flag("Fire", "impact_changer.fire", config.impact_changer.fire),
+                        color_f(
+                            "Fire color",
+                            "impact_changer.fire_color",
+                            config.impact_changer.fire_color,
+                        ),
+                        flag("Smoke", "impact_changer.smoke", config.impact_changer.smoke),
+                        color_f(
+                            "Smoke color",
+                            "impact_changer.smoke_color",
+                            config.impact_changer.smoke_color,
+                        ),
+                    ],
                 ),
             ],
         },
@@ -2485,6 +2549,69 @@ fn color(label: &'static str, key: impl Into<String>, value: [u8; 3]) -> Setting
     }
 }
 
+/// Float colour (0..1 per channel) rendered with the byte-based colour widget.
+fn color_f(label: &'static str, key: impl Into<String>, value: [f32; 3]) -> Setting {
+    color(
+        label,
+        key,
+        [
+            (value[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+            (value[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+            (value[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+        ],
+    )
+}
+
+/// Map ids discovered from the installed `csgo/maps/*.vpk` files. Leaked once
+/// so the egui choice control can keep the `&'static` options it expects.
+fn skybox_maps() -> &'static [(&'static str, &'static str)] {
+    static MAPS: OnceLock<Vec<(&'static str, &'static str)>> = OnceLock::new();
+    MAPS.get_or_init(|| {
+        let mut maps = vec![("", "Current map")];
+        let root = std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(|p| p.to_path_buf()))
+            .and_then(|bin| bin.parent().map(|p| p.to_path_buf()))
+            .and_then(|game| game.parent().map(|p| p.to_path_buf()))
+            .map(|game| game.join("csgo/maps"));
+        if let Some(root) = root {
+            if let Ok(entries) = std::fs::read_dir(root) {
+                let mut names: Vec<String> = entries
+                    .filter_map(Result::ok)
+                    .filter_map(|entry| {
+                        let name = entry.file_name().into_string().ok()?;
+                        let stem = name.strip_suffix(".vpk")?;
+                        let lower = stem.to_ascii_lowercase();
+                        (lower.starts_with("de_")
+                            || lower.starts_with("cs_")
+                            || lower.starts_with("ar_")
+                            || lower.starts_with("dz_")
+                            || lower.starts_with("gd_"))
+                        .then_some(stem.to_owned())
+                    })
+                    .collect();
+                names.sort();
+                names.dedup();
+                for name in names {
+                    maps.push((
+                        Box::leak(name.clone().into_boxed_str()),
+                        Box::leak(name.into_boxed_str()),
+                    ));
+                }
+            }
+        }
+        maps
+    })
+}
+
+fn text(label: &'static str, key: impl Into<String>, value: impl Into<String>) -> Setting {
+    Setting::Text {
+        label,
+        key: key.into(),
+        value: value.into(),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn number(
     label: &'static str,
@@ -2715,7 +2842,8 @@ mod tests {
                         | Setting::Choice { key, .. }
                         | Setting::Keybind { key, .. }
                         | Setting::Number { key, .. }
-                        | Setting::Color { key, .. } => keys.push(key),
+                        | Setting::Color { key, .. }
+                        | Setting::Text { key, .. } => keys.push(key),
                     }
                 }
             }

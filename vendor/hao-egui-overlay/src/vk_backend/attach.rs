@@ -372,7 +372,9 @@ unsafe extern "C" fn attach_create_swapchain(
     let Some(ds) = map.as_ref() else {
         // The device could not be captured (setup failed or raced). Let the
         // game keep its swapchain instead of forcing another recreate.
-        tracing::error!("hao-egui-overlay: no captured device; skipping overlay for this swapchain");
+        tracing::error!(
+            "hao-egui-overlay: no captured device; skipping overlay for this swapchain"
+        );
         return result;
     };
     let images = match ds.swapchain_fn.get_swapchain_images(*swapchain) {

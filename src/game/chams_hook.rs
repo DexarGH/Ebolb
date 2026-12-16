@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::ffi::{c_char, c_void, CString};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use crate::config::ChamsStyle;
@@ -13,6 +13,21 @@ const MESH_SCENE_ANIMATABLE: usize = 0x18;
 const MESH_MATERIAL: usize = 0x20;
 const MESH_MATERIAL2: usize = 0x28;
 const MESH_COLOR: usize = 0x50;
+/// Static aggregate objects: the per-instance colour at `m_pData[i] + 0x30` is
+/// the multiplier the world shaders actually read. The mesh colour above is
+/// ignored by world materials, so tinting it has no visible effect.
+/// Linux layout (verified live): count `+0x138`, data `+0x140`, stride `0x38`
+/// (3x4 transform + RGBA at `+0x30`). A second, mirrored array sits at
+/// `+0x150`/`+0x150+8` with stride `0x50` and RGBA at `+0x28`.
+const AGGREGATE_COUNT: usize = 0x138;
+const AGGREGATE_DATA: usize = 0x140;
+const AGGREGATE_DATA_STRIDE: usize = 0x38;
+const AGGREGATE_DATA_COLOR: usize = 0x30;
+const AGGREGATE2_COUNT: usize = 0x150;
+const AGGREGATE2_DATA: usize = 0x158;
+const AGGREGATE2_DATA_STRIDE: usize = 0x50;
+const AGGREGATE2_DATA_COLOR: usize = 0x28;
+const MAX_AGGREGATE_INSTANCES: i32 = 1 << 20;
 const SCENE_OWNERS: [usize; 2] = [0xB8, 0xC0];
 const SCENE_FLAGS: usize = 0x78;
 const SCENE_FLAG_PVS: u32 = 1 << 3;
@@ -26,6 +41,18 @@ const ANIMATABLE_RENDER_SLOT: usize = 1;
 /// hooking it lets both passes share one sorted buffer instead of interleaving
 /// per part like `DrawArray` does.
 const GENERATE_PRIMITIVES_SLOT: usize = 4;
+/// `DrawAggregateSceneObjectArray` (UnknownCheats' aggregate-colour method).
+/// On Linux it rebuilds one `0x20`-stride light-data vector per scene object
+/// and writes the final colours into `entry + 0`. Those entries drive the baked
+/// lightmaps, so tinting them reaches the half the per-instance mesh colour
+/// cannot. The object pointer vector spans `this+0x148 .. this+0x948`.
+const AGGREGATE_LIGHT_SLOT: usize = 8;
+const LIGHT_OBJECT_BEGIN: usize = 0x148;
+const LIGHT_OBJECT_END: usize = 0x948;
+const LIGHT_DATA_COUNT: usize = 0x38;
+const LIGHT_DATA_PTR: usize = 0x40;
+const LIGHT_DATA_STRIDE: usize = 0x20;
+const MAX_LIGHT_ENTRIES: i32 = 1 << 20;
 const ENTITY_OWNER: usize = 0x698;
 const ENTITY_READ_SPAN: usize = 0x1800;
 const UTIL_VECTOR_SIZE: usize = 0x00;
@@ -219,6 +246,9 @@ type DrawArray = unsafe extern "C" fn(
 );
 type GeneratePrimitives =
     unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, *mut c_void) -> bool;
+/// `CAggregateSceneObjectDesc` slot 8. The return value is forwarded unchanged
+/// in case the real method returns one.
+type AggregateLight = unsafe extern "C" fn(*mut c_void) -> usize;
 type CreateInterface = unsafe extern "C" fn(*const c_char, *mut i32) -> *mut c_void;
 type LoadKv3 = unsafe extern "C" fn(
     *mut c_void,
@@ -230,6 +260,7 @@ type LoadKv3 = unsafe extern "C" fn(
 ) -> bool;
 type CreateMaterial =
     unsafe extern "C" fn(*mut c_void, *const c_char, *mut c_void, u32, u32) -> *mut *mut c_void;
+type FindMaterial = unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut usize;
 
 #[repr(C)]
 struct Kv3Id {
@@ -288,8 +319,11 @@ static STATE: OnceLock<State> = OnceLock::new();
 static ORIGINAL_DRAW: AtomicUsize = AtomicUsize::new(0);
 static ORIGINAL_ANIMATABLE: AtomicUsize = AtomicUsize::new(0);
 static ORIGINAL_GENERATE: AtomicUsize = AtomicUsize::new(0);
+static ORIGINAL_AGGREGATE: AtomicUsize = AtomicUsize::new(0);
 static GENERATE_ACTIVE: AtomicBool = AtomicBool::new(false);
 static GENERATE_HOOK_CALLED: AtomicBool = AtomicBool::new(false);
+static AGGREGATE_HOOK_CALLED: AtomicBool = AtomicBool::new(false);
+static LIGHT_DATA_LOGGED: AtomicBool = AtomicBool::new(false);
 static INSTALLED: AtomicBool = AtomicBool::new(false);
 static INSTALL_LOCK: Mutex<()> = Mutex::new(());
 /// `(vtable entry, original function)` for every slot `install` patched.
@@ -298,6 +332,8 @@ static DRAW_HOOK_CALLED: AtomicBool = AtomicBool::new(false);
 static ANIMATABLE_HOOK_CALLED: AtomicBool = AtomicBool::new(false);
 static TARGETS_LOGGED: AtomicBool = AtomicBool::new(false);
 static TARGETS_ACTIVE: AtomicBool = AtomicBool::new(false);
+static WORLD_TINT: AtomicU32 = AtomicU32::new(0);
+static WORLD_TINT_LOGGED: AtomicBool = AtomicBool::new(false);
 static PVS_DISABLED: AtomicBool = AtomicBool::new(false);
 static MATCH_LOGGED: AtomicBool = AtomicBool::new(false);
 static ANIMATABLE_MATCH_LOGGED: AtomicBool = AtomicBool::new(false);
@@ -446,6 +482,25 @@ pub fn install() -> bool {
                         "chams: patched generate primitives entry {generate_entry:#x} (slot {GENERATE_PRIMITIVES_SLOT}) func={original:#x}"
                     ));
                 }
+            }
+        }
+    }
+    if let Some(entry) =
+        find_vtable_entry_for_type(&scenesystem, VTABLE_TYPE_NAME, AGGREGATE_LIGHT_SLOT)
+    {
+        if let Some(original) = unsafe { platform::read::<usize>(entry) } {
+            if original != 0
+                && patch_vtable_entry(entry, aggregate_light_hook as *const () as usize)
+            {
+                ORIGINAL_AGGREGATE.store(original, Ordering::Release);
+                PATCHED
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .push((entry, original));
+                patched += 1;
+                logging::info(format!(
+                    "chams: patched aggregate light entry {entry:#x} (slot {AGGREGATE_LIGHT_SLOT}) func={original:#x}"
+                ));
             }
         }
     }
@@ -1014,6 +1069,157 @@ fn patch_vtable_entry(entry: usize, replacement: usize) -> bool {
     written
 }
 
+/// Loads an existing `.vmat` resource through the material system.
+///
+/// Returns the `CStrongHandle` binding pointer the engine stores in strong
+/// handle fields (for example `C_EnvSky::m_hSkyMaterial`). vtable[14] is
+/// `FindOrCreateFromResource`. A material whose archive is not mounted looks
+/// up the error material and is rejected. On this Linux build the
+/// method takes only the resource name and returns the binding, so do not pass
+/// an output pointer: the disassembly of `libmaterialsystem2.so` builds the
+/// resource name from the second argument.
+pub fn find_material(path: &str) -> Option<usize> {
+    let materialsystem = platform::find_module("libmaterialsystem2.so")?;
+    let system = create_interface(&materialsystem)?;
+    let ranges = platform::readable_ranges();
+    let vtable = unsafe { platform::read::<usize>(system) }?;
+    let slot = vtable.checked_add(14 * std::mem::size_of::<usize>())?;
+    if !platform::contains_readable(&ranges, slot, std::mem::size_of::<usize>()) {
+        return None;
+    }
+    let function = unsafe { platform::read::<usize>(slot) }?;
+    if function == 0 {
+        return None;
+    }
+    let find: FindMaterial = unsafe { std::mem::transmute(function) };
+    // The resource system wants the uncompiled `.vmat` name; it appends `_c`
+    // itself. Passing `...vmat_c` makes it abort with "Resource name ...
+    // has the incorrect extension vmat_c (expected vmat)". A material that is
+    // not in the active manifest still resolves to the error material, which
+    // is why callers precache first and any error binding is rejected below.
+    let error_material = error_material(system, find);
+    let base = path
+        .trim()
+        .strip_suffix("_c")
+        .unwrap_or_else(|| path.trim())
+        .to_owned();
+    let mut candidates = vec![base.clone()];
+    if let Some(short) = base.strip_prefix("materials/") {
+        candidates.push(short.to_owned());
+    }
+    for candidate in candidates {
+        let Ok(name) = CString::new(candidate.as_str()) else {
+            continue;
+        };
+        let binding = unsafe { find(system as *mut c_void, name.as_ptr()) } as usize;
+        if binding == 0 {
+            continue;
+        }
+        // Only hand a binding back when it points at readable material memory:
+        // writing a stale pointer into `m_hSkyMaterial` crashes the renderer.
+        if !platform::is_readable(binding, std::mem::size_of::<usize>()) {
+            logging::warn(format!(
+                "skybox: material {candidate} returned an unreadable binding {binding:#x}"
+            ));
+            continue;
+        }
+        let material = unsafe { platform::read::<usize>(binding) }.unwrap_or(0);
+        if material == 0 {
+            logging::warn(format!(
+                "skybox: material {candidate} binding {binding:#x} has no material yet"
+            ));
+            continue;
+        }
+        if error_material != 0 && material == error_material {
+            logging::warn(format!(
+                "skybox: material {candidate} resolved to the error material"
+            ));
+            continue;
+        }
+        // Keep the resource binding alive while `C_EnvSky` points at it.
+        if let Some(count) = unsafe { platform::read::<u32>(binding + 0x20) } {
+            let _ = unsafe { platform::write::<u32>(binding + 0x20, count.saturating_add(1)) };
+        }
+        logging::info(format!(
+            "skybox: loaded material {candidate} binding={binding:#x}"
+        ));
+        return Some(binding);
+    }
+    logging::warn(format!("skybox: material not found: {path}"));
+    None
+}
+
+/// Loads a material resource from the archives into the active resource
+/// manifest before `FindOrCreateFromResource` looks it up.
+///
+/// Materials that ship in `pak01` but belong to another map are not in the
+/// running map's manifest, so ordinary lookup returns the error material and
+/// even a custom KV3 material ends up with a missing texture. Calling
+/// `CResourceSystem::PreCache` (vtable slot 40) with the same buffer-string
+/// wrapper that `FindOrCreateFromResource` builds makes the resource and its
+/// dependencies resident.
+pub fn precache_material(path: &str) -> bool {
+    let Some(module) = platform::find_module("libmaterialsystem2.so") else {
+        return false;
+    };
+    let ranges = platform::readable_ranges();
+    let Some(init_addr) = module.base().checked_add(0x1778f0) else {
+        return false;
+    };
+    let Some(global) = module.base().checked_add(0x1cd358) else {
+        return false;
+    };
+    if !platform::contains_readable(&ranges, init_addr, 1)
+        || !platform::contains_readable(&ranges, global, std::mem::size_of::<usize>())
+    {
+        return false;
+    }
+    let Some(system) = (unsafe { platform::read_ptr(global) }) else {
+        return false;
+    };
+    let Some(vtable) = (unsafe { platform::read_ptr(system) }) else {
+        return false;
+    };
+    let Some(slot) = vtable.checked_add(40 * std::mem::size_of::<usize>()) else {
+        return false;
+    };
+    if !platform::contains_readable(&ranges, slot, std::mem::size_of::<usize>()) {
+        return false;
+    }
+    let Some(function) = (unsafe { platform::read::<usize>(slot) }) else {
+        return false;
+    };
+    if function == 0 {
+        return false;
+    }
+    let Ok(name) = CString::new(path) else {
+        return false;
+    };
+    // `CBufferStringWrapper` is 0xE0 bytes; the first qword packs the inline
+    // capacity flags (`0xc00000c8`) and the data starts at +0x08.
+    let mut wrapper = [0u8; 0xe0];
+    wrapper[..8].copy_from_slice(&0xc000_00c8_0000_0000u64.to_le_bytes());
+    let init: unsafe extern "C" fn(*mut u8, *const c_char, u32) =
+        unsafe { std::mem::transmute(init_addr) };
+    unsafe { init(wrapper.as_mut_ptr(), name.as_ptr(), 0x7461_6d76) };
+    let precache: unsafe extern "C" fn(usize, *mut u8, *const c_char) -> usize =
+        unsafe { std::mem::transmute(function) };
+    unsafe { precache(system, wrapper.as_mut_ptr(), c"".as_ptr()) != 0 }
+}
+
+/// Material pointer of the engine's error material, used to reject lookups
+/// that resolved to a missing resource instead of the requested material.
+fn error_material(system: usize, find: FindMaterial) -> usize {
+    let Ok(name) = CString::new("materials/error.vmat") else {
+        return 0;
+    };
+    let binding = unsafe { find(system as *mut c_void, name.as_ptr()) } as usize;
+    if binding == 0 || !platform::is_readable(binding, std::mem::size_of::<usize>()) {
+        return 0;
+    }
+    unsafe { platform::read::<usize>(binding) }.unwrap_or(0)
+}
+
 fn material_factory() -> Option<MaterialFactory> {
     let materialsystem = platform::find_module("libmaterialsystem2.so")?;
     let tier0 = platform::find_module("libtier0.so")?;
@@ -1136,6 +1342,15 @@ fn create_text_pair(
 }
 
 fn create_material(factory: &MaterialFactory, name: &str, text: &str) -> Option<usize> {
+    let binding = create_material_binding(factory, name, text)?;
+    let material = unsafe { *(binding as *const usize) };
+    (material != 0).then_some(material)
+}
+
+/// Creates a material from KV3 text and returns its `CStrongHandle` binding
+/// pointer (the value stored in strong handle fields such as
+/// `C_EnvSky::m_hSkyMaterial`).
+fn create_material_binding(factory: &MaterialFactory, name: &str, text: &str) -> Option<usize> {
     let system = factory.system;
     let create = factory.create;
     let load = factory.load;
@@ -1190,7 +1405,39 @@ fn create_material(factory: &MaterialFactory, name: &str, text: &str) -> Option<
         return None;
     }
     let material = unsafe { *binding } as usize;
-    (material != 0).then_some(material)
+    (material != 0).then_some(binding as usize)
+}
+
+/// Builds a runtime sky material for a sky material path from another map.
+///
+/// The compiled `.vmat_c` of a map that is not loaded is not in the active
+/// resource manifest, so `FindOrCreateFromResource` resolves it to the error
+/// material. A KV3 sky material that points at the map's sky texture works
+/// through `CreateMaterial` instead. Returns the `CStrongHandle` binding.
+pub fn create_sky_material(material: &str, texture: &str) -> Option<usize> {
+    let factory = material_factory()?;
+    let base = material
+        .trim_start_matches("materials/")
+        .trim_end_matches("_c")
+        .trim_end_matches(".vmat")
+        .replace(['/', '\\', '.'], "_");
+    let name = format!("materials/ebolb/sky_{base}.vmat");
+    let text = format!(
+        r#"<!-- kv3 encoding:text:version{{e21c7f3c-8a33-41c5-9977-a76d3a32aa0d}} format:generic:version{{7412167c-06e9-4698-aff2-e63eb59037e7}} -->
+{{
+    shader = "sky.vfx"
+    g_flBrightnessExposureBias = 0.0
+    g_flRenderOnlyExposureBias = 0.0
+    SkyTexture = resource:"{texture}"
+    g_tSkyTexture = resource:"{texture}"
+}}"#
+    );
+    let binding = create_material_binding(&factory, &name, &text)?;
+    // Keep the material alive while `C_EnvSky` points at this binding.
+    if let Some(count) = unsafe { platform::read::<u32>(binding + 0x20) } {
+        let _ = unsafe { platform::write::<u32>(binding + 0x20, count.saturating_add(1)) };
+    }
+    Some(binding)
 }
 
 fn wireframe_text(rgb: [u8; 3], hidden: bool) -> String {
@@ -1314,6 +1561,8 @@ unsafe fn render_hook(
         );
         return;
     }
+    world_tint_pass(mesh_array, count, animatable);
+
     if !TARGETS_ACTIVE.load(Ordering::Acquire) {
         original(
             descriptor,
@@ -1549,6 +1798,7 @@ unsafe extern "C" fn draw_array_hook(
     frame_stats: *mut c_void,
 ) {
     let _hook = crate::runtime::HookCall::new();
+    crate::game::light_hook::apply_for(true);
     if !DRAW_HOOK_CALLED.swap(true, Ordering::Relaxed) {
         logging::info(format!(
             "chams: draw hook fired mesh_array={:#x} count={count}",
@@ -1579,6 +1829,7 @@ unsafe extern "C" fn animatable_hook(
     draw_context: *mut c_void,
     frame_stats: *mut c_void,
 ) {
+    crate::game::light_hook::apply_for(false);
     if !ANIMATABLE_HOOK_CALLED.swap(true, Ordering::Relaxed) {
         logging::info(format!(
             "chams: animatable hook fired mesh_array={:#x} count={count}",
@@ -1748,6 +1999,131 @@ unsafe extern "C" fn generate_hook(
         return original(this, object, a3, buffer);
     }
     true
+}
+
+/// `CAggregateSceneObjectDesc` slot 8 rebuilds one `0x20`-stride light-data
+/// vector per scene object every frame and then draws the aggregate. Writing
+/// the combined night-mode tint into `entry + 0` after the original reaches the
+/// baked lightmaps, which the per-instance mesh colour cannot.
+unsafe extern "C" fn aggregate_light_hook(this: *mut c_void) -> usize {
+    let _hook = crate::runtime::HookCall::new();
+    let original: AggregateLight =
+        std::mem::transmute(ORIGINAL_AGGREGATE.load(Ordering::Relaxed));
+    if original as usize == 0 {
+        return 0;
+    }
+    let result = original(this);
+    if !AGGREGATE_HOOK_CALLED.swap(true, Ordering::Relaxed) {
+        logging::info(format!(
+            "chams: aggregate light hook fired this={:#x}",
+            this as usize
+        ));
+    }
+    let tint = WORLD_TINT.load(Ordering::Acquire);
+    if tint == 0 || this.is_null() {
+        return result;
+    }
+    tint_light_data(this as usize, tint_rgb(tint));
+    result
+}
+
+/// Walks the scene-object pointers at `this+0x148 .. this+0x948` and tints the
+/// first RGB byte triple of every entry in each object's light-data vector
+/// (`+0x38` count, `+0x40` data, `+0x48` capacity, stride `0x20`).
+///
+/// The entries are rebuilt from the map every frame, so no original has to be
+/// cached: clearing `WORLD_TINT` simply stops writing and the next rebuild
+/// restores the vanilla colours.
+unsafe fn tint_light_data(this: usize, tint: [u8; 3]) {
+    let ranges = platform::readable_ranges();
+    let writable = platform::writable_ranges();
+    let word = std::mem::size_of::<usize>();
+    let mut objects = 0usize;
+    let mut entries = 0usize;
+    let mut samples: [(usize, [u32; 4]); 3] = [(0, [0; 4]); 3];
+    let mut sample_count = 0usize;
+
+    for offset in (LIGHT_OBJECT_BEGIN..LIGHT_OBJECT_END).step_by(word) {
+        let Some(slot) = this.checked_add(offset) else {
+            continue;
+        };
+        if !platform::contains_readable(&ranges, slot, word) {
+            continue;
+        }
+        let Some(object) = (unsafe { platform::read::<usize>(slot) }) else {
+            continue;
+        };
+        if object == 0 {
+            continue;
+        }
+        let Some(count_address) = object.checked_add(LIGHT_DATA_COUNT) else {
+            continue;
+        };
+        if !platform::contains_readable(&ranges, count_address, std::mem::size_of::<i32>()) {
+            continue;
+        }
+        let count = unsafe { platform::read::<i32>(count_address) }.unwrap_or(0);
+        if count <= 0 || count > MAX_LIGHT_ENTRIES {
+            continue;
+        }
+        let Some(capacity_address) = object.checked_add(LIGHT_DATA_COUNT + 0x10) else {
+            continue;
+        };
+        let capacity = unsafe { platform::read::<i32>(capacity_address) }.unwrap_or(0);
+        if capacity < count {
+            continue;
+        }
+        let Some(data_address) = object.checked_add(LIGHT_DATA_PTR) else {
+            continue;
+        };
+        let Some(data) = (unsafe { platform::read::<usize>(data_address) }) else {
+            continue;
+        };
+        if data == 0 {
+            continue;
+        }
+        let Some(span) = (count as usize).checked_mul(LIGHT_DATA_STRIDE) else {
+            continue;
+        };
+        if !platform::contains_readable(&ranges, data, span)
+            || !platform::contains_readable(&writable, data, span)
+        {
+            continue;
+        }
+        objects += 1;
+        for index in 0..count as usize {
+            let Some(entry) = data.checked_add(index * LIGHT_DATA_STRIDE) else {
+                break;
+            };
+            if sample_count < samples.len() && index < samples.len() {
+                let words = [
+                    unsafe { platform::read::<u32>(entry) }.unwrap_or(0),
+                    unsafe { platform::read::<u32>(entry + 4) }.unwrap_or(0),
+                    unsafe { platform::read::<u32>(entry + 8) }.unwrap_or(0),
+                    unsafe { platform::read::<u32>(entry + 12) }.unwrap_or(0),
+                ];
+                samples[sample_count] = (entry, words);
+                sample_count += 1;
+            }
+            let _ = unsafe { platform::write::<[u8; 3]>(entry, tint) };
+            entries += 1;
+        }
+    }
+
+    if !LIGHT_DATA_LOGGED.swap(true, Ordering::Relaxed) {
+        let mut description = String::new();
+        for (address, words) in samples.iter().take(sample_count) {
+            use std::fmt::Write;
+            let _ = write!(
+                description,
+                " {address:#x}=[{:08x},{:08x},{:08x},{:08x}]",
+                words[0], words[1], words[2], words[3]
+            );
+        }
+        logging::info(format!(
+            "chams: light-data tint objects={objects} entries={entries} samples:{description}"
+        ));
+    }
 }
 
 fn mesh_colors(
@@ -1966,6 +2342,324 @@ fn material_for(targets: &Targets, fallback: MaterialPair, color: [u8; 4], hidde
         fallback.hidden
     } else {
         fallback.visible
+    }
+}
+
+/// World mesh tint used by night mode. `None` disables it.
+///
+/// The colour is written to the per-instance colour of the static aggregate
+/// objects, which the world shaders multiply into the surface. Animatable
+/// objects and sky/sun meshes are skipped, so it only affects world surfaces.
+pub fn set_world_tint(color: Option<[f32; 3]>) {
+    let Some(color) = color else {
+        if WORLD_TINT.swap(0, Ordering::AcqRel) != 0 {
+            restore_world_tint();
+        }
+        return;
+    };
+    let r = (color[0].clamp(0.0, 1.0) * 255.0).round() as u32;
+    let g = (color[1].clamp(0.0, 1.0) * 255.0).round() as u32;
+    let b = (color[2].clamp(0.0, 1.0) * 255.0).round() as u32;
+    let packed = r | (g << 8) | (b << 16) | (255 << 24);
+    let previous = WORLD_TINT.swap(packed, Ordering::AcqRel);
+    if previous == 0 && !WORLD_TINT_LOGGED.swap(true, Ordering::Relaxed) {
+        logging::info(format!(
+            "chams: world tint enabled rgb=#{r:02x}{g:02x}{b:02x}"
+        ));
+    }
+}
+
+/// Drops the cached aggregate colours after a map transition.
+///
+/// The old objects belong to the unloaded map; restoring them would write into
+/// freed (or reused) memory, so simply forget them.
+pub fn reset_world_tint_cache() {
+    world_tint_cache()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clear();
+}
+
+struct AggregateTintEntry {
+    data: usize,
+    count: usize,
+    applied: [u8; 3],
+    originals: Vec<[u8; 3]>,
+    data2: usize,
+    count2: usize,
+    originals2: Vec<[u8; 3]>,
+}
+
+fn read_aggregate_vector(
+    object: usize,
+    count_offset: usize,
+    data_offset: usize,
+    stride: usize,
+    ranges: &[(usize, usize)],
+) -> Option<(usize, usize)> {
+    let count_address = object.checked_add(count_offset)?;
+    if !platform::contains_readable(ranges, count_address, std::mem::size_of::<i32>()) {
+        return None;
+    }
+    let count = unsafe { platform::read::<i32>(count_address) }?;
+    if count <= 0 || count > MAX_AGGREGATE_INSTANCES {
+        return None;
+    }
+    let count = count as usize;
+    let data = unsafe { platform::read_ptr(object.checked_add(data_offset)?) }?;
+    let span = count.checked_mul(stride)?;
+    if data == 0 || !platform::contains_readable(ranges, data, span) {
+        return None;
+    }
+    Some((data, count))
+}
+
+fn world_tint_cache() -> &'static Mutex<HashMap<usize, AggregateTintEntry>> {
+    static CACHE: OnceLock<Mutex<HashMap<usize, AggregateTintEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn sky_material_cache() -> &'static Mutex<HashMap<usize, bool>> {
+    static CACHE: OnceLock<Mutex<HashMap<usize, bool>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn tint_rgb(tint: u32) -> [u8; 3] {
+    [
+        (tint & 0xff) as u8,
+        ((tint >> 8) & 0xff) as u8,
+        ((tint >> 16) & 0xff) as u8,
+    ]
+}
+
+/// True when the mesh material is a sky, cloud or sun material.
+///
+/// The aggregate scene pass also contains the 3D skybox, clouds and sun
+/// sprites. `walls_color` must not tint those, so they are skipped by the
+/// material name returned from `CMaterial2::GetName` (vtable slot 0).
+fn mesh_has_sky_material(mesh: usize, ranges: &[(usize, usize)]) -> bool {
+    let Some(material) = (unsafe { platform::read::<usize>(mesh + MESH_MATERIAL) }) else {
+        return false;
+    };
+    if material == 0 {
+        return false;
+    }
+    let cache = sky_material_cache();
+    if let Some(cached) = cache
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(&material)
+    {
+        return *cached;
+    }
+    let is_sky = (|| {
+        let vtable = unsafe { platform::read::<usize>(material) }?;
+        if !platform::contains_readable(ranges, vtable, std::mem::size_of::<usize>()) {
+            return None;
+        }
+        let get_name = unsafe { platform::read::<usize>(vtable) }?;
+        let get_name: unsafe extern "C" fn(usize) -> *const c_char =
+            unsafe { std::mem::transmute(get_name) };
+        let name = unsafe { get_name(material) } as usize;
+        if name == 0 || !platform::contains_readable(ranges, name, 1) {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        for index in 0..128 {
+            let address = name.checked_add(index)?;
+            if !platform::contains_readable(ranges, address, 1) {
+                break;
+            }
+            let byte = unsafe { platform::read::<u8>(address) }?;
+            if byte == 0 {
+                break;
+            }
+            bytes.push(byte);
+        }
+        let name = String::from_utf8_lossy(&bytes).to_ascii_lowercase();
+        Some(
+            name.starts_with("materials/skybox/")
+                || name.contains("/sun/")
+                || name.contains("sun_glow")
+                || name.contains("sun_disc")
+                || name.contains("cloud"),
+        )
+    })()
+    .unwrap_or(false);
+    let mut cache = cache
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if cache.len() >= 4096 {
+        cache.clear();
+    }
+    cache.insert(material, is_sky);
+    is_sky
+}
+
+/// Tints one static aggregate object through its per-instance colour.
+///
+/// World materials ignore the mesh colour at [`MESH_COLOR`], but the RGBA at
+/// `C_AggregateSceneObjectData + 0x38` is multiplied into every instance the
+/// object draws. The originals are cached so disabling night mode can restore
+/// them without reloading the map.
+fn apply_aggregate_tint(object: usize, tint: [u8; 3], ranges: &[(usize, usize)]) -> bool {
+    if object == 0 {
+        return false;
+    }
+    let first = read_aggregate_vector(
+        object,
+        AGGREGATE_COUNT,
+        AGGREGATE_DATA,
+        AGGREGATE_DATA_STRIDE,
+        ranges,
+    );
+    let second = read_aggregate_vector(
+        object,
+        AGGREGATE2_COUNT,
+        AGGREGATE2_DATA,
+        AGGREGATE2_DATA_STRIDE,
+        ranges,
+    );
+    let Some((data, count)) = first else {
+        return false;
+    };
+    let (data2, count2) = second.unwrap_or((0, 0));
+
+    let mut cache = world_tint_cache()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let rebuild = cache.get(&object).map_or(true, |entry| {
+        entry.data != data
+            || entry.count != count
+            || entry.data2 != data2
+            || entry.count2 != count2
+    });
+    if rebuild {
+        let mut originals = Vec::with_capacity(count);
+        for index in 0..count {
+            let address = data + index * AGGREGATE_DATA_STRIDE + AGGREGATE_DATA_COLOR;
+            originals.push(unsafe { platform::read::<[u8; 3]>(address) }.unwrap_or([255; 3]));
+        }
+        let mut originals2 = Vec::with_capacity(count2);
+        for index in 0..count2 {
+            let address = data2 + index * AGGREGATE2_DATA_STRIDE + AGGREGATE2_DATA_COLOR;
+            originals2.push(unsafe { platform::read::<[u8; 3]>(address) }.unwrap_or([255; 3]));
+        }
+        cache.insert(
+            object,
+            AggregateTintEntry {
+                data,
+                count,
+                applied: tint,
+                originals,
+                data2,
+                count2,
+                originals2,
+            },
+        );
+    } else if let Some(entry) = cache.get_mut(&object) {
+        if entry.applied == tint {
+            // The engine can rebuild a scene object (LOD change, new map) and
+            // overwrite our colour without changing the pointer. Re-read one
+            // instance to notice it instead of skipping forever.
+            let first_color = data + AGGREGATE_DATA_COLOR;
+            let second_ok = count2 == 0
+                || unsafe { platform::read::<[u8; 3]>(data2 + AGGREGATE2_DATA_COLOR) }
+                    == Some(tint);
+            if unsafe { platform::read::<[u8; 3]>(first_color) } == Some(tint) && second_ok {
+                return true;
+            }
+        }
+        entry.applied = tint;
+    }
+    for index in 0..count {
+        let address = data + index * AGGREGATE_DATA_STRIDE + AGGREGATE_DATA_COLOR;
+        let _ = unsafe { platform::write::<[u8; 3]>(address, tint) };
+    }
+    for index in 0..count2 {
+        let address = data2 + index * AGGREGATE2_DATA_STRIDE + AGGREGATE2_DATA_COLOR;
+        let _ = unsafe { platform::write::<[u8; 3]>(address, tint) };
+    }
+    true
+}
+
+/// Restores every cached aggregate colour that still holds our tint.
+///
+/// The current value is compared with the tint we last wrote, so memory that
+/// the engine has already rewritten (a new map, a rebuilt object) is left
+/// untouched instead of being scrambled with a stale original.
+fn restore_world_tint() {
+    let ranges = platform::readable_ranges();
+    let mut cache = world_tint_cache()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    for (_, entry) in cache.drain() {
+        let restore = |data: usize,
+                           count: usize,
+                           stride: usize,
+                           color: usize,
+                           originals: &[[u8; 3]]| {
+            let Some(span) = count.checked_mul(stride) else {
+                return;
+            };
+            if data == 0 || !platform::contains_readable(&ranges, data, span) {
+                return;
+            }
+            for (index, original) in originals.iter().enumerate() {
+                let address = data + index * stride + color;
+                let Some(current) = (unsafe { platform::read::<[u8; 3]>(address) }) else {
+                    continue;
+                };
+                if current == entry.applied {
+                    let _ = unsafe { platform::write::<[u8; 3]>(address, *original) };
+                }
+            }
+        };
+        restore(
+            entry.data,
+            entry.count,
+            AGGREGATE_DATA_STRIDE,
+            AGGREGATE_DATA_COLOR,
+            &entry.originals,
+        );
+        restore(
+            entry.data2,
+            entry.count2,
+            AGGREGATE2_DATA_STRIDE,
+            AGGREGATE2_DATA_COLOR,
+            &entry.originals2,
+        );
+    }
+}
+
+fn world_tint_pass(mesh_array: *mut c_void, count: i32, animatable: bool) {
+    let tint = WORLD_TINT.load(Ordering::Acquire);
+    // Animatable scene objects are players, chickens and other animated
+    // entities; the wall tint only belongs to the static aggregate pass.
+    if tint == 0 || animatable || mesh_array.is_null() || count <= 0 {
+        return;
+    }
+    let tint = tint_rgb(tint);
+    let count = count.min(MAX_MESHES) as usize;
+    let Some(span) = count.checked_mul(MESH_STRIDE) else {
+        return;
+    };
+    let ranges = platform::readable_ranges();
+    if !platform::contains_readable(&ranges, mesh_array as usize, span) {
+        return;
+    }
+    for index in 0..count {
+        let mesh = mesh_array as usize + index * MESH_STRIDE;
+        if mesh_has_sky_material(mesh, &ranges) {
+            continue;
+        }
+        let Some(object_address) = mesh.checked_add(MESH_SCENE_ANIMATABLE) else {
+            continue;
+        };
+        let Some(object) = (unsafe { platform::read_ptr(object_address) }) else {
+            continue;
+        };
+        apply_aggregate_tint(object, tint, &ranges);
     }
 }
 

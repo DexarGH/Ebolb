@@ -9,8 +9,10 @@
 pub mod chams_hook;
 pub mod control;
 pub mod dump;
+pub mod light_hook;
+pub mod particle_hook;
+pub mod skybox;
 pub mod w2s;
-pub mod world_light;
 
 use std::ffi::c_void;
 use std::ops::{Add, Div, Mul, Sub};
@@ -375,35 +377,65 @@ const ENTITY_READ_SPAN: usize = 0x1800;
 static NIGHT_REFRESH_LOGGED: AtomicBool = AtomicBool::new(false);
 static NIGHT_SKY_LOGGED: AtomicBool = AtomicBool::new(false);
 static NIGHT_SUN_LOGGED: AtomicBool = AtomicBool::new(false);
+static NIGHT_LAMP_LOGGED: AtomicBool = AtomicBool::new(false);
 static NIGHT_VTABLE_REJECTED: AtomicBool = AtomicBool::new(false);
 static NIGHT_ENTRY_REJECTED: AtomicBool = AtomicBool::new(false);
 static NIGHT_GLOBAL_LAYOUT_WARNED: AtomicBool = AtomicBool::new(false);
 static NIGHT_FOG_LAYOUT_WARNED: AtomicBool = AtomicBool::new(false);
-static NIGHT_PROBE_LOGGED: AtomicBool = AtomicBool::new(false);
 static NIGHT_EXPOSURE_LOGGED: AtomicBool = AtomicBool::new(false);
-static NIGHT_LIGHTS_LOGGED: AtomicBool = AtomicBool::new(false);
+static NIGHT_BLOOM_LOGGED: AtomicBool = AtomicBool::new(false);
+static NIGHT_BLOOM_LAYOUT_WARNED: AtomicBool = AtomicBool::new(false);
 static NIGHT_FOG_LOGGED: AtomicBool = AtomicBool::new(false);
 static C4_PLANT_LOGGED_AT_MS: AtomicU64 = AtomicU64::new(0);
 static LOCAL_PAWN_PRESENT: AtomicBool = AtomicBool::new(false);
 
 const C4_ITEM_INDEX: u16 = 49;
 
-/// How much of a dynamic light's brightness a night look keeps. The reference
-/// night map runs its lamps at full brightness, but its lightmaps are dark; on
-/// a day-built map the lamps have to come down with the world.
-const LIGHT_DIM: f32 = 0.25;
+/// Named sky looks used by `night_mode.skybox_preset`.
+#[derive(Clone, Copy, Debug)]
+struct SkyPreset {
+    tint: [u8; 4],
+    brightness: f32,
+    fog: [u8; 4],
+}
 
-/// Moonlit tint written into every baked light probe volume, and how much of
-/// the baked brightness survives. A modern CS2 map ships one combined light
-/// probe volume per region, so all of them have to be written.
-const PROBE_TINT: [u8; 4] = [64, 80, 132, 255];
-const PROBE_DIM: f32 = 0.35;
+impl SkyPreset {
+    fn from_name(name: &str) -> Self {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "deep_night" | "deep-night" | "deepnight" => Self {
+                tint: [18, 28, 60, 255],
+                brightness: 0.3,
+                fog: [12, 18, 40, 255],
+            },
+            "dusk" => Self {
+                tint: [122, 84, 92, 255],
+                brightness: 0.7,
+                fog: [88, 62, 74, 255],
+            },
+            "dawn" => Self {
+                tint: [156, 120, 96, 255],
+                brightness: 0.8,
+                fog: [110, 88, 78, 255],
+            },
+            "default" | "day" => Self {
+                tint: [255, 255, 255, 255],
+                brightness: 1.0,
+                fog: [197, 204, 217, 255],
+            },
+            // `night` and any unknown preset.
+            _ => Self {
+                tint: [40, 64, 122, 255],
+                brightness: 0.5,
+                fog: [30, 42, 70, 255],
+            },
+        }
+    }
+}
 /// Entity discovery is only needed when the map (and therefore its lighting
 /// entities) changes. A periodic scan is kept as a safety net so a missed map
 /// transition still recovers, but it is far apart because the walk is not free.
 const NIGHT_SCAN_INTERVAL: Duration = Duration::from_secs(10);
 static NIGHT_CUBEMAP_FOG_LOGGED: AtomicBool = AtomicBool::new(false);
-static NIGHT_PROBE_LAYOUT_WARNED: AtomicBool = AtomicBool::new(false);
 static NIGHT_SKYBOX_LOGGED: AtomicBool = AtomicBool::new(false);
 static NIGHT_SKYBOX_WARNED: AtomicBool = AtomicBool::new(false);
 
@@ -427,6 +459,57 @@ fn client_code_range_contains(address: usize) -> bool {
         .any(|&(start, end)| address >= start && address < end)
 }
 
+/// Original bloom fields of the `PostProcessingResource_t` the active volume
+/// points at. Bloom is stored in the resource, not in the volume, so the
+/// resource pointer is remembered to detect a map/resource swap.
+#[derive(Clone, Copy, Debug)]
+struct BloomOriginal {
+    resource: usize,
+    /// Base of the embedded `PostProcessingResource_t` inside the resource
+    /// object. `0` when the layout could not be identified; no write is made
+    /// in that case.
+    base: usize,
+    has_params: Option<u8>,
+    /// The whole `PostProcessingBloomParameters_t` (0x88 bytes = 34 floats).
+    /// Snapshotting it lets `m_bHasBloomParams = false` be replaced by a real
+    /// parameter set and restored byte for byte afterwards.
+    params: Option<[f32; BLOOM_PARAMS_LEN]>,
+    strength: Option<f32>,
+}
+
+/// `m_flBloomStrength` is float index 1 in `PostProcessingBloomParameters_t`.
+const BLOOM_STRENGTH_INDEX: usize = 1;
+/// `0xcc - 0x44` on the current build.
+const BLOOM_PARAMS_LEN: usize = 34;
+
+/// KV3 defaults of `PostProcessingBloomParameters_t`. Used only when the map
+/// reports `m_bHasBloomParams = false`: writing the strength alone leaves the
+/// rest zeroed, which the renderer then treats as bloom-off.
+fn default_bloom_params() -> [f32; BLOOM_PARAMS_LEN] {
+    let mut params = [0.0; BLOOM_PARAMS_LEN];
+    params[0] = 0.0; // m_blendMode = BLOOM_BLEND_ADD
+    params[1] = 2.0; // m_flBloomStrength
+    params[2] = 1.0; // m_flScreenBloomStrength
+    params[3] = 1.0; // m_flBlurBloomStrength
+    params[4] = 0.0; // m_flBloomThreshold
+    params[5] = 1.0; // m_flBloomThresholdWidth
+    params[6] = 1.0; // m_flSkyboxBloomStrength
+    params[7] = 1.0; // m_flBloomStartValue
+    params[8] = 0.03; // m_flComputeBloomStrength
+    params[9] = 1.0; // m_flComputeBloomThreshold
+    params[10] = 0.6; // m_flComputeBloomRadius
+    params[11] = 1.0; // m_flComputeBloomEffectsScale
+    params[12] = 0.0; // m_flComputeBloomLensDirtStrength
+    params[13] = 0.1; // m_flComputeBloomLensDirtBlackLevel
+    for weight in &mut params[14..19] {
+        *weight = 0.2; // m_flBlurWeight[5]
+    }
+    for tint in &mut params[19..34] {
+        *tint = 1.0; // m_vBlurTint[5]
+    }
+    params
+}
+
 /// Original exposure fields saved before night mode touches a volume, so
 /// disabling the feature restores the map's own lighting.
 #[derive(Clone, Copy, Debug)]
@@ -438,6 +521,7 @@ struct PostProcessOriginal {
     fade_down: f32,
     smoothing: f32,
     exposure_control: u8,
+    bloom: Option<BloomOriginal>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -456,6 +540,8 @@ struct SkyOriginal {
     brightness: f32,
     start_disabled: bool,
     enabled: bool,
+    material: Option<usize>,
+    material_lighting: Option<usize>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -504,28 +590,16 @@ struct CubemapFogOriginal {
     max_opacity: f32,
 }
 
-#[derive(Clone, Copy, Debug)]
-struct ProbeOriginal {
-    color: [u8; 4],
-    brightness: f32,
-    start_disabled: u8,
-    enabled: u8,
-}
-
-#[derive(Clone, Copy, Debug)]
-struct BarnLightOriginal {
-    enabled: u8,
-    brightness: f32,
-    brightness_scale: f32,
-    direct_light: i32,
-    fog_strength: f32,
-}
-
 #[derive(Default)]
 struct SkyTarget {
     handle: u32,
     entity: usize,
     original: Option<SkyOriginal>,
+    applied_material: Option<usize>,
+    applied_material_lighting: Option<usize>,
+    applied_tint: Option<[u8; 4]>,
+    applied_lighting_tint: Option<[u8; 4]>,
+    applied_brightness: Option<f32>,
     last_refresh: Option<Instant>,
 }
 
@@ -553,14 +627,6 @@ struct PostProcessTarget {
 }
 
 #[derive(Default)]
-struct ProbeTarget {
-    handle: u32,
-    entity: usize,
-    original: Option<ProbeOriginal>,
-    last_refresh: Option<Instant>,
-}
-
-#[derive(Default)]
 struct CubemapFogTarget {
     handle: u32,
     entity: usize,
@@ -569,10 +635,33 @@ struct CubemapFogTarget {
 }
 
 #[derive(Default)]
-struct BarnLightTarget {
+struct SmokeTarget {
     handle: u32,
     entity: usize,
-    original: Option<BarnLightOriginal>,
+}
+
+/// A dynamic light entity (`C_BarnLight`): the lamps that emit light into the
+/// world. `light_color` recolours their `m_Color`, so the change is visible on
+/// the lamp and on everything it lights, not on the baked wall lightmaps.
+#[derive(Default)]
+struct LightTarget {
+    handle: u32,
+    entity: usize,
+    original: Option<[u8; 4]>,
+    last_refresh: Option<Instant>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct ProbeOriginal {
+    color: [u8; 4],
+    brightness: f32,
+}
+
+#[derive(Default)]
+struct ProbeTarget {
+    handle: u32,
+    entity: usize,
+    original: Option<ProbeOriginal>,
     last_refresh: Option<Instant>,
 }
 
@@ -586,16 +675,23 @@ pub struct NightModeState {
     post_process: Vec<PostProcessTarget>,
     tonemap: Option<(usize, TonemapOriginal)>,
     sky: Vec<SkyTarget>,
+    sky_material: Option<(String, usize)>,
+    /// When the selected map's material last failed to load; retried after a
+    /// short delay instead of caching the failure forever.
+    sky_material_retry: Option<Instant>,
     global_light: Option<GlobalLightTarget>,
     fog: Option<FogTarget>,
     cubemap_fog: Vec<CubemapFogTarget>,
-    probe: Vec<ProbeTarget>,
-    lights: Vec<BarnLightTarget>,
-    /// Engine light cvars, the only lever that scales the baked world light.
-    world_light: world_light::WorldLight,
+    lights: Vec<LightTarget>,
+    probes: Vec<ProbeTarget>,
+    smoke: Vec<SmokeTarget>,
     tonemap_target: Option<(u32, usize)>,
+    /// First scanned `C_PostProcessingVolume`, used when the camera's
+    /// `m_hActivePostProcessingVolume` is null (it is on many maps, just like
+    /// the tonemap controller handle).
+    post_process_target: Option<(u32, usize)>,
     last_scan: Option<Instant>,
-    last_scan_counts: Option<(usize, bool, bool, usize, usize, bool, usize, usize)>,
+    last_scan_counts: Option<(usize, bool, bool, usize, usize, bool, usize, usize, usize)>,
 }
 
 impl NightModeState {
@@ -605,25 +701,34 @@ impl NightModeState {
     /// new entities, and restoring the old night values would write into
     /// unrelated memory. The next apply scans the new map from scratch.
     pub fn invalidate(&mut self) {
+        self.unmount_sky();
         self.post_process.clear();
         self.tonemap = None;
         self.sky.clear();
         self.global_light = None;
         self.fog = None;
         self.cubemap_fog.clear();
-        self.probe.clear();
         self.lights.clear();
+        self.probes.clear();
+        self.smoke.clear();
         self.tonemap_target = None;
+        self.post_process_target = None;
         self.last_scan = None;
         self.last_scan_counts = None;
     }
+
+    /// Drops the cached sky material binding.
+    fn unmount_sky(&mut self) {
+        self.sky_material = None;
+        self.sky_material_retry = None;
+    }
 }
 
+/// `C_BarnLight` — the dynamic lamp entity. Only this class is written: its
+/// `m_Color` offset comes from the schema, and the other `light_*` classes have
+/// a different layout that would corrupt the entity.
 fn is_light_class(class: &str) -> bool {
-    matches!(
-        class,
-        "C_BarnLight" | "C_OmniLight" | "C_RectLight" | "C_SpotLight"
-    )
+    matches!(class, "C_BarnLight")
 }
 
 /// `env_sky`. Matched by suffix so a renamed or prefixed class still works.
@@ -635,7 +740,7 @@ fn is_sky_class(class: &str) -> bool {
 /// the entity that drives world lighting, this is matched by substring: the
 /// class has been spelled `C_GlobalLight` and `CGlobalLight` in client builds.
 fn is_global_light_class(class: &str) -> bool {
-    class.contains("GlobalLight")
+    class.contains("GlobalLight") || class.contains("LightEnvironment")
 }
 
 /// `post_processing` / `env_post_processing_volume`.
@@ -669,6 +774,12 @@ fn is_cubemap_fog_class(class: &str) -> bool {
     class.contains("EnvCubemapFog")
 }
 
+/// A live smoke cloud. Its `m_vSmokeColor` drives the rendered smoke, so
+/// writing it recolours the cloud in place.
+fn is_smoke_class(class: &str) -> bool {
+    class.contains("SmokeGrenadeProjectile")
+}
+
 /// Result of classifying one entity class during the night-mode scan.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LightingClass {
@@ -680,6 +791,7 @@ enum LightingClass {
     GlobalLight,
     Fog,
     Light,
+    Smoke,
     /// A class name that looks light-related but is not one we write.
     OtherLight,
     Ignore,
@@ -697,15 +809,31 @@ fn refresh_due(last: Option<Instant>, handle: u32) -> bool {
     last.map_or(true, |at| at.elapsed() >= period)
 }
 
-/// Maps the configured night level to the exposure trim written to the
-/// post-processing volume and the tonemap controller.
-///
-/// `0.0`..`1.0` now means "a little darker".."unchanged" (70%..100%). The old
-/// direct mapping turned `brightness = 0.15` into a 0.15x exposure clamp that
-/// flattened the image into a grey overlay; the map's own sky, probe and fog
-/// provide the night now, so exposure only needs a gentle trim.
-fn night_exposure(brightness: f32) -> f32 {
-    0.45 + 0.4 * brightness.clamp(0.0, 1.0)
+/// Exposure trim. `exposure` is an EV offset; negative values darken. The base
+/// `0.9` sits close to the map's own exposure, so an EV of `0.0` keeps the
+/// scene as it is while a negative value darkens it smoothly.
+fn color_rgba(color: [f32; 3], scale: f32) -> [u8; 4] {
+    [
+        (color[0].clamp(0.0, 1.0) * scale * 255.0).round() as u8,
+        (color[1].clamp(0.0, 1.0) * scale * 255.0).round() as u8,
+        (color[2].clamp(0.0, 1.0) * scale * 255.0).round() as u8,
+        255,
+    ]
+}
+
+fn night_exposure(exposure: f32) -> f32 {
+    // Keep the EV range moderate: a hard clamp over a very dark pick pinned the
+    // auto-exposure to a tiny window, which blew the lit faces to white while
+    // the shadows stayed black.
+    let ev = exposure.clamp(-1.0, 1.0);
+    (0.9 * 2f32.powf(ev)).clamp(0.05, 8.0)
+}
+
+/// Exposure window around the target. A window that is too wide lets the auto
+/// exposure cancel the pick (light color looked dead); one that is too narrow
+/// clips the image. These bounds keep the pick visible and the contrast sane.
+fn exposure_window(exposure: f32) -> (f32, f32) {
+    (exposure * 0.75, exposure * 1.2)
 }
 
 /// Packs four floats the way the game's attribute setter expects them: two
@@ -1265,11 +1393,13 @@ impl<'offsets> Game<'offsets> {
         } else {
             None
         };
-        let mut grenade_cache = grenade_velocity.is_some_and(|velocity| velocity > 0).then(|| {
-            grenade_class_cache()
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-        });
+        let mut grenade_cache = grenade_velocity
+            .is_some_and(|velocity| velocity > 0)
+            .then(|| {
+                grenade_class_cache()
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+            });
         let local_team =
             local_pawn.and_then(|pawn| platform::read::<u8>(add(pawn, self.offsets.team)?));
         let spectator_offsets = self.offsets.spectators.as_ref();
@@ -1312,9 +1442,10 @@ impl<'offsets> Game<'offsets> {
                     continue;
                 };
 
-                if let (Some(velocity_offset), Some(cache)) =
-                    (grenade_velocity.filter(|offset| *offset > 0), grenade_cache.as_mut())
-                {
+                if let (Some(velocity_offset), Some(cache)) = (
+                    grenade_velocity.filter(|offset| *offset > 0),
+                    grenade_cache.as_mut(),
+                ) {
                     if let Some(class_info) = platform::read_ptr(identity + 0x8) {
                         let kind = match cache.get(&class_info) {
                             Some(kind) => *kind,
@@ -1328,7 +1459,8 @@ impl<'offsets> Game<'offsets> {
                         };
                         if let Some(kind) = kind {
                             if let Some(position) = self.body_origin(entity) {
-                                if let Some(velocity) = self.read_field::<Vec3>(entity, velocity_offset)
+                                if let Some(velocity) =
+                                    self.read_field::<Vec3>(entity, velocity_offset)
                                 {
                                     if position.is_finite()
                                         && velocity.is_finite()
@@ -1508,133 +1640,127 @@ impl<'offsets> Game<'offsets> {
     ///
     /// Exposure is driven through the active `C_PostProcessingVolume` and the
     /// `C_TonemapController2` entity. On top of that the map entities are
-    /// changed in place: the `env_sky` tint/brightness, the `light_environment`
-    /// sun/moon colour, angle and intensity, the gradient fog colour, and every
-    /// dynamic `light_*` entity is disabled. That makes it a real lighting
-    /// change instead of a screen overlay.
+    /// changed in place: the `env_sky` tint/brightness and material, the sun
+    /// colour, angle and intensity, the colour of every `C_BarnLight` lamp, the
+    /// gradient fog colour, and the per-frame scene light data through the draw
+    /// hook. `walls_color` tints and dims the map surfaces; `light_color`
+    /// colours the light the sun and the lamps emit.
     pub unsafe fn apply_night_mode(
         &self,
         view: Option<&crate::features::NightModeView>,
         state: &mut NightModeState,
     ) {
-        let use_sky = view.is_some_and(|view| view.sky);
-        let use_lights = view.is_some_and(|view| view.lights);
-        let use_post_process = view.is_some_and(|view| view.post_processing);
-
         let scan_start = Instant::now();
-        if use_sky || use_lights || use_post_process {
-            self.refresh_night_entities(state);
-        }
+        self.refresh_night_entities(state, false);
         crate::core::profile::record("night_mode", "scan", scan_start.elapsed());
-
-        if let Some(world) = self.offsets.world.as_ref().filter(|world| world.is_ready()) {
-            let mut camera_pp = None;
-            let mut camera_tonemap = None;
-            if let Some(pawn) = self.local_pawn() {
-                if let Some(camera) = add(pawn, world.camera_services)
-                    .filter(|address| self.readable(*address, std::mem::size_of::<usize>()))
-                    .and_then(|address| platform::read_ptr(address))
-                {
-                    camera_pp = self.live_handle(camera, world.active_pp_volume);
-                    camera_tonemap = self.live_handle(camera, world.tonemap_controller);
-                }
-            }
-
-            let post_start = Instant::now();
-            if use_post_process {
-                if let Some(view) = view {
-                    self.apply_post_process(world, view, state, camera_pp);
-                }
-            } else {
-                self.restore_post_process(world, state);
-            }
-            crate::core::profile::record("night_mode", "post", post_start.elapsed());
-
-            // `env_tonemap_controller2` is a world entity and the camera's
-            // `m_hTonemapController` handle is null on most maps, which is why
-            // the auto-exposure range never changed. Prefer the scanned entity
-            // and keep the camera handle only as a fallback.
-            let tonemap = state
-                .tonemap_target
-                .and_then(|(handle, entity)| self.night_entity(handle, entity))
-                .or(camera_tonemap);
-            let use_tonemap = view.is_some_and(|view| view.tonemap_controller);
-            let tonemap_start = Instant::now();
-            if use_tonemap {
-                if let (Some(view), Some(controller)) = (view, tonemap) {
-                    self.apply_tonemap(controller, world, view, state);
-                }
-            } else {
-                self.restore_tonemap(world, tonemap, state);
-            }
-            crate::core::profile::record("night_mode", "tonemap", tonemap_start.elapsed());
-        }
 
         let Some(lighting) = self.offsets.lighting.as_ref() else {
             return;
         };
 
-        let sky_start = Instant::now();
-        if use_sky {
-            self.apply_night_sky(lighting, state);
-        } else {
+        let Some(view) = view else {
             self.restore_night_sky(lighting, state);
-        }
+            self.restore_night_global_light(lighting, state);
+            self.restore_night_lamps(lighting, state);
+            self.restore_night_probes(lighting, state);
+            self.restore_night_fog(lighting, state);
+            self.restore_night_cubemap_fog(lighting, state);
+            state.unmount_sky();
+            if let Some(world) = self.offsets.world.as_ref().filter(|world| world.is_ready()) {
+                self.restore_post_process(world, state);
+                self.restore_tonemap(world, None, state);
+            }
+            return;
+        };
+
+        let sky_start = Instant::now();
+        self.apply_night_sky(
+            lighting,
+            state,
+            color_rgba(view.skybox_color, 1.0),
+            color_rgba(view.light_color, 1.0),
+            &view.skybox_map,
+        );
         crate::core::profile::record("night_mode", "sky", sky_start.elapsed());
 
-        let probe_start = Instant::now();
-        if use_sky {
-            self.apply_night_probe(lighting, state);
-        } else {
-            self.restore_night_probe(lighting, state);
-        }
-        crate::core::profile::record("night_mode", "probe", probe_start.elapsed());
-
         let global_start = Instant::now();
-        if use_sky {
-            self.apply_night_global_light(lighting, state);
-        } else {
-            self.restore_night_global_light(lighting, state);
-        }
+        self.apply_night_global_light(lighting, state, view.light_color);
+        self.apply_night_lamps(lighting, state, view.light_color);
+        self.apply_night_probes(lighting, state, view.light_color);
         crate::core::profile::record("night_mode", "global_light", global_start.elapsed());
 
         let fog_start = Instant::now();
-        if use_sky {
-            self.apply_night_fog(lighting, state);
-            self.apply_night_cubemap_fog(lighting, state);
-        } else {
-            self.restore_night_fog(lighting, state);
-            self.restore_night_cubemap_fog(lighting, state);
-        }
+        self.apply_night_fog(lighting, state, color_rgba(view.skybox_color, 0.6));
+        self.apply_night_cubemap_fog(lighting, state);
         crate::core::profile::record("night_mode", "fog", fog_start.elapsed());
 
-        let lights_start = Instant::now();
-        if use_lights {
-            self.apply_night_lights(lighting, state);
-        } else {
-            self.restore_night_lights(lighting, state);
-        }
-        crate::core::profile::record("night_mode", "lights", lights_start.elapsed());
-
-        // Baked lighting is not an entity field, so the world itself is dimmed
-        // through the renderer's own light scales (see `world_light`).
-        match view {
-            Some(view) if view.world_light => {
-                state
-                    .world_light
-                    .apply(0.2 + 0.6 * view.brightness.clamp(0.0, 1.0));
+        let exposure_start = Instant::now();
+        if let Some(world) = self.offsets.world.as_ref().filter(|world| world.is_ready()) {
+            let camera = self.camera_services(world);
+            // Many maps never set the camera's handles; the scanned first
+            // volume/controller is the only exposure lever then.
+            let volume = camera
+                .and_then(|camera| self.live_handle(camera, world.active_pp_volume))
+                .or_else(|| state.post_process_target.map(|(_, entity)| entity));
+            let tonemap = camera
+                .and_then(|camera| self.live_handle(camera, world.tonemap_controller))
+                .or_else(|| state.tonemap_target.map(|(_, entity)| entity));
+            self.apply_post_process(world, view, state, volume);
+            if let Some(controller) = tonemap {
+                self.apply_tonemap(controller, world, view, state);
+            } else {
+                self.restore_tonemap(world, None, state);
             }
-            _ => state.world_light.restore(),
         }
+        crate::core::profile::record("night_mode", "exposure", exposure_start.elapsed());
+    }
+
+    /// Pointer to the local pawn's `CPlayer_CameraServices`, which owns the
+    /// active post-processing volume and tonemap handles.
+    unsafe fn camera_services(&self, world: &crate::cs2::schema::WorldOffsets) -> Option<usize> {
+        if world.camera_services <= 0 {
+            return None;
+        }
+        let pawn = self.local_pawn()?;
+        let address = add(pawn, world.camera_services)?;
+        if !self.readable(address, std::mem::size_of::<usize>()) {
+            return None;
+        }
+        platform::read_ptr(address)
+    }
+
+    /// Applies the Impact changer. Smoke is an entity write, so it stays on the
+    /// game thread; the particle hook is configured separately with atomics.
+    pub unsafe fn apply_impact_changer(
+        &self,
+        view: Option<&crate::features::ImpactChangerView>,
+        state: &mut NightModeState,
+    ) {
+        let Some(color) = view.and_then(|view| view.smoke) else {
+            return;
+        };
+        let Some(world) = self.offsets.world.as_ref().filter(|world| world.is_ready()) else {
+            return;
+        };
+        self.refresh_night_entities(state, true);
+        self.apply_night_smoke(world, state, color);
     }
 
     /// Walks the entity list and records the handles of the world-lighting
     /// entities. Handles are used instead of raw addresses so a map/round
     /// transition can never make the restore path write into reused memory.
-    unsafe fn refresh_night_entities(&self, state: &mut NightModeState) {
+    unsafe fn refresh_night_entities(&self, state: &mut NightModeState, colorize_smoke: bool) {
+        // Smoke clouds are short-lived, so they cannot wait for the normal
+        // ten-second world rescan; use a tighter period while they are being
+        // recoloured.
+        let scan_interval = if colorize_smoke {
+            Duration::from_secs(2)
+        } else {
+            NIGHT_SCAN_INTERVAL
+        };
         if state
             .last_scan
-            .is_some_and(|at| at.elapsed() < NIGHT_SCAN_INTERVAL)
+            .is_some_and(|at| at.elapsed() < scan_interval)
         {
             return;
         }
@@ -1661,6 +1787,7 @@ impl<'offsets> Game<'offsets> {
         let mut tonemap = None;
         let mut post_process = Vec::new();
         let mut lights = Vec::new();
+        let mut smoke = Vec::new();
         // Class names that look like lights but are none of the entities the
         // feature writes. Logged with the counts so a map that spells its sun
         // entity differently can be diagnosed from ebolb.log.
@@ -1723,6 +1850,8 @@ impl<'offsets> Game<'offsets> {
                             LightingClass::Fog
                         } else if is_light_class(&class) {
                             LightingClass::Light
+                        } else if is_smoke_class(&class) {
+                            LightingClass::Smoke
                         } else if class.contains("light") || class.contains("Light") {
                             LightingClass::OtherLight
                         } else {
@@ -1743,11 +1872,12 @@ impl<'offsets> Game<'offsets> {
                     LightingClass::Sky => skies.push((handle, entity)),
                     LightingClass::Probe => probes.push((handle, entity)),
                     LightingClass::Tonemap => tonemap = Some((handle, entity)),
-                    LightingClass::PostProcess => post_process.push(handle),
+                    LightingClass::PostProcess => post_process.push((handle, entity)),
                     LightingClass::CubemapFog => cubemap_fogs.push((handle, entity)),
                     LightingClass::GlobalLight => global_light = Some((handle, entity)),
                     LightingClass::Fog => fog = Some((handle, entity)),
                     LightingClass::Light => lights.push((handle, entity)),
+                    LightingClass::Smoke => smoke.push((handle, entity)),
                     LightingClass::OtherLight | LightingClass::Ignore => {}
                 }
             }
@@ -1762,11 +1892,12 @@ impl<'offsets> Game<'offsets> {
             tonemap.is_some(),
             cubemap_fogs.len(),
             post_process.len(),
+            smoke.len(),
         );
         if state.last_scan_counts != Some(counts) {
             state.last_scan_counts = Some(counts);
             logging::info(format!(
-                "night mode: entities sky={} global_light={} fog={} lights={} probe={} tonemap={} cubemap_fog={} post_process={} other_lights={:?}",
+                "night mode: entities sky={} global_light={} fog={} lights={} probe={} tonemap={} cubemap_fog={} post_process={} smoke={} other_lights={:?}",
                 counts.0,
                 counts.1,
                 counts.2,
@@ -1775,10 +1906,12 @@ impl<'offsets> Game<'offsets> {
                 counts.5,
                 counts.6,
                 counts.7,
+                counts.8,
                 other_light_classes
             ));
         }
         state.tonemap_target = tonemap;
+        state.post_process_target = post_process.first().copied();
 
         let old_skies = std::mem::take(&mut state.sky);
         state.sky = skies
@@ -1791,6 +1924,12 @@ impl<'offsets> Game<'offsets> {
                     handle,
                     entity,
                     original: previous.and_then(|target| target.original),
+                    applied_material: previous.and_then(|target| target.applied_material),
+                    applied_material_lighting: previous
+                        .and_then(|target| target.applied_material_lighting),
+                    applied_tint: previous.and_then(|target| target.applied_tint),
+                    applied_lighting_tint: previous.and_then(|target| target.applied_lighting_tint),
+                    applied_brightness: previous.and_then(|target| target.applied_brightness),
                     last_refresh: previous.and_then(|target| target.last_refresh),
                 }
             })
@@ -1820,6 +1959,22 @@ impl<'offsets> Game<'offsets> {
             last_refresh: fog_refresh,
         });
 
+        let old_lights = std::mem::take(&mut state.lights);
+        state.lights = lights
+            .into_iter()
+            .map(|(handle, entity)| {
+                let previous = old_lights
+                    .iter()
+                    .find(|target| target.handle == handle && target.entity == entity);
+                LightTarget {
+                    handle,
+                    entity,
+                    original: previous.and_then(|target| target.original),
+                    last_refresh: previous.and_then(|target| target.last_refresh),
+                }
+            })
+            .collect();
+
         let old_cubemap_fogs = std::mem::take(&mut state.cubemap_fog);
         state.cubemap_fog = cubemap_fogs
             .into_iter()
@@ -1838,9 +1993,11 @@ impl<'offsets> Game<'offsets> {
 
         // The post-processing pass tracks only the camera's active volume, so
         // the scanned handles are used for the log count and nothing else.
-
-        let old_probes = std::mem::take(&mut state.probe);
-        state.probe = probes
+        // Probe volumes colour the ambient light that reaches dynamic objects
+        // (players, props, reflections); the static baked light is tinted
+        // through the aggregate per-instance colour instead.
+        let old_probes = std::mem::take(&mut state.probes);
+        state.probes = probes
             .into_iter()
             .map(|(handle, entity)| {
                 let previous = old_probes
@@ -1855,20 +2012,9 @@ impl<'offsets> Game<'offsets> {
             })
             .collect();
 
-        let old_lights = std::mem::take(&mut state.lights);
-        state.lights = lights
+        state.smoke = smoke
             .into_iter()
-            .map(|(handle, entity)| {
-                let previous = old_lights
-                    .iter()
-                    .find(|target| target.handle == handle && target.entity == entity);
-                BarnLightTarget {
-                    handle,
-                    entity,
-                    original: previous.and_then(|target| target.original),
-                    last_refresh: previous.and_then(|target| target.last_refresh),
-                }
-            })
+            .map(|(handle, entity)| SmokeTarget { handle, entity })
             .collect();
 
         let elapsed = scan_start.elapsed();
@@ -1876,8 +2022,8 @@ impl<'offsets> Game<'offsets> {
             logging::warn(format!(
                 "night mode: entity scan took {} ms ({} lights, {} probes)",
                 elapsed.as_millis(),
-                state.lights.len(),
-                state.probe.len()
+                counts.3,
+                counts.4
             ));
         }
     }
@@ -1903,9 +2049,38 @@ impl<'offsets> Game<'offsets> {
         &self,
         lighting: &crate::cs2::schema::LightingOffsets,
         state: &mut NightModeState,
+        color: [u8; 4],
+        lighting_color: [u8; 4],
+        skybox_map: &str,
     ) {
+        let sky_material = if !skybox_map.is_empty() && lighting.sky.sky_material > 0 {
+            self.night_sky_material(skybox_map, state)
+        } else {
+            state.unmount_sky();
+            None
+        };
+
+        // A dim blue tint turns the daytime sky into a moonlit night.
+        // `m_vTintColor` colours the visible sky (`skybox_color`), while
+        // `m_vTintColorLightingOnly` is the colour the sky casts on the map,
+        // so it follows `light_color`: that is the only sun/ambient light
+        // lever left on maps that ship no `env_global_light` entity. The sky
+        // brightness follows `skybox_color` so a dark pick visibly dims a
+        // white sky material.
+        let brightness = (0.2126 * f32::from(color[0])
+            + 0.7152 * f32::from(color[1])
+            + 0.0722 * f32::from(color[2]))
+            / 255.0;
+        let brightness = brightness.clamp(0.02, 1.0);
+
         for target in &mut state.sky {
-            if !refresh_due(target.last_refresh, target.handle) {
+            // A menu edit is applied the same tick it happens; the periodic
+            // pass still re-applies about once a second so a stale cached
+            // skybox recovers.
+            let changed = target.applied_tint != Some(color)
+                || target.applied_lighting_tint != Some(lighting_color)
+                || target.applied_brightness != Some(brightness);
+            if !changed && !refresh_due(target.last_refresh, target.handle) {
                 continue;
             }
             let Some(entity) = self.night_entity(target.handle, target.entity) else {
@@ -1925,14 +2100,59 @@ impl<'offsets> Game<'offsets> {
                 continue;
             }
 
-            // A dim blue tint turns the daytime sky into a moonlit night and,
-            // through `m_vTintColorLightingOnly`, also colours the light the
-            // sky casts on the map.
             self.write_field::<bool>(entity, lighting.sky.start_disabled, false);
             self.write_field::<bool>(entity, lighting.sky.enabled, true);
-            self.write_field::<[u8; 4]>(entity, lighting.sky.tint, [40, 64, 122, 255]);
-            self.write_field::<[u8; 4]>(entity, lighting.sky.tint_lighting, [40, 64, 122, 255]);
-            self.write_field::<f32>(entity, lighting.sky.brightness, 0.5);
+            self.write_field::<[u8; 4]>(entity, lighting.sky.tint, color);
+            self.write_field::<[u8; 4]>(entity, lighting.sky.tint_lighting, lighting_color);
+            self.write_field::<f32>(entity, lighting.sky.brightness, brightness);
+
+            // The renderer caches tint and material in a client-only render
+            // state, so the cached skybox has to be rebuilt after every write.
+            // This loop already runs about once per second per entity; always
+            // rebuilding here also recovers from a stale cache after a level
+            // transition or a menu edit.
+            target.applied_tint = Some(color);
+            target.applied_lighting_tint = Some(lighting_color);
+            target.applied_brightness = Some(brightness);
+            match sky_material {
+                Some(binding) => {
+                    target.applied_material = Some(binding);
+                    self.write_field::<usize>(entity, lighting.sky.sky_material, binding);
+                    // The renderer keeps a second handle for the light the sky
+                    // casts on the map. It is read on its own, so a skybox
+                    // swap that writes only the first one keeps the old sky
+                    // light and looks half-applied.
+                    if lighting.sky.sky_material_lighting > 0 {
+                        target.applied_material_lighting = Some(binding);
+                        self.write_field::<usize>(
+                            entity,
+                            lighting.sky.sky_material_lighting,
+                            binding,
+                        );
+                    }
+                }
+                None if skybox_map.is_empty() => {
+                    if let (Some(material), Some(_applied)) =
+                        (original.material, target.applied_material.take())
+                    {
+                        self.write_field::<usize>(entity, lighting.sky.sky_material, material);
+                    }
+                    if let (Some(material), Some(_applied)) = (
+                        original.material_lighting,
+                        target.applied_material_lighting.take(),
+                    ) {
+                        if lighting.sky.sky_material_lighting > 0 {
+                            self.write_field::<usize>(
+                                entity,
+                                lighting.sky.sky_material_lighting,
+                                material,
+                            );
+                        }
+                    }
+                }
+                None => {}
+            }
+
             if !NIGHT_SKY_LOGGED.swap(true, Ordering::Relaxed) {
                 let readback = self.field::<[u8; 4]>(entity, lighting.sky.tint);
                 logging::info(format!(
@@ -1942,88 +2162,74 @@ impl<'offsets> Game<'offsets> {
                     lighting.sky.enabled,
                 ));
             }
-            if first {
-                self.refresh_entity_state(entity, "C_EnvSky");
-                self.refresh_skybox(entity);
-            }
+            self.refresh_entity_state(entity, "C_EnvSky");
+            self.refresh_skybox(entity);
         }
     }
 
-    /// Dims the map's baked light probe volume.
+    /// Resolves and caches the material binding for the selected map.
     ///
-    /// Maps built after the CS2 lighting rework ship no `env_global_light`:
-    /// their sun and ambient light live in `env_combined_light_probe_volume`,
-    /// and its colour/brightness scale that baked light when it is drawn.
-    /// Writing those two fields is what actually darkens the world on those
-    /// maps; the `env_sky` tint alone only changes the skybox.
-    unsafe fn apply_night_probe(
-        &self,
-        lighting: &crate::cs2::schema::LightingOffsets,
-        state: &mut NightModeState,
-    ) {
-        let volume_count = state.probe.len();
-        for target in &mut state.probe {
-            if !refresh_due(target.last_refresh, target.handle) {
-                continue;
-            }
-            let Some(entity) = self.night_entity(target.handle, target.entity) else {
-                continue;
-            };
-            target.last_refresh = Some(Instant::now());
-            let first = target.original.is_none();
-            if first {
-                target.original = self.read_probe_original(entity, lighting);
-            }
-            let Some(original) = target.original else {
-                continue;
-            };
-            if !original.brightness.is_finite() || !(0.0..=1000.0).contains(&original.brightness) {
-                if !NIGHT_PROBE_LAYOUT_WARNED.swap(true, Ordering::Relaxed) {
-                    logging::warn(format!(
-                        "night mode: C_EnvCombinedLightProbeVolume layout looks wrong (brightness={}), skipping the probe volume",
-                        original.brightness
-                    ));
+    /// The VPK scan and `FindOrCreateFromResource` run once per selected map.
+    /// A zero binding is cached so a missing material does not re-scan the
+    /// archive every tick.
+    fn night_sky_material(&self, map: &str, state: &mut NightModeState) -> Option<usize> {
+        if let Some((cached, binding)) = state.sky_material.as_ref() {
+            if cached == map {
+                if *binding != 0 {
+                    return Some(*binding);
                 }
-                continue;
-            }
-
-            // Moonlit ambient: a cold blue tint at a third of the baked
-            // brightness. Every volume of the map is written (a modern CS2
-            // map ships dozens, one per region), otherwise the untouched
-            // volumes keep the world bright.
-            self.write_field::<[u8; 4]>(entity, lighting.probe.color, PROBE_TINT);
-            self.write_field::<f32>(
-                entity,
-                lighting.probe.brightness,
-                original.brightness.clamp(0.0, 1000.0) * PROBE_DIM,
-            );
-            self.write_field::<u8>(entity, lighting.probe.start_disabled, 0);
-            self.write_field::<u8>(entity, lighting.probe.enabled, 1);
-            if !NIGHT_PROBE_LOGGED.swap(true, Ordering::Relaxed) {
-                let color = self.field::<[u8; 4]>(entity, lighting.probe.color);
-                let brightness = self.field::<f32>(entity, lighting.probe.brightness);
-                logging::info(format!(
-                    "night mode: C_EnvCombinedLightProbeVolume entity={entity:#x} color@{:#x} brightness@{:#x} original={original:?} readback={color:?}/{brightness:?} volumes={}",
-                    lighting.probe.color,
-                    lighting.probe.brightness,
-                    volume_count
-                ));
-            }
-
-            // A raw field write does not reach the renderer: the light probe
-            // volume's render state is rebuilt from its change callback
-            // (`PostDataUpdate`), exactly like the sky. Without this call the
-            // readback shows the new brightness while the world stays lit.
-            if first {
-                self.refresh_entity_state(entity, "C_EnvCombinedLightProbeVolume");
+                // A failed load is retried periodically: the resource system
+                // can refuse a material right after a map change, and a
+                // permanent zero cache made the skybox selection look dead.
+                if state
+                    .sky_material_retry
+                    .is_some_and(|at| at.elapsed() < Duration::from_secs(10))
+                {
+                    return None;
+                }
             }
         }
+        // The selected map's material may not be mounted while another map is
+        // running. `find_material` rejects the engine's error material and
+        // returns None in that case, so the original sky material stays.
+        let binding = crate::game::skybox::material_for_map(map)
+            .and_then(|material| {
+                let try_load = || {
+                    crate::game::chams_hook::find_material(&material).or_else(|| {
+                        if crate::game::chams_hook::precache_material(&material) {
+                            logging::info(format!("skybox: precached {material}"));
+                            crate::game::chams_hook::find_material(&material)
+                        } else {
+                            None
+                        }
+                    })
+                };
+                try_load().or_else(|| {
+                    let texture = crate::game::skybox::texture_for_material(&material)?;
+                    let binding =
+                        crate::game::chams_hook::create_sky_material(&material, &texture)?;
+                    logging::info(format!(
+                        "skybox: created material for {material} texture={texture} binding={binding:#x}"
+                    ));
+                    Some(binding)
+                })
+            })
+            .unwrap_or(0);
+        if binding == 0 {
+            logging::warn(format!("night mode: no sky material for map {map}"));
+            state.sky_material_retry = Some(Instant::now());
+        } else {
+            state.sky_material_retry = None;
+        }
+        state.sky_material = Some((map.to_owned(), binding));
+        (binding != 0).then_some(binding)
     }
 
     unsafe fn apply_night_global_light(
         &self,
         lighting: &crate::cs2::schema::LightingOffsets,
         state: &mut NightModeState,
+        light_color: [f32; 3],
     ) {
         let Some(target) = state.global_light.as_mut() else {
             return;
@@ -2035,15 +2241,24 @@ impl<'offsets> Game<'offsets> {
             return;
         };
         target.last_refresh = Some(Instant::now());
+        // `C_LightEnvironmentEntity` (the client class of `env_global_light`)
+        // does not always expose the same layout as `C_GlobalLight`. Use the
+        // live/schema offsets when they read like a light, otherwise locate
+        // the embedded light block in the entity before writing anything.
+        let light = if self.global_light_layout_ok(entity, &lighting.global_light) {
+            lighting.global_light
+        } else {
+            self.detect_global_light_offsets(entity, &lighting.global_light)
+                .unwrap_or(lighting.global_light)
+        };
         let first = target.original.is_none();
         if first {
-            target.original = self.read_global_light_original(entity, lighting);
+            target.original = self.read_global_light_original_with(entity, &light);
         }
         let Some(original) = target.original else {
             return;
         };
 
-        // The sun entity's fields sit in the embedded `CGlobalLightBase`.
         // Refuse to write when the read values do not look like a light: a
         // stale layout would otherwise scramble the entity.
         let plausible = original.light_scale.is_finite()
@@ -2053,37 +2268,231 @@ impl<'offsets> Game<'offsets> {
         if !plausible {
             if !NIGHT_GLOBAL_LAYOUT_WARNED.swap(true, Ordering::Relaxed) {
                 logging::warn(format!(
-                    "night mode: C_GlobalLight layout looks wrong (color={:?} scale={}), skipping the sun",
-                    original.light_color, original.light_scale
+                    "night mode: C_LightEnvironmentEntity layout looks wrong (color@{:#x}={:?} scale@{:#x}={}), skipping the sun",
+                    light.light_color, original.light_color, light.light_scale, original.light_scale
                 ));
             }
             return;
         }
 
-        let light = &lighting.global_light;
-        // Moonlight: low sun angle, pale blue disc, dim blue ambient. The
-        // sun disc becomes the moon and the map is lit by ambient/fog only.
+        // `light_color` is the colour of the light itself. The sun keeps its
+        // colour and a fraction of its intensity, so the pick shows up in the
+        // sun rays and on every surface they hit. The wall lightmaps are
+        // tinted separately through `walls_color`.
+        let color = color_rgba(light_color, 1.0);
+        let luminance = (0.2126 * light_color[0] + 0.7152 * light_color[1] + 0.0722 * light_color[2])
+            .clamp(0.02, 1.0);
+        let scale = (original.light_scale * luminance.sqrt() * 0.5).clamp(0.0, 1000.0);
+        // The three ambient colours are the light the map keeps in shadow.
+        // Tinting them with the same hue is what extends the pick past the
+        // directionally lit half; without it the shadowed geometry keeps the
+        // baked daytime ambient. The brightest channel stays full, so the
+        // ambient keeps its brightness while only its hue shifts.
+        let hue = crate::game::light_hook::hue_tint(light_color);
+        let ambient = |value: [u8; 4]| -> [u8; 4] {
+            [
+                (f32::from(value[0]) * hue[0]).round().clamp(0.0, 255.0) as u8,
+                (f32::from(value[1]) * hue[1]).round().clamp(0.0, 255.0) as u8,
+                (f32::from(value[2]) * hue[2]).round().clamp(0.0, 255.0) as u8,
+                value[3],
+            ]
+        };
+        let light = &light;
         self.write_field::<[f32; 3]>(entity, light.angles, [28.0, 140.0, 0.0]);
-        self.write_field::<[u8; 4]>(entity, light.light_color, [170, 195, 255, 255]);
-        self.write_field::<[u8; 4]>(entity, light.ambient1, [26, 36, 72, 255]);
-        self.write_field::<[u8; 4]>(entity, light.ambient2, [18, 26, 54, 255]);
-        self.write_field::<[u8; 4]>(entity, light.ambient3, [12, 18, 38, 255]);
-        self.write_field::<f32>(entity, light.ambient_scale1, 0.3);
-        self.write_field::<f32>(entity, light.ambient_scale2, 0.2);
-        self.write_field::<f32>(entity, light.ground_scale, 0.3);
-        self.write_field::<f32>(entity, light.light_scale, 0.2);
-        self.write_field::<f32>(entity, light.cloud_scale, 0.15);
+        self.write_field::<[u8; 4]>(entity, light.light_color, color);
+        self.write_field::<[u8; 4]>(entity, light.ambient1, ambient(original.ambient1));
+        self.write_field::<[u8; 4]>(entity, light.ambient2, ambient(original.ambient2));
+        self.write_field::<[u8; 4]>(entity, light.ambient3, ambient(original.ambient3));
+        self.write_field::<f32>(entity, light.light_scale, scale);
+        self.write_field::<f32>(entity, light.cloud_scale, 0.0);
         self.write_field::<f32>(entity, light.cloud1_speed, 0.0);
         self.write_field::<f32>(entity, light.cloud2_speed, 0.0);
 
         if !NIGHT_SUN_LOGGED.swap(true, Ordering::Relaxed) {
             logging::info(format!(
-                "night mode: env_global_light entity={entity:#x} color@{:#x} scale@{:#x} original_scale={}",
-                light.light_color, light.light_scale, original.light_scale
+                "night mode: env_global_light entity={entity:#x} color@{:#x} scale@{:#x} original_scale={} color={color:?} scale={scale} ambient={:?}/{:?}/{:?}",
+                light.light_color,
+                light.light_scale,
+                original.light_scale,
+                original.ambient1,
+                original.ambient2,
+                original.ambient3
             ));
         }
+        // The sun fields are cached in the same render state as the sky, so a
+        // rebuild is needed for the moon to appear.
         if first {
-            self.refresh_entity_state(entity, "C_GlobalLight");
+            self.refresh_entity_state(entity, "C_LightEnvironmentEntity");
+        }
+    }
+
+    /// Recolours the dynamic lamps with `light_color`.
+    ///
+    /// `C_BarnLight::m_Color` is the colour the lamp emits, so the lamp, the
+    /// light it casts and its bloom change, while the baked wall lightmaps stay
+    /// with `walls_color`.
+    unsafe fn apply_night_lamps(
+        &self,
+        lighting: &crate::cs2::schema::LightingOffsets,
+        state: &mut NightModeState,
+        light_color: [f32; 3],
+    ) {
+        let offset = lighting.barn_light.color;
+        if offset <= 0 || state.lights.is_empty() {
+            return;
+        }
+        let color = color_rgba(light_color, 1.0);
+        for target in &mut state.lights {
+            if !refresh_due(target.last_refresh, target.handle) {
+                continue;
+            }
+            let Some(entity) = self.night_entity(target.handle, target.entity) else {
+                continue;
+            };
+            target.last_refresh = Some(Instant::now());
+            let Some(mut current) = self.field::<[u8; 4]>(entity, offset) else {
+                continue;
+            };
+            if target.original.is_none() {
+                // A wrong layout reads a low alpha; refuse to write it.
+                if current[3] < 16 {
+                    continue;
+                }
+                target.original = Some(current);
+            }
+            if current[..3] == color[..3] {
+                continue;
+            }
+            current[0] = color[0];
+            current[1] = color[1];
+            current[2] = color[2];
+            if !self.write_field::<[u8; 4]>(entity, offset, current) {
+                continue;
+            }
+            self.refresh_entity_state(entity, "C_BarnLight");
+            if !NIGHT_LAMP_LOGGED.swap(true, Ordering::Relaxed) {
+                logging::info(format!(
+                    "night mode: C_BarnLight entity={entity:#x} color@{offset:#x} written={current:?}"
+                ));
+            }
+        }
+    }
+
+    unsafe fn restore_night_lamps(
+        &self,
+        lighting: &crate::cs2::schema::LightingOffsets,
+        state: &mut NightModeState,
+    ) {
+        let offset = lighting.barn_light.color;
+        for target in &mut state.lights {
+            if offset > 0 {
+                if let (Some(original), Some(entity)) = (
+                    target.original,
+                    self.night_entity(target.handle, target.entity),
+                ) {
+                    if self.write_field::<[u8; 4]>(entity, offset, original) {
+                        self.refresh_entity_state(entity, "C_BarnLight");
+                    }
+                }
+            }
+            target.original = None;
+            target.last_refresh = None;
+        }
+    }
+
+    /// Tints the ambient light probe volumes that light dynamic objects.
+    ///
+    /// Static baked lighting is reached through the aggregate per-instance
+    /// colour; the probe colour is the matching lever for players, props and
+    /// reflections, which are lit by the probe ambient instead of the lightmap.
+    unsafe fn apply_night_probes(
+        &self,
+        lighting: &crate::cs2::schema::LightingOffsets,
+        state: &mut NightModeState,
+        light_color: [f32; 3],
+    ) {
+        let color_offset = lighting.probe.color;
+        let brightness_offset = lighting.probe.brightness;
+        if color_offset <= 0 || state.probes.is_empty() {
+            return;
+        }
+        let hue = crate::game::light_hook::hue_tint(light_color);
+        let multiplier = crate::game::light_hook::light_multiplier(light_color);
+        let factor = multiplier[0].max(multiplier[1]).max(multiplier[2]);
+        for target in &mut state.probes {
+            if !refresh_due(target.last_refresh, target.handle) {
+                continue;
+            }
+            let Some(entity) = self.night_entity(target.handle, target.entity) else {
+                continue;
+            };
+            target.last_refresh = Some(Instant::now());
+            let Some(current_color) = self.field::<[u8; 4]>(entity, color_offset) else {
+                continue;
+            };
+            let current_brightness = if brightness_offset > 0 {
+                self.field::<f32>(entity, brightness_offset)
+            } else {
+                None
+            };
+            if target.original.is_none() {
+                // A wrong layout reads a low alpha or a non-finite scale;
+                // refuse to write it.
+                if current_color[3] < 16 {
+                    continue;
+                }
+                if let Some(brightness) = current_brightness {
+                    if !brightness.is_finite() || !(0.0..=1000.0).contains(&brightness) {
+                        continue;
+                    }
+                }
+                target.original = Some(ProbeOriginal {
+                    color: current_color,
+                    brightness: current_brightness.unwrap_or(1.0),
+                });
+            }
+            let Some(original) = target.original else {
+                continue;
+            };
+            let mut color = original.color;
+            for (channel, tint) in hue.iter().enumerate() {
+                color[channel] = (f32::from(original.color[channel]) * tint)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+            }
+            if color != current_color {
+                self.write_field::<[u8; 4]>(entity, color_offset, color);
+            }
+            if brightness_offset > 0 {
+                let brightness = (original.brightness * factor).clamp(0.0, 1000.0);
+                if current_brightness != Some(brightness) {
+                    self.write_field::<f32>(entity, brightness_offset, brightness);
+                }
+            }
+        }
+    }
+
+    unsafe fn restore_night_probes(
+        &self,
+        lighting: &crate::cs2::schema::LightingOffsets,
+        state: &mut NightModeState,
+    ) {
+        let color_offset = lighting.probe.color;
+        let brightness_offset = lighting.probe.brightness;
+        for target in &mut state.probes {
+            if let (Some(original), Some(entity)) = (
+                target.original,
+                self.night_entity(target.handle, target.entity),
+            ) {
+                if color_offset > 0 {
+                    self.write_field::<[u8; 4]>(entity, color_offset, original.color);
+                }
+                if brightness_offset > 0 {
+                    self.write_field::<f32>(entity, brightness_offset, original.brightness);
+                }
+            }
+            target.original = None;
+            target.last_refresh = None;
         }
     }
 
@@ -2091,6 +2500,7 @@ impl<'offsets> Game<'offsets> {
         &self,
         lighting: &crate::cs2::schema::LightingOffsets,
         state: &mut NightModeState,
+        color: [u8; 4],
     ) {
         let Some(target) = state.fog.as_mut() else {
             return;
@@ -2124,7 +2534,7 @@ impl<'offsets> Game<'offsets> {
         // that makes the horizon read as night haze. Only the colour is ours —
         // it matches the moonlight sky tint instead of the reference's lighter
         // blue, which only works over a baked night lightmap.
-        self.write_field::<[u8; 4]>(entity, lighting.fog.color, [30, 42, 70, 255]);
+        self.write_field::<[u8; 4]>(entity, lighting.fog.color, color);
         self.write_field::<f32>(entity, lighting.fog.strength, 1.0);
         self.write_field::<f32>(entity, lighting.fog.start_distance, 1.0);
         self.write_field::<f32>(entity, lighting.fog.end_distance, 3000.0);
@@ -2151,73 +2561,6 @@ impl<'offsets> Game<'offsets> {
         }
     }
 
-    unsafe fn apply_night_lights(
-        &self,
-        lighting: &crate::cs2::schema::LightingOffsets,
-        state: &mut NightModeState,
-    ) {
-        let light_count = state.lights.len();
-        for target in &mut state.lights {
-            if !refresh_due(target.last_refresh, target.handle) {
-                continue;
-            }
-            let Some(entity) = self.night_entity(target.handle, target.entity) else {
-                continue;
-            };
-            target.last_refresh = Some(Instant::now());
-            if target.original.is_none() {
-                let original = self.read_barn_light_original(entity, lighting);
-                // A wrong layout would read garbage; do not write it back.
-                if original.is_some_and(|original| {
-                    original.brightness.is_finite() && (0.0..=1.0e6).contains(&original.brightness)
-                }) {
-                    target.original = original;
-                }
-            }
-            if target.original.is_none() {
-                continue;
-            }
-
-            // A reference night map keeps every lamp enabled and just sits
-            // in the dark around them, so the lights are scaled rather than
-            // switched off. Scaling the stored original each frame keeps the
-            // write idempotent; disabling night mode writes it back whole.
-            let Some(original) = target.original else {
-                continue;
-            };
-            self.write_field::<u8>(entity, lighting.barn_light.enabled, original.enabled);
-            self.write_field::<f32>(
-                entity,
-                lighting.barn_light.brightness,
-                original.brightness * LIGHT_DIM,
-            );
-            self.write_field::<f32>(
-                entity,
-                lighting.barn_light.brightness_scale,
-                original.brightness_scale * LIGHT_DIM,
-            );
-            self.write_field::<i32>(
-                entity,
-                lighting.barn_light.direct_light,
-                original.direct_light,
-            );
-            self.write_field::<f32>(
-                entity,
-                lighting.barn_light.fog_strength,
-                original.fog_strength * LIGHT_DIM,
-            );
-            if !NIGHT_LIGHTS_LOGGED.swap(true, Ordering::Relaxed) {
-                let brightness = self.field::<f32>(entity, lighting.barn_light.brightness);
-                logging::info(format!(
-                    "night mode: C_BarnLight entity={entity:#x} brightness@{:#x} readback={brightness:?} original={:?} lights={}",
-                    lighting.barn_light.brightness,
-                    target.original,
-                    light_count
-                ));
-            }
-        }
-    }
-
     unsafe fn restore_night_sky(
         &self,
         lighting: &crate::cs2::schema::LightingOffsets,
@@ -2241,36 +2584,53 @@ impl<'offsets> Game<'offsets> {
                     original.start_disabled,
                 );
                 self.write_field::<bool>(entity, lighting.sky.enabled, original.enabled);
+                if let Some(material) = original.material {
+                    self.write_field::<usize>(entity, lighting.sky.sky_material, material);
+                }
+                if let (Some(material), true) =
+                    (original.material_lighting, lighting.sky.sky_material_lighting > 0)
+                {
+                    self.write_field::<usize>(
+                        entity,
+                        lighting.sky.sky_material_lighting,
+                        material,
+                    );
+                }
                 self.refresh_entity_state(entity, "C_EnvSky");
                 self.refresh_skybox(entity);
-                target.last_refresh = None;
             }
             target.original = None;
+            target.applied_material = None;
+            target.applied_material_lighting = None;
+            target.applied_tint = None;
+            target.applied_lighting_tint = None;
+            target.applied_brightness = None;
+            target.last_refresh = None;
         }
     }
 
-    unsafe fn restore_night_probe(
+    /// Re-writes `m_vSmokeColor` on every live smoke cloud. The colour is
+    /// replicated state, so it is re-applied each tick while the cloud exists.
+    unsafe fn apply_night_smoke(
         &self,
-        lighting: &crate::cs2::schema::LightingOffsets,
-        state: &mut NightModeState,
+        world: &crate::cs2::schema::WorldOffsets,
+        state: &NightModeState,
+        color: [f32; 3],
     ) {
-        for target in &mut state.probe {
-            if let (Some(original), Some(entity)) = (
-                target.original,
-                self.night_entity(target.handle, target.entity),
-            ) {
-                self.write_field::<[u8; 4]>(entity, lighting.probe.color, original.color);
-                self.write_field::<f32>(entity, lighting.probe.brightness, original.brightness);
-                self.write_field::<u8>(
-                    entity,
-                    lighting.probe.start_disabled,
-                    original.start_disabled,
-                );
-                self.write_field::<u8>(entity, lighting.probe.enabled, original.enabled);
-                self.refresh_entity_state(entity, "C_EnvCombinedLightProbeVolume");
-            }
-            target.original = None;
-            target.last_refresh = None;
+        if world.smoke_color <= 0 {
+            return;
+        }
+        // The picker stores 0..1 channels, while `m_vSmokeColor` is in 0..255.
+        let color = [
+            color[0].clamp(0.0, 1.0) * 255.0,
+            color[1].clamp(0.0, 1.0) * 255.0,
+            color[2].clamp(0.0, 1.0) * 255.0,
+        ];
+        for target in &state.smoke {
+            let Some(entity) = self.night_entity(target.handle, target.entity) else {
+                continue;
+            };
+            self.write_field::<[f32; 3]>(entity, world.smoke_color, color);
         }
     }
 
@@ -2453,49 +2813,6 @@ impl<'offsets> Game<'offsets> {
         })
     }
 
-    unsafe fn restore_night_lights(
-        &self,
-        lighting: &crate::cs2::schema::LightingOffsets,
-        state: &mut NightModeState,
-    ) {
-        for target in &mut state.lights {
-            if let Some(original) = target.original.take() {
-                let Some(entity) = self.entity_from_handle(target.handle) else {
-                    continue;
-                };
-                if !self
-                    .entity_schema_name(entity)
-                    .is_some_and(|class| is_light_class(&class))
-                {
-                    continue;
-                }
-                self.write_field::<u8>(entity, lighting.barn_light.enabled, original.enabled);
-                self.write_field::<f32>(
-                    entity,
-                    lighting.barn_light.brightness,
-                    original.brightness,
-                );
-                self.write_field::<f32>(
-                    entity,
-                    lighting.barn_light.brightness_scale,
-                    original.brightness_scale,
-                );
-                self.write_field::<i32>(
-                    entity,
-                    lighting.barn_light.direct_light,
-                    original.direct_light,
-                );
-                self.write_field::<f32>(
-                    entity,
-                    lighting.barn_light.fog_strength,
-                    original.fog_strength,
-                );
-                self.refresh_entity_state(entity, "C_BarnLight");
-            }
-            target.last_refresh = None;
-        }
-    }
-
     unsafe fn read_sky_original(
         &self,
         entity: usize,
@@ -2507,15 +2824,105 @@ impl<'offsets> Game<'offsets> {
             brightness: self.field::<f32>(entity, lighting.sky.brightness)?,
             start_disabled: self.field::<bool>(entity, lighting.sky.start_disabled)?,
             enabled: self.field::<bool>(entity, lighting.sky.enabled)?,
+            material: (lighting.sky.sky_material > 0)
+                .then(|| self.field::<usize>(entity, lighting.sky.sky_material))
+                .flatten(),
+            material_lighting: (lighting.sky.sky_material_lighting > 0)
+                .then(|| self.field::<usize>(entity, lighting.sky.sky_material_lighting))
+                .flatten(),
         })
     }
 
-    unsafe fn read_global_light_original(
+    unsafe fn global_light_layout_ok(
         &self,
         entity: usize,
-        lighting: &crate::cs2::schema::LightingOffsets,
+        light: &crate::cs2::schema::GlobalLightOffsets,
+    ) -> bool {
+        let Some(color) = self.field::<[u8; 4]>(entity, light.light_color) else {
+            return false;
+        };
+        let Some(scale) = self.field::<f32>(entity, light.light_scale) else {
+            return false;
+        };
+        let Some(ambient) = self.field::<f32>(entity, light.ambient_scale1) else {
+            return false;
+        };
+        color[3] >= 128
+            && color[..3].iter().any(|channel| *channel > 0)
+            && scale.is_finite()
+            && (0.01..=1000.0).contains(&scale)
+            && ambient.is_finite()
+            && (0.0..=1000.0).contains(&ambient)
+    }
+
+    /// Finds the `CGlobalLightBase`-shaped block inside a sun entity when the
+    /// schema offsets do not match its client class layout. Candidate offsets
+    /// keep the relative spacing of the known fields, so scanning one base
+    /// offset covers the whole structure.
+    unsafe fn detect_global_light_offsets(
+        &self,
+        entity: usize,
+        template: &crate::cs2::schema::GlobalLightOffsets,
+    ) -> Option<crate::cs2::schema::GlobalLightOffsets> {
+        if template.light_color <= 0 {
+            return None;
+        }
+        let mut offset = 0x100i32;
+        while offset < 0x1700 {
+            let shift = offset - template.light_color;
+            let shifted = crate::cs2::schema::GlobalLightOffsets {
+                angles: template.angles + shift,
+                light_color: template.light_color + shift,
+                ambient1: template.ambient1 + shift,
+                ambient2: template.ambient2 + shift,
+                ambient3: template.ambient3 + shift,
+                ambient_scale1: template.ambient_scale1 + shift,
+                ambient_scale2: template.ambient_scale2 + shift,
+                ground_scale: template.ground_scale + shift,
+                light_scale: template.light_scale + shift,
+                cloud_scale: template.cloud_scale + shift,
+                cloud1_speed: template.cloud1_speed + shift,
+                cloud2_speed: template.cloud2_speed + shift,
+            };
+            if shifted.angles > 0
+                && self.global_light_layout_ok(entity, &shifted)
+                && self
+                    .field::<[u8; 4]>(entity, shifted.ambient1)
+                    .is_some_and(|color| color[3] >= 128)
+                && self
+                    .field::<[u8; 4]>(entity, shifted.ambient2)
+                    .is_some_and(|color| color[3] >= 128)
+                && self
+                    .field::<[u8; 4]>(entity, shifted.ambient3)
+                    .is_some_and(|color| color[3] >= 128)
+                && self
+                    .field::<f32>(entity, shifted.ambient_scale2)
+                    .is_some_and(|value| value.is_finite() && (0.0..=1000.0).contains(&value))
+                && self
+                    .field::<f32>(entity, shifted.ground_scale)
+                    .is_some_and(|value| value.is_finite() && (0.0..=1000.0).contains(&value))
+                && self
+                    .field::<[f32; 3]>(entity, shifted.angles)
+                    .is_some_and(|angles| angles.iter().all(|value| value.is_finite() && value.abs() <= 1000.0))
+            {
+                if !NIGHT_GLOBAL_LAYOUT_WARNED.swap(true, Ordering::Relaxed) {
+                    logging::warn(format!(
+                        "night mode: C_LightEnvironmentEntity layout shifted by {shift:+#x} (color@{:#x} scale@{:#x}); using the detected block",
+                        shifted.light_color, shifted.light_scale
+                    ));
+                }
+                return Some(shifted);
+            }
+            offset += 4;
+        }
+        None
+    }
+
+    unsafe fn read_global_light_original_with(
+        &self,
+        entity: usize,
+        light: &crate::cs2::schema::GlobalLightOffsets,
     ) -> Option<GlobalLightOriginal> {
-        let light = &lighting.global_light;
         Some(GlobalLightOriginal {
             angles: self.field::<[f32; 3]>(entity, light.angles)?,
             light_color: self.field::<[u8; 4]>(entity, light.light_color)?,
@@ -2551,33 +2958,6 @@ impl<'offsets> Game<'offsets> {
             falloff: self.field::<f32>(entity, lighting.fog.falloff)?,
             vertical_exponent: self.field::<f32>(entity, lighting.fog.vertical_exponent)?,
             fade_time: self.field::<f32>(entity, lighting.fog.fade_time)?,
-        })
-    }
-
-    unsafe fn read_probe_original(
-        &self,
-        entity: usize,
-        lighting: &crate::cs2::schema::LightingOffsets,
-    ) -> Option<ProbeOriginal> {
-        Some(ProbeOriginal {
-            color: self.field::<[u8; 4]>(entity, lighting.probe.color)?,
-            brightness: self.field::<f32>(entity, lighting.probe.brightness)?,
-            start_disabled: self.field::<u8>(entity, lighting.probe.start_disabled)?,
-            enabled: self.field::<u8>(entity, lighting.probe.enabled)?,
-        })
-    }
-
-    unsafe fn read_barn_light_original(
-        &self,
-        entity: usize,
-        lighting: &crate::cs2::schema::LightingOffsets,
-    ) -> Option<BarnLightOriginal> {
-        Some(BarnLightOriginal {
-            enabled: self.field::<u8>(entity, lighting.barn_light.enabled)?,
-            brightness: self.field::<f32>(entity, lighting.barn_light.brightness)?,
-            brightness_scale: self.field::<f32>(entity, lighting.barn_light.brightness_scale)?,
-            direct_light: self.field::<i32>(entity, lighting.barn_light.direct_light)?,
-            fog_strength: self.field::<f32>(entity, lighting.barn_light.fog_strength)?,
         })
     }
 
@@ -2629,24 +3009,52 @@ impl<'offsets> Game<'offsets> {
             return;
         };
 
-        // The night itself comes from the world light scale and the sky/fog
-        // pass, so exposure is the last trim. Pinning min and max to the same
-        // low value killed the auto-exposure and looked like a translucent
-        // black overlay; keeping a range restores the contrast of a real night.
-        let exposure = night_exposure(view.brightness);
+        // The night itself comes from the scene light-data hook and the
+        // sky/fog pass, so exposure is the last trim. Pinning min and max to
+        // the same low value killed the auto-exposure and looked like a
+        // translucent black overlay; keeping a range restores the contrast of
+        // a real night.
+        // `walls_color` owns the baked world: its luminance maps to an EV
+        // offset so a dark pick dims the complete scene. `light_color` is
+        // folded in as a scene-wide hue/brightness multiplier so the same
+        // pick dims the baked surfaces, not just the direct-light queue.
+        let light = crate::game::light_hook::light_multiplier(view.light_color);
+        let walls = [
+            view.walls_color[0] * light[0],
+            view.walls_color[1] * light[1],
+            view.walls_color[2] * light[2],
+        ];
+        let luminance = (0.2126 * walls[0] + 0.7152 * walls[1] + 0.0722 * walls[2])
+            .clamp(0.02, 1.0);
+        let exposure = night_exposure(luminance.log2());
         if target.original.is_none() {
             target.original = self.read_post_process(volume, world);
         }
-        if target.original.is_none() {
-            return;
+        // The post-processing resource may not be loaded yet on the first
+        // frame; retry the bloom snapshot until it appears.
+        if target
+            .original
+            .is_some_and(|original| original.bloom.is_none())
+        {
+            let bloom = self.read_bloom(volume, world);
+            if let Some(original) = target.original.as_mut() {
+                original.bloom = bloom;
+            }
         }
+        let Some(original) = target.original else {
+            return;
+        };
+        // Only the exposure window is moved; the fade, smoothing and
+        // compensation values stay as the map shipped them so the auto
+        // exposure keeps working instead of snapping to one fixed level.
+        let (min, max) = exposure_window(exposure);
         self.write_field::<u8>(volume, world.pp_exposure_control, 1);
-        self.write_field::<f32>(volume, world.pp_fade_up, 0.0);
-        self.write_field::<f32>(volume, world.pp_fade_down, 0.0);
-        self.write_field::<f32>(volume, world.pp_smoothing, 0.0);
-        self.write_field::<f32>(volume, world.pp_compensation, view.compensation);
-        self.write_field::<f32>(volume, world.pp_min_exposure, exposure * 0.45);
-        self.write_field::<f32>(volume, world.pp_max_exposure, exposure);
+        self.write_field::<f32>(volume, world.pp_min_exposure, min);
+        self.write_field::<f32>(volume, world.pp_max_exposure, max);
+
+        // Bloom is stored in the post-processing resource the volume points at,
+        // not in the volume itself. Missing schema fields simply skip the write.
+        self.apply_bloom(volume, world, view, original.bloom);
 
         if !NIGHT_EXPOSURE_LOGGED.swap(true, Ordering::Relaxed) {
             let readback = (
@@ -2655,7 +3063,215 @@ impl<'offsets> Game<'offsets> {
             );
             logging::info(format!(
                 "night mode: post-processing written to the active volume min/max={readback:?} target_exposure={exposure:.2}"
+
             ));
+        }
+    }
+
+    /// Resolves the `PostProcessingResource_t` behind `m_hPostSettings`.
+    ///
+    /// `CStrongHandle` holds a `ResourceBinding_t*`; the actual resource lives
+    /// at `binding->pData` (`+0`).
+    unsafe fn bloom_resource(
+        &self,
+        volume: usize,
+        world: &crate::cs2::schema::WorldOffsets,
+    ) -> Option<usize> {
+        let binding = self.field::<usize>(volume, world.post_settings)?;
+        if binding == 0 {
+            return None;
+        }
+        let resource = platform::read_ptr(binding)?;
+        (resource != 0).then_some(resource)
+    }
+
+    /// Finds the embedded `PostProcessingResource_t` inside the resource object.
+    ///
+    /// `CStrongHandle` only exposes the runtime `CPostProcessingResource`, which
+    /// has its own header/vtable; the schema struct does not start at the raw
+    /// pointer. Writing at the raw pointer corrupts the object (the live log
+    /// showed `m_bHasBloomParams = 80`) and eventually crashes the game on map
+    /// load. Locate the struct by validating the boolean flags and float blocks
+    /// around the documented offsets.
+    unsafe fn bloom_base(&self, resource: usize) -> Option<usize> {
+        if self.bloom_struct_at(resource) {
+            return Some(resource);
+        }
+        for delta in (8..=0x4000).step_by(8) {
+            let Some(base) = add(resource, delta) else {
+                return None;
+            };
+            if self.bloom_struct_at(base) {
+                logging::info(format!(
+                    "night mode: bloom struct located at resource+{delta:#x} ({base:#x})"
+                ));
+                return Some(base);
+            }
+        }
+        None
+    }
+
+    /// Strong signature for a live `PostProcessingResource_t`: every has-flag is
+    /// a boolean and the tonemap/bloom parameter blocks decode to finite floats.
+    unsafe fn bloom_struct_at(&self, base: usize) -> bool {
+        if !self.readable(base, 0x158) {
+            return false;
+        }
+        for offset in [0x00usize, 0x40, 0xCC, 0x120] {
+            let Some(flag) = platform::read::<u8>(base + offset) else {
+                return false;
+            };
+            if flag > 1 {
+                return false;
+            }
+        }
+        let Some(dim) = platform::read::<i32>(base + 0x10C) else {
+            return false;
+        };
+        if !(0..=64).contains(&dim) {
+            return false;
+        }
+        for i in 0..15 {
+            let Some(value) = platform::read::<f32>(base + 0x04 + i * 4) else {
+                return false;
+            };
+            if !value.is_finite() || value.abs() > 1.0e6 {
+                return false;
+            }
+        }
+        for i in 0..BLOOM_PARAMS_LEN {
+            let Some(value) = platform::read::<f32>(base + 0x44 + i * 4) else {
+                return false;
+            };
+            if !value.is_finite() || value.abs() > 1.0e6 {
+                return false;
+            }
+        }
+        true
+    }
+
+    unsafe fn read_bloom(
+        &self,
+        volume: usize,
+        world: &crate::cs2::schema::WorldOffsets,
+    ) -> Option<BloomOriginal> {
+        if world.resource_has_bloom <= 0 || world.resource_bloom_params <= 0 {
+            return None;
+        }
+        let resource = self.bloom_resource(volume, world)?;
+        let base = self.bloom_base(resource).unwrap_or_else(|| {
+            if !NIGHT_BLOOM_LAYOUT_WARNED.swap(true, Ordering::Relaxed) {
+                logging::warn(format!(
+                    "night mode: bloom layout not found in resource {resource:#x}; bloom writes skipped"
+                ));
+            }
+            0
+        });
+        if base == 0 {
+            return Some(BloomOriginal {
+                resource,
+                base,
+                has_params: None,
+                params: None,
+                strength: None,
+            });
+        }
+        let params = if world.resource_bloom_params > 0 {
+            self.field::<[f32; BLOOM_PARAMS_LEN]>(base, world.resource_bloom_params)
+        } else {
+            None
+        };
+        let strength = params
+            .as_ref()
+            .map(|params| params[BLOOM_STRENGTH_INDEX])
+            .or_else(|| {
+                (world.bloom_strength > 0)
+                    .then(|| {
+                        self.field::<f32>(base, world.resource_bloom_params + world.bloom_strength)
+                    })
+                    .flatten()
+            });
+        Some(BloomOriginal {
+            resource,
+            base,
+            has_params: self.field::<u8>(base, world.resource_has_bloom),
+            params,
+            strength,
+        })
+    }
+
+    unsafe fn apply_bloom(
+        &self,
+        volume: usize,
+        world: &crate::cs2::schema::WorldOffsets,
+        _view: &crate::features::NightModeView,
+        original: Option<BloomOriginal>,
+    ) {
+        if world.resource_has_bloom <= 0 || world.resource_bloom_params <= 0 {
+            return;
+        }
+        let Some(resource) = self.bloom_resource(volume, world) else {
+            return;
+        };
+        let Some(snapshot) = original.filter(|original| original.resource == resource) else {
+            return;
+        };
+        let base = snapshot.base;
+        if base == 0 {
+            return;
+        }
+        if false {
+            let strength = 0.0f32;
+            self.write_field::<u8>(base, world.resource_has_bloom, 1);
+            // A map-specific parameter set is kept; when the map reports
+            // `m_bHasBloomParams = false` its bloom struct is zeroed, so a
+            // strength write alone would leave a bloom configured with a zero
+            // threshold and zero weights (invisible). Swap in the defaults.
+            if let Some(params) = snapshot.params {
+                let mut params = if snapshot.has_params == Some(1) {
+                    params
+                } else {
+                    default_bloom_params()
+                };
+                params[BLOOM_STRENGTH_INDEX] = strength;
+                self.write_field::<[f32; BLOOM_PARAMS_LEN]>(
+                    base,
+                    world.resource_bloom_params,
+                    params,
+                );
+            } else if world.bloom_strength > 0 {
+                self.write_field::<f32>(
+                    base,
+                    world.resource_bloom_params + world.bloom_strength,
+                    strength,
+                );
+            }
+            if !NIGHT_BLOOM_LOGGED.swap(true, Ordering::Relaxed) {
+                let has = self.field::<u8>(base, world.resource_has_bloom);
+                let readback =
+                    self.field::<[f32; BLOOM_PARAMS_LEN]>(base, world.resource_bloom_params);
+                logging::info(format!(
+                    "night mode: bloom resource={resource:#x} base={base:#x} volume={volume:#x} settings@{:#x} has@{:#x} params@{:#x} original_has={:?} strength={strength:.2} readback_has={has:?} readback_strength={:?}",
+                    world.post_settings,
+                    world.resource_has_bloom,
+                    world.resource_bloom_params,
+                    snapshot.has_params,
+                    readback.map(|params| params[BLOOM_STRENGTH_INDEX])
+                ));
+            }
+            return;
+        }
+        if let Some(has_params) = snapshot.has_params {
+            self.write_field::<u8>(base, world.resource_has_bloom, has_params);
+        }
+        if let Some(params) = snapshot.params {
+            self.write_field::<[f32; BLOOM_PARAMS_LEN]>(base, world.resource_bloom_params, params);
+        } else if let Some(strength) = snapshot.strength {
+            self.write_field::<f32>(
+                base,
+                world.resource_bloom_params + world.bloom_strength,
+                strength,
+            );
         }
     }
 
@@ -2684,12 +3300,21 @@ impl<'offsets> Game<'offsets> {
             state.tonemap = Some((controller, original));
         }
 
-        let exposure = night_exposure(view.brightness);
-        self.write_field::<f32>(controller, world.tm_min_exposure, exposure * 0.45);
-        self.write_field::<f32>(controller, world.tm_max_exposure, exposure);
-        self.write_field::<f32>(controller, world.tm_adapt_up, 0.0);
-        self.write_field::<f32>(controller, world.tm_adapt_down, 0.0);
-        self.write_field::<f32>(controller, world.tm_smoothing, 0.0);
+        let light = crate::game::light_hook::light_multiplier(view.light_color);
+        let walls = [
+            view.walls_color[0] * light[0],
+            view.walls_color[1] * light[1],
+            view.walls_color[2] * light[2],
+        ];
+        let luminance = (0.2126 * walls[0] + 0.7152 * walls[1] + 0.0722 * walls[2])
+            .clamp(0.02, 1.0);
+        let exposure = night_exposure(luminance.log2());
+        // A wide window keeps the contrast: the renderer can still adapt up in
+        // dark rooms and down on bright surfaces, so the map does not split
+        // into black and blown-out halves.
+        let (min, max) = exposure_window(exposure);
+        self.write_field::<f32>(controller, world.tm_min_exposure, min);
+        self.write_field::<f32>(controller, world.tm_max_exposure, max);
     }
 
     unsafe fn read_post_process(
@@ -2705,6 +3330,7 @@ impl<'offsets> Game<'offsets> {
             fade_down: self.field::<f32>(volume, world.pp_fade_down)?,
             smoothing: self.field::<f32>(volume, world.pp_smoothing)?,
             exposure_control: self.field::<u8>(volume, world.pp_exposure_control)?,
+            bloom: self.read_bloom(volume, world),
         })
     }
 
@@ -2741,6 +3367,27 @@ impl<'offsets> Game<'offsets> {
             self.write_field::<f32>(volume, world.pp_fade_down, original.fade_down);
             self.write_field::<f32>(volume, world.pp_smoothing, original.smoothing);
             self.write_field::<u8>(volume, world.pp_exposure_control, original.exposure_control);
+            if let Some(bloom) = original.bloom.filter(|bloom| bloom.base != 0) {
+                if let (Some(has_params), true) = (bloom.has_params, world.resource_has_bloom > 0) {
+                    self.write_field::<u8>(bloom.base, world.resource_has_bloom, has_params);
+                }
+                if let (Some(params), true) = (bloom.params, world.resource_bloom_params > 0) {
+                    self.write_field::<[f32; BLOOM_PARAMS_LEN]>(
+                        bloom.base,
+                        world.resource_bloom_params,
+                        params,
+                    );
+                } else if let (Some(strength), true) = (
+                    bloom.strength,
+                    world.resource_bloom_params > 0 && world.bloom_strength > 0,
+                ) {
+                    self.write_field::<f32>(
+                        bloom.base,
+                        world.resource_bloom_params + world.bloom_strength,
+                        strength,
+                    );
+                }
+            }
         }
     }
 
@@ -2753,7 +3400,7 @@ impl<'offsets> Game<'offsets> {
         let Some((controller, original)) = state.tonemap.take() else {
             return;
         };
-        if current != Some(controller) {
+        if current.is_some() && current != Some(controller) {
             return;
         }
         self.write_field::<f32>(controller, world.tm_min_exposure, original.min);
@@ -2943,5 +3590,22 @@ mod tests {
         }
         assert_eq!(low.to_le_bytes(), expected[..8]);
         assert_eq!(high.to_le_bytes(), expected[8..]);
+    }
+
+    #[test]
+    fn exposure_maps_ev_onto_the_neutral_base() {
+        assert!((night_exposure(0.0) - 0.9).abs() < 1e-6);
+        assert!((night_exposure(-1.0) - 0.45).abs() < 1e-6);
+        assert!((night_exposure(1.0) - 1.8).abs() < 1e-6);
+        // The EV clamp keeps a runaway pick from collapsing the exposure
+        // window; the result is finite and brighter than the neutral base.
+        let clamped = night_exposure(4.0);
+        assert!(clamped > 0.9 && clamped.is_finite());
+    }
+
+    #[test]
+    fn smoke_is_the_only_recolourable_effect_class() {
+        assert!(is_smoke_class("C_SmokeGrenadeProjectile"));
+        assert!(!is_smoke_class("C_HEGrenadeProjectile"));
     }
 }

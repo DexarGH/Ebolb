@@ -529,12 +529,19 @@ impl Offsets {
         if self.night_skybox_update != 0 {
             return;
         }
-        self.night_skybox_update = Resolver {
+        let mut resolver = Resolver {
             module: client,
             missing: MissingPatterns::default(),
-        }
-        .address("night_skybox_update", &patterns::NIGHT_SKYBOX_UPDATE)
-        .unwrap_or(0);
+        };
+        self.night_skybox_update = resolver
+            .address("night_skybox_update", &patterns::NIGHT_SKYBOX_UPDATE)
+            .or_else(|| {
+                resolver.address(
+                    "night_skybox_update_fallback",
+                    &patterns::NIGHT_SKYBOX_UPDATE_FALLBACK,
+                )
+            })
+            .unwrap_or(0);
     }
 
     /// Resolves the extra signatures bomb info needs (game rules and player

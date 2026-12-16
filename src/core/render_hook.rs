@@ -137,6 +137,7 @@ unsafe extern "system" fn on_render_start(this: *mut c_void) {
     }
 
     crate::runtime::on_game_frame();
+    crate::game::light_hook::apply();
 }
 
 #[cfg(test)]

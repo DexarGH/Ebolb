@@ -96,7 +96,7 @@ cargo build --release
 |---------|-------------|
 | `./inject.sh` | Найти `cs2` через `pidof` и `dlopen` библиотеку |
 | `./target/release/ebolb-diag --pid <pid>` | Отчёт по всем клиентским сигнатурам чужого процесса |
-| `./target/release/ebolb-diag --pid <pid> --all` | Скан всех модулей каталога (client, scenesystem, panorama, schemasystem) |
+| `./target/release/ebolb-diag --pid <pid> --all` | Скан всех модулей каталога (client, scenesystem, panorama, schemasystem, particles) |
 | `./target/release/ebolb-diag --pid <pid> --all --json` | То же, но JSON для скриптов |
 | `./target/release/ebolb-diag --list` | Полный каталог сигнатур и fallback-оффсетов без подключения к игре |
 | `./target/release/ebolb-diag --pid <pid> --json` | То же, но JSON для скриптов |

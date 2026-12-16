@@ -4,7 +4,7 @@
 //! every signature in [`ebolb::cs2::SPECS`], counts occurrences and resolves
 //! the result exactly like the injected runtime does. Use `--all` after a game
 //! update to scan every module in [`ebolb::cs2::catalog`] at once (client,
-//! scenesystem, panorama, schemasystem), and `--list` to print the complete
+//! scenesystem, panorama, schemasystem, particles), and `--list` to print the complete
 //! signature catalog and fallback offsets without attaching to the game.
 //!
 //! ```text
@@ -23,7 +23,7 @@ use std::process::ExitCode;
 
 use ebolb::cs2::catalog::{self, ModuleId};
 use ebolb::cs2::{Diagnostics, SpecEntry};
-use ebolb::pattern::{MemSegment, Op};
+use ebolb::pattern::{MemSegment, Op, Resolved};
 use ebolb::platform::{Module, Process, Segment};
 
 struct Args {
@@ -32,6 +32,8 @@ struct Args {
     module: String,
     json: bool,
     cvars: bool,
+    schema: bool,
+    scene: bool,
     all: bool,
     list: bool,
 }
@@ -44,6 +46,8 @@ impl Default for Args {
             module: ebolb::build::CLIENT_MODULE.to_owned(),
             json: false,
             cvars: false,
+            schema: false,
+            scene: false,
             all: false,
             list: false,
         }
@@ -57,6 +61,8 @@ fn usage() -> String {
          Usage: ebolb-diag --pid <PID> [--module <NAME>] [--json]\n\
          \x20      ebolb-diag --pid <PID> --all [--json]\n\
          \x20      ebolb-diag --pid <PID> --cvars\n\
+         \x20      ebolb-diag --pid <PID> --schema\n\
+         \x20      ebolb-diag --pid <PID> --scene\n\
          \x20      ebolb-diag --self [--module <NAME>] [--json]\n\
          \x20      ebolb-diag --list\n\
          \n\
@@ -67,6 +73,8 @@ fn usage() -> String {
          \x20 --all           scan every module in the signature catalog\n\
          \x20 --list          print the signature catalog and fallback offsets\n\
          \x20 --cvars         resolve the night-mode light cvars (read-only)\n\
+         \x20 --schema        print the live lighting/scene schema fields\n\
+         \x20 --scene         dump live CAggregateSceneObject fields (night-mode walls)\n\
          \x20 --json          machine-readable output\n\
          \x20 -h, --help      show this help\n\
          \n\
@@ -99,6 +107,8 @@ fn parse_args() -> Result<Option<Args>, String> {
             }
             "--json" => args.json = true,
             "--cvars" => args.cvars = true,
+            "--schema" => args.schema = true,
+            "--scene" => args.scene = true,
             "--all" => args.all = true,
             "--list" => args.list = true,
             "-h" | "--help" => return Ok(None),
@@ -607,6 +617,378 @@ fn print_catalog() {
     }
 }
 
+const SCENE_MODULE: &str = "libscenesystem.so";
+const AGGREGATE_TYPE: &str = "CAggregateSceneObject";
+const MAX_AGGREGATE_RECORDS: usize = 64;
+const MAX_SCENE_OBJECTS: usize = 24;
+
+fn read_bytes_process(process: &Process, address: usize, len: usize) -> Option<Vec<u8>> {
+    let mut buffer = vec![0u8; len];
+    if process.read(address, &mut buffer) {
+        Some(buffer)
+    } else {
+        None
+    }
+}
+
+fn cstring_in_buffers(
+    buffers: &[(Segment, Vec<u8>)],
+    address: usize,
+    max: usize,
+) -> Option<String> {
+    let mut bytes = Vec::new();
+    for index in 0..max {
+        let address = address.checked_add(index)?;
+        let byte = *bytes_at(buffers, address, 1)?.first()?;
+        if byte == 0 {
+            break;
+        }
+        bytes.push(byte);
+    }
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Matches an Itanium RTTI name such as `21CAggregateSceneObject` exactly.
+///
+/// A plain `contains` would also accept `25CAggregateSceneObjectDesc`, whose
+/// vtable would then be picked instead of the aggregate's.
+fn rtti_name_matches(name: &str, type_name: &str) -> bool {
+    if name == type_name {
+        return true;
+    }
+    match name.strip_suffix(type_name) {
+        Some(prefix) => {
+            !prefix.is_empty()
+                && prefix.bytes().all(|byte| byte.is_ascii_digit())
+                && prefix.parse::<usize>() == Ok(type_name.len())
+        }
+        None => false,
+    }
+}
+
+fn scene_vtable_matches(
+    buffers: &[(Segment, Vec<u8>)],
+    vtable: usize,
+    type_name: &str,
+) -> bool {
+    let Some(offset_to_top) = vtable.checked_sub(2 * std::mem::size_of::<usize>()) else {
+        return false;
+    };
+    if read_u64_at(buffers, offset_to_top) != Some(0) {
+        return false;
+    }
+    let Some(typeinfo_address) = vtable.checked_sub(std::mem::size_of::<usize>()) else {
+        return false;
+    };
+    let Some(typeinfo) = read_u64_at(buffers, typeinfo_address) else {
+        return false;
+    };
+    let Ok(typeinfo) = usize::try_from(typeinfo) else {
+        return false;
+    };
+    let Some(name_address) = typeinfo.checked_add(std::mem::size_of::<usize>()) else {
+        return false;
+    };
+    let Some(name) = read_u64_at(buffers, name_address) else {
+        return false;
+    };
+    let Ok(name) = usize::try_from(name) else {
+        return false;
+    };
+    cstring_in_buffers(buffers, name, 128)
+        .map(|name| rtti_name_matches(&name, type_name))
+        .unwrap_or(false)
+}
+
+/// Locates the primary vtable of `type_name` through Itanium RTTI.
+///
+/// The type name string is stored with a decimal length prefix (`21CAggregate…
+/// `), so the pointer to the bare name is tried with a few leading-byte
+/// prefixes, exactly like the in-process `chams_hook` resolver.
+fn find_type_vtable(buffers: &[(Segment, Vec<u8>)], type_name: &str) -> Option<usize> {
+    let needle = type_name.as_bytes();
+    let mut names = Vec::new();
+    for (segment, bytes) in buffers {
+        let mut start = 0;
+        while let Some(offset) = find_bytes(&bytes[start..], needle) {
+            names.push(segment.start + start + offset);
+            start += offset + 1;
+        }
+    }
+
+    for name in names {
+        for prefix in 0..=4usize {
+            let Some(name_address) = name.checked_sub(prefix) else {
+                continue;
+            };
+            let needle = (name_address as u64).to_le_bytes();
+            for (segment, bytes) in buffers {
+                let Some(last) = bytes.len().checked_sub(std::mem::size_of::<usize>()) else {
+                    continue;
+                };
+                for offset in (0..=last).step_by(std::mem::size_of::<usize>()) {
+                    if bytes[offset..offset + std::mem::size_of::<usize>()] != needle {
+                        continue;
+                    }
+                    let Some(typeinfo) =
+                        (segment.start + offset).checked_sub(std::mem::size_of::<usize>())
+                    else {
+                        continue;
+                    };
+                    let typeinfo_word = (typeinfo as u64).to_le_bytes();
+                    for (data_segment, data) in buffers {
+                        let Some(data_last) =
+                            data.len().checked_sub(std::mem::size_of::<usize>())
+                        else {
+                            continue;
+                        };
+                        for data_offset in (0..=data_last).step_by(std::mem::size_of::<usize>()) {
+                            if data[data_offset..data_offset + std::mem::size_of::<usize>()]
+                                != typeinfo_word
+                            {
+                                continue;
+                            }
+                            let Some(vtable) = (data_segment.start + data_offset)
+                                .checked_add(std::mem::size_of::<usize>())
+                            else {
+                                continue;
+                            };
+                            if scene_vtable_matches(buffers, vtable, type_name) {
+                                return Some(vtable);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn hex_bytes(bytes: &[u8]) -> String {
+    let mut text = String::with_capacity(bytes.len() * 3);
+    for (index, byte) in bytes.iter().enumerate() {
+        if index > 0 {
+            text.push(' ');
+        }
+        text.push_str(&format!("{byte:02x}"));
+    }
+    text
+}
+
+fn dump_aggregate_vector(
+    process: &Process,
+    object: usize,
+    count_offset: usize,
+    data_offset: usize,
+    stride: usize,
+) {
+    let Some(count_address) = object.checked_add(count_offset) else {
+        return;
+    };
+    let Some(data_address) = object.checked_add(data_offset) else {
+        return;
+    };
+    let count = read_u32_process(process, count_address).unwrap_or(0);
+    let data = read_u64_process(process, data_address).unwrap_or(0);
+    let plausible = count > 0
+        && count <= 1_000_000
+        && data != 0
+        && read_bytes_process(process, data as usize, 1).is_some();
+    let suffix = if plausible { "" } else { " (unused)" };
+    println!(
+        "  vec count@{count_offset:#x}={count} data@{data_offset:#x}={data:#x}{suffix}"
+    );
+    if !plausible {
+        return;
+    }
+    let records = (count as usize).min(MAX_AGGREGATE_RECORDS);
+    let Some(len) = records.checked_mul(stride) else {
+        return;
+    };
+    let Some(bytes) = read_bytes_process(process, data as usize, len) else {
+        println!("    unreadable");
+        return;
+    };
+    println!("    rec0({stride:#x}): {}", hex_bytes(&bytes[..stride]));
+    let mut bright = String::new();
+    for offset in 0..stride {
+        let mut histogram = [0u32; 256];
+        let mut min = u8::MAX;
+        let mut max = 0u8;
+        for record in 0..records {
+            let value = bytes[record * stride + offset];
+            histogram[value as usize] += 1;
+            min = min.min(value);
+            max = max.max(value);
+        }
+        let (mode, _) = histogram
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, count)| **count)
+            .unwrap();
+        let mode = mode as u8;
+        if mode >= 0xf0 && min >= 0x80 {
+            bright.push_str(&format!(
+                " +{offset:#04x}:min={min:#04x},max={max:#04x},mode={mode:#04x}"
+            ));
+        }
+    }
+    if !bright.is_empty() {
+        println!("    bright offsets:{bright}");
+    }
+}
+
+/// Dumps live `CAggregateSceneObject` instances for night-mode wall tinting.
+///
+/// The Windows layout (`m_nCount` `+0x120`, `m_pData` `+0x128`, stride `0x44`)
+/// does not match this Linux build. The tool locates the real vtable through
+/// RTTI, scans the heap for objects that start with it and prints every
+/// candidate vector (count/data/stride) plus a per-byte histogram, so the
+/// per-instance colour offset can be read from a live game instead of guessed.
+fn report_scene(process: &Process) -> ExitCode {
+    let Some(module) = process.find_module(SCENE_MODULE) else {
+        eprintln!(
+            "error: {SCENE_MODULE} is not loaded in process {}",
+            process.pid()
+        );
+        return ExitCode::from(2);
+    };
+    let buffers = match read_module(process, &module) {
+        Ok(buffers) => buffers,
+        Err(error) => {
+            eprintln!("error: {error}");
+            return ExitCode::from(1);
+        }
+    };
+    let Some(vtable) = find_type_vtable(&buffers, AGGREGATE_TYPE) else {
+        eprintln!("error: {AGGREGATE_TYPE} vtable not found in {SCENE_MODULE}");
+        return ExitCode::from(2);
+    };
+    println!(
+        "{AGGREGATE_TYPE} vtable = {vtable:#x} (base {:#x}, rva {:#x})",
+        module.base(),
+        vtable.wrapping_sub(module.base())
+    );
+
+    let needle = (vtable as u64).to_le_bytes();
+    let mut objects = Vec::new();
+    for range in process_maps(process) {
+        if !is_heap_range(&range) {
+            continue;
+        }
+        scan_heap(process, &range, &needle, |site| {
+            if read_u64_process(process, site) == Some(vtable as u64) {
+                objects.push(site);
+            }
+        });
+    }
+    objects.sort_unstable();
+    objects.dedup();
+    println!("found {} {AGGREGATE_TYPE} object(s)", objects.len());
+
+    for (index, &object) in objects.iter().take(MAX_SCENE_OBJECTS).enumerate() {
+        println!();
+        println!("obj {index} {object:#x}");
+        let Some(render_address) = object.checked_add(0x100) else {
+            continue;
+        };
+        let render = read_u64_process(process, render_address).unwrap_or(0);
+        let flags = if render != 0 {
+            read_u32_process(process, (render as usize).wrapping_add(0x1c)).unwrap_or(0)
+        } else {
+            0
+        };
+        println!("  +0x100={render:#x} flags+0x1c={flags:#x}");
+        for (count_offset, data_offset, stride) in [
+            (0x120usize, 0x128usize, 0x44usize),
+            (0x138, 0x140, 0x38),
+            (0x150, 0x158, 0x50),
+            (0x1d8, 0x1e0, 0x44),
+            (0x1f0, 0x1f8, 0x44),
+        ] {
+            dump_aggregate_vector(process, object, count_offset, data_offset, stride);
+        }
+        let Some(alt_address) = object.checked_add(0x184) else {
+            continue;
+        };
+        println!(
+            "  +0x184={}",
+            read_u32_process(process, alt_address).unwrap_or(0)
+        );
+    }
+
+    ExitCode::SUCCESS
+}
+
+/// Prints the live lighting/scene schema fields from `libschemasystem.so`.
+///
+/// Read-only: it resolves the schema system with the same signature the runtime
+/// uses and walks the target's class table. Fields are sorted by offset.
+fn report_schema(process: &Process) -> ExitCode {
+    let Some(module) = process.find_module("libschemasystem.so") else {
+        eprintln!(
+            "error: libschemasystem.so is not loaded in process {}",
+            process.pid()
+        );
+        return ExitCode::from(2);
+    };
+    let buffers = match read_module(process, &module) {
+        Ok(buffers) => buffers,
+        Err(error) => {
+            eprintln!("error: {error}");
+            return ExitCode::from(1);
+        }
+    };
+    let segments: Vec<MemSegment<'_>> = buffers
+        .iter()
+        .map(|(segment, bytes)| MemSegment {
+            start: segment.start,
+            bytes,
+        })
+        .collect();
+    let specs: Vec<SpecEntry> = catalog::entries_for(ModuleId::SchemaSystem)
+        .iter()
+        .map(|entry| entry.as_spec_entry())
+        .collect();
+    let diagnostics =
+        Diagnostics::collect_with(module.name(), module.base(), &segments, &specs, |address| {
+            read_pointer(&buffers, address)
+        });
+    let schema_system = diagnostics
+        .reports
+        .iter()
+        .find(|report| report.name == "schema_system")
+        .and_then(|report| match report.resolved {
+            Some(Resolved::Address(address)) => Some(address),
+            _ => None,
+        });
+    let Some(schema_system) = schema_system else {
+        eprintln!("error: schema_system signature did not resolve");
+        return ExitCode::from(2);
+    };
+    let attached = match Process::attach(process.pid()) {
+        Ok(process) => process,
+        Err(error) => {
+            eprintln!("error: {error}");
+            return ExitCode::from(1);
+        }
+    };
+    let classes =
+        ebolb::cs2::schema::lighting_classes_remote(std::sync::Arc::new(attached), schema_system);
+    if classes.is_empty() {
+        eprintln!("error: no lighting/scene classes in the live schema");
+        return ExitCode::from(2);
+    }
+    for (class, fields) in classes {
+        println!("{class}");
+        for (field, offset) in fields {
+            println!("  {field:<48} +{offset:#x}");
+        }
+    }
+    ExitCode::SUCCESS
+}
+
 /// Scans every module in the catalog and reports missing/ambiguous patterns.
 fn report_all(process: &Process, json: bool) -> ExitCode {
     let mut json_reports = Vec::new();
@@ -721,6 +1103,14 @@ fn main() -> ExitCode {
         return report_cvars(&process);
     }
 
+    if args.schema {
+        return report_schema(&process);
+    }
+
+    if args.scene {
+        return report_scene(&process);
+    }
+
     if args.all {
         return report_all(&process, args.json);
     }
@@ -750,9 +1140,21 @@ fn main() -> ExitCode {
         })
         .collect();
 
-    let diagnostics = Diagnostics::collect(module.name(), module.base(), &segments, |address| {
-        read_pointer(&buffers, address)
-    });
+    // Known catalog modules have their own signature table. Unknown modules
+    // keep the historical behaviour of scanning the client signatures, which
+    // is what `--self --module libc.so.6` relies on as a smoke test.
+    let specs: Vec<SpecEntry> = match ModuleId::from_name(&args.module) {
+        Some(id) => catalog::entries_for(id)
+            .iter()
+            .map(|entry| entry.as_spec_entry())
+            .collect(),
+        None => ebolb::cs2::SPECS.to_vec(),
+    };
+
+    let diagnostics =
+        Diagnostics::collect_with(module.name(), module.base(), &segments, &specs, |address| {
+            read_pointer(&buffers, address)
+        });
 
     if args.json {
         println!("{}", diagnostics.json());
@@ -812,6 +1214,77 @@ mod tests {
 
         assert_eq!(super::read_pointer(&buffers, 0x2018), Some(0xdead_beef));
         assert_eq!(super::read_pointer(&buffers, 0x4018), None);
+    }
+
+    #[test]
+    fn rtti_names_match_the_class_but_not_its_desc() {
+        assert!(super::rtti_name_matches(
+            "21CAggregateSceneObject",
+            "CAggregateSceneObject"
+        ));
+        assert!(super::rtti_name_matches(
+            "CAggregateSceneObject",
+            "CAggregateSceneObject"
+        ));
+        assert!(!super::rtti_name_matches(
+            "25CAggregateSceneObjectDesc",
+            "CAggregateSceneObject"
+        ));
+        assert!(!super::rtti_name_matches(
+            "21CAnimatableSceneObject",
+            "CAggregateSceneObject"
+        ));
+    }
+
+    #[test]
+    fn finds_the_aggregate_vtable_and_skips_the_desc_vtable() {
+        let base = 0x1000_0000usize;
+        let ro = Segment {
+            start: base,
+            end: base + 0x100,
+            writable: false,
+            file_backed: true,
+        };
+        let data = Segment {
+            start: base + 0x1000,
+            end: base + 0x3000,
+            writable: true,
+            file_backed: true,
+        };
+        let aggregate_name = b"21CAggregateSceneObject\0";
+        let desc_name = b"25CAggregateSceneObjectDesc\0";
+        let aggregate_name_address = base + 0x20;
+        let desc_name_address = base + 0x60;
+        let mut ro_bytes = vec![0u8; ro.len()];
+        ro_bytes[0x20..0x20 + aggregate_name.len()].copy_from_slice(aggregate_name);
+        ro_bytes[0x60..0x60 + desc_name.len()].copy_from_slice(desc_name);
+
+        let mut data_bytes = vec![0u8; data.len()];
+        let put = |bytes: &mut Vec<u8>, at: usize, value: u64| {
+            bytes[at..at + 8].copy_from_slice(&value.to_le_bytes());
+        };
+        let aggregate_typeinfo = (data.start + 0x100) as u64;
+        let desc_typeinfo = (data.start + 0x140) as u64;
+        put(&mut data_bytes, 0x108, aggregate_name_address as u64);
+        put(&mut data_bytes, 0x148, desc_name_address as u64);
+        let aggregate_vtable = data.start + 0x1010;
+        let desc_vtable = data.start + 0x1110;
+        put(&mut data_bytes, 0x1000, 0);
+        put(&mut data_bytes, 0x1008, aggregate_typeinfo);
+        put(&mut data_bytes, 0x1010, 0xdead);
+        put(&mut data_bytes, 0x1100, 0);
+        put(&mut data_bytes, 0x1108, desc_typeinfo);
+        put(&mut data_bytes, 0x1110, 0xbeef);
+
+        let buffers = vec![(ro, ro_bytes), (data, data_bytes)];
+        assert_eq!(
+            super::find_type_vtable(&buffers, "CAggregateSceneObject"),
+            Some(aggregate_vtable)
+        );
+        assert_eq!(
+            super::find_type_vtable(&buffers, "CAggregateSceneObjectDesc"),
+            Some(desc_vtable)
+        );
     }
 
     #[test]

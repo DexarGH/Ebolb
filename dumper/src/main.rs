@@ -201,6 +201,8 @@ struct Dump {
     modules: Vec<ModuleDump>,
     /// Field tables of the punch-related schema classes, read from the target.
     schema_punch: Vec<(String, Vec<(String, i32)>)>,
+    /// Field tables of every lighting/scene class, read from the target.
+    schema_lighting: Vec<(String, Vec<(String, i32)>)>,
 }
 
 /// One attach/scan attempt. `Ok(None)` means the process exists but the client
@@ -284,11 +286,18 @@ fn try_dump(pid: u32) -> Result<Option<Dump>, String> {
         }
         None => Vec::new(),
     };
+    let schema_lighting = match schema_system {
+        Some(address) => {
+            ebolb::cs2::schema::lighting_classes_remote(std::sync::Arc::clone(&process), address)
+        }
+        None => Vec::new(),
+    };
 
     Ok(Some(Dump {
         pid,
         modules,
         schema_punch,
+        schema_lighting,
     }))
 }
 
@@ -312,6 +321,7 @@ fn module_kind_prefix(id: ModuleId) -> Option<&'static str> {
         ModuleId::Scenesystem => Some("imgui"),
         ModuleId::Panorama => Some("panorama"),
         ModuleId::SchemaSystem => Some("schema"),
+        ModuleId::Particles => Some("particles"),
     }
 }
 
@@ -408,6 +418,20 @@ fn write_dump(path: &Path, dump: &Dump) -> std::io::Result<(usize, usize)> {
             written += 1;
         }
 
+        let _ = writeln!(output);
+    }
+
+    if !dump.schema_lighting.is_empty() {
+        let _ = writeln!(output, "# Schema lighting/scene classes (live schema walk)");
+        for (class, fields) in &dump.schema_lighting {
+            let rendered = fields
+                .iter()
+                .map(|(field, offset)| format!("{field}@{offset:#x}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let _ = writeln!(output, "# {class}: {rendered}");
+            eprintln!("schema {class}: {rendered}");
+        }
         let _ = writeln!(output);
     }
 

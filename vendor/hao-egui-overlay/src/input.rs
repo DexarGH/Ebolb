@@ -813,10 +813,7 @@ mod tests {
                 libc::dlclose(lib);
                 return;
             };
-            assert!(
-                sdl.watch.is_some(),
-                "SDL3 must expose SDL_RemoveEventWatch"
-            );
+            assert!(sdl.watch.is_some(), "SDL3 must expose SDL_RemoveEventWatch");
 
             let mut event = Sdl3MouseWheelEvent {
                 event_type: SDL_EVENT_MOUSE_WHEEL,

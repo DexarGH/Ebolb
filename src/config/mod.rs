@@ -165,52 +165,31 @@ impl Default for ChamsSettings {
     }
 }
 
-/// World lighting settings. Night mode drives both exposure sources the game
-/// uses: the active post-processing volume (map exposure clamp) and the
-/// tonemap controller entity (final auto-exposure range).
+/// Night mode: three colours and the sky source. Everything else (exposure,
+/// bloom, fog geometry, sun handling) is fixed so the feature stays simple.
 #[derive(Clone, Debug, PartialEq)]
 pub struct NightModeSettings {
     pub enabled: bool,
-    /// Night level (`0.01..=1.0`). It only trims exposure (45%..85%):
-    /// the darkness itself comes from the world light scale, the probe
-    /// volumes and the sky/fog, so a low value does not turn the screen into
-    /// a grey filter.
-    pub brightness: f32,
-    /// Extra exposure compensation in EV (`-2.0..=2.0`).
-    pub compensation: f32,
-    /// Write `C_PostProcessingVolume::m_flMinExposure/MaxExposure`.
-    /// This is the only lever that darkens the baked lightmaps at render time
-    /// on every map, so it is on by default.
-    pub post_processing: bool,
-    /// Write `C_TonemapController2::m_flAutoExposureMin/Max`.
-    pub tonemap_controller: bool,
-    /// Recolour the sky/global light/fog into a moonlit night.
-    pub sky: bool,
-    /// Dim the map's dynamic light entities.
-    pub lights: bool,
-    /// Scale the engine's baked world lighting (`r_directlighting` /
-    /// `r_indirectlighting`). This is the only lever that darkens the world
-    /// itself: the reference night map's darkness lives in its lightmaps.
-    pub world_light: bool,
+    /// Tint multiplied into the world geometry (walls, props, static meshes).
+    pub walls_color: [f32; 3],
+    /// Screen-filter colour. The darker the pick, the stronger the tint; a
+    /// bright pick (white) is a no-op.
+    pub light_color: [f32; 3],
+    /// Sky/fog tint.
+    pub skybox_color: [f32; 3],
+    /// Empty keeps the current map's sky material; otherwise a map id whose
+    /// `.vmat` sky material is loaded from the game VPKs.
+    pub skybox_map: String,
 }
 
 impl Default for NightModeSettings {
     fn default() -> Self {
         Self {
             enabled: false,
-            // Trim only. The sky/sun/fog entities do the actual night
-            // lighting, so the default no longer has to crush the image.
-            brightness: 0.45,
-            compensation: 0.0,
-            // The probe/fog/sky entities are baked into the map, so they alone
-            // cannot darken an arbitrary day map. Exposure keeps a range (see
-            // `night_exposure`), which darkens the world without the flat
-            // black-overlay look a pinned min==max produced.
-            post_processing: true,
-            tonemap_controller: true,
-            sky: true,
-            lights: true,
-            world_light: true,
+            walls_color: [0.55, 0.65, 0.9],
+            light_color: [0.12, 0.16, 0.26],
+            skybox_color: [0.1, 0.16, 0.32],
+            skybox_map: String::new(),
         }
     }
 }
@@ -219,15 +198,75 @@ impl NightModeSettings {
     fn parse(&mut self, name: &str, value: &str) -> bool {
         match name {
             "enabled" => self.enabled = parse_bool(value),
-            "brightness" => self.brightness = parse_f32(value, self.brightness).clamp(0.01, 1.0),
-            "compensation" => {
-                self.compensation = parse_f32(value, self.compensation).clamp(-2.0, 2.0)
+            "walls_color" => {
+                if let Some(color) = parse_color(value) {
+                    self.walls_color = color;
+                }
             }
-            "post_processing" => self.post_processing = parse_bool(value),
-            "tonemap_controller" => self.tonemap_controller = parse_bool(value),
-            "sky" => self.sky = parse_bool(value),
-            "lights" => self.lights = parse_bool(value),
-            "world_light" => self.world_light = parse_bool(value),
+            "walls_color_r" => {
+                self.walls_color[0] = parse_f32(value, self.walls_color[0]).clamp(0.0, 1.0)
+            }
+            "walls_color_g" => {
+                self.walls_color[1] = parse_f32(value, self.walls_color[1]).clamp(0.0, 1.0)
+            }
+            "walls_color_b" => {
+                self.walls_color[2] = parse_f32(value, self.walls_color[2]).clamp(0.0, 1.0)
+            }
+            "light_color" | "ambient_color" => {
+                if let Some(color) = parse_color(value) {
+                    self.light_color = color;
+                }
+            }
+            "light_color_r" | "ambient_color_r" => {
+                self.light_color[0] = parse_f32(value, self.light_color[0]).clamp(0.0, 1.0)
+            }
+            "light_color_g" | "ambient_color_g" => {
+                self.light_color[1] = parse_f32(value, self.light_color[1]).clamp(0.0, 1.0)
+            }
+            "light_color_b" | "ambient_color_b" => {
+                self.light_color[2] = parse_f32(value, self.light_color[2]).clamp(0.0, 1.0)
+            }
+            "skybox_color" => {
+                if let Some(color) = parse_color(value) {
+                    self.skybox_color = color;
+                }
+            }
+            "skybox_preset" => {
+                self.skybox_color = sky_preset_color(value).unwrap_or(self.skybox_color);
+            }
+            "skybox_map" => self.skybox_map = value.trim().to_owned(),
+            // Removed switches. Old configs still load; the new controls are
+            // always active while night mode is on.
+            "walls_enabled"
+            | "walls_brightness"
+            | "ambient_enabled"
+            | "ambient_intensity"
+            | "skybox_enabled"
+            | "skybox_3d_enabled"
+            | "exposure"
+            | "bloom_enabled"
+            | "bloom_intensity"
+            | "brightness"
+            | "compensation"
+            | "post_processing"
+            | "tonemap_controller"
+            | "depth_of_field_enabled"
+            | "lightning_enabled"
+            | "lightning_intensity"
+            | "colorize_impacts"
+            | "colorize_impacts_color"
+            | "colorize_explosion"
+            | "colorize_explosion_color"
+            | "colorize_fire"
+            | "colorize_fire_color"
+            | "colorize_smoke"
+            | "colorize_smoke_color"
+            | "sky"
+            | "lights"
+            | "world_light"
+            | "light_intensity" => {
+                let _ = value;
+            }
             _ => return false,
         }
         true
@@ -236,22 +275,158 @@ impl NightModeSettings {
     fn serialize_into(&self, output: &mut String) {
         use std::fmt::Write as _;
         let _ = writeln!(output, "night_mode.enabled = {}", self.enabled);
-        let _ = writeln!(output, "night_mode.brightness = {}", self.brightness);
-        let _ = writeln!(output, "night_mode.compensation = {}", self.compensation);
         let _ = writeln!(
             output,
-            "night_mode.post_processing = {}",
-            self.post_processing
+            "night_mode.walls_color = {}",
+            format_color(self.walls_color)
         );
         let _ = writeln!(
             output,
-            "night_mode.tonemap_controller = {}",
-            self.tonemap_controller
+            "night_mode.light_color = {}",
+            format_color(self.light_color)
         );
-        let _ = writeln!(output, "night_mode.sky = {}", self.sky);
-        let _ = writeln!(output, "night_mode.lights = {}", self.lights);
-        let _ = writeln!(output, "night_mode.world_light = {}", self.world_light);
+        let _ = writeln!(
+            output,
+            "night_mode.skybox_color = {}",
+            format_color(self.skybox_color)
+        );
+        if !self.skybox_map.is_empty() {
+            let _ = writeln!(output, "night_mode.skybox_map = {}", self.skybox_map);
+        }
     }
+}
+
+fn sky_preset_color(name: &str) -> Option<[f32; 3]> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "night" => Some([0.16, 0.25, 0.48]),
+        "deep_night" | "deep-night" | "deepnight" => Some([0.07, 0.11, 0.24]),
+        "dusk" => Some([0.48, 0.33, 0.36]),
+        "dawn" => Some([0.61, 0.47, 0.38]),
+        "default" | "day" => Some([1.0, 1.0, 1.0]),
+        _ => None,
+    }
+}
+
+/// Impact/effect recolouring. Kept separate from night mode because it is a
+/// different visual feature and stays active with night mode off.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ImpactChangerSettings {
+    pub enabled: bool,
+    pub shots: bool,
+    pub shots_color: [f32; 3],
+    pub explosion: bool,
+    pub explosion_color: [f32; 3],
+    pub fire: bool,
+    pub fire_color: [f32; 3],
+    pub smoke: bool,
+    pub smoke_color: [f32; 3],
+}
+
+impl Default for ImpactChangerSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            shots: false,
+            shots_color: [0.6, 0.2, 1.0],
+            explosion: false,
+            explosion_color: [0.2, 0.8, 1.0],
+            fire: false,
+            fire_color: [0.2, 1.0, 0.8],
+            smoke: false,
+            smoke_color: [0.6, 0.2, 1.0],
+        }
+    }
+}
+
+impl ImpactChangerSettings {
+    fn parse(&mut self, name: &str, value: &str) -> bool {
+        match name {
+            "enabled" => self.enabled = parse_bool(value),
+            "shots" | "impact" => self.shots = parse_bool(value),
+            "shots_color" | "impact_color" => {
+                if let Some(color) = parse_color(value) {
+                    self.shots_color = color;
+                }
+            }
+            "explosion" => self.explosion = parse_bool(value),
+            "explosion_color" => {
+                if let Some(color) = parse_color(value) {
+                    self.explosion_color = color;
+                }
+            }
+            "fire" => self.fire = parse_bool(value),
+            "fire_color" => {
+                if let Some(color) = parse_color(value) {
+                    self.fire_color = color;
+                }
+            }
+            "smoke" => self.smoke = parse_bool(value),
+            "smoke_color" => {
+                if let Some(color) = parse_color(value) {
+                    self.smoke_color = color;
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn serialize_into(&self, output: &mut String) {
+        use std::fmt::Write as _;
+        let _ = writeln!(output, "impact_changer.enabled = {}", self.enabled);
+        let _ = writeln!(output, "impact_changer.shots = {}", self.shots);
+        let _ = writeln!(
+            output,
+            "impact_changer.shots_color = {}",
+            format_color(self.shots_color)
+        );
+        let _ = writeln!(output, "impact_changer.explosion = {}", self.explosion);
+        let _ = writeln!(
+            output,
+            "impact_changer.explosion_color = {}",
+            format_color(self.explosion_color)
+        );
+        let _ = writeln!(output, "impact_changer.fire = {}", self.fire);
+        let _ = writeln!(
+            output,
+            "impact_changer.fire_color = {}",
+            format_color(self.fire_color)
+        );
+        let _ = writeln!(output, "impact_changer.smoke = {}", self.smoke);
+        let _ = writeln!(
+            output,
+            "impact_changer.smoke_color = {}",
+            format_color(self.smoke_color)
+        );
+    }
+}
+
+/// Parses a night-mode colour: either `#rrggbb`, `rrggbb`, or three
+/// comma/space separated floats in `0.0..=1.0`.
+fn parse_color(value: &str) -> Option<[f32; 3]> {
+    if let Some(hex) = parse_hex_color(value) {
+        return Some([
+            f32::from(hex[0]) / 255.0,
+            f32::from(hex[1]) / 255.0,
+            f32::from(hex[2]) / 255.0,
+        ]);
+    }
+    let parts: Vec<&str> = value
+        .split([',', ' ', '\t'])
+        .filter(|part| !part.is_empty())
+        .collect();
+    if parts.len() != 3 {
+        return None;
+    }
+    let mut color = [0.0f32; 3];
+    for (channel, part) in color.iter_mut().zip(parts) {
+        *channel = parse_f32(part, 0.0).clamp(0.0, 1.0);
+    }
+    Some(color)
+}
+
+fn format_color(color: [f32; 3]) -> String {
+    format!("{},{},{}", color[0], color[1], color[2])
 }
 
 /// World lighting dumper (`world_dump.*`).
@@ -1080,6 +1255,7 @@ pub struct Config {
     pub ui_scale: f32,
     pub chams: ChamsSettings,
     pub night_mode: NightModeSettings,
+    pub impact_changer: ImpactChangerSettings,
     pub world_dump: WorldDumpSettings,
     /// Combat: aimbot master switch.
     pub aimbot_enabled: bool,
@@ -1113,6 +1289,7 @@ impl Default for Config {
             ui_scale: 1.0,
             chams: ChamsSettings::default(),
             night_mode: NightModeSettings::default(),
+            impact_changer: ImpactChangerSettings::default(),
             world_dump: WorldDumpSettings::default(),
             aimbot_enabled: true,
             aimbot: AimSettings::default(),
@@ -1185,6 +1362,7 @@ impl Config {
             self.grenade_predict_enabled
         );
         self.night_mode.serialize_into(&mut output);
+        self.impact_changer.serialize_into(&mut output);
         self.world_dump.serialize_into(&mut output);
 
         let chams = &self.chams;
@@ -1238,6 +1416,12 @@ impl Config {
             }
             if let Some(name) = key.strip_prefix("night_mode.") {
                 if !config.night_mode.parse(name, value) {
+                    unknown.push(key.to_owned());
+                }
+                continue;
+            }
+            if let Some(name) = key.strip_prefix("impact_changer.") {
+                if !config.impact_changer.parse(name, value) {
                     unknown.push(key.to_owned());
                 }
                 continue;
@@ -1337,6 +1521,9 @@ impl Config {
         }
         if let Some(name) = key.strip_prefix("night_mode.") {
             return self.night_mode.parse(name, value);
+        }
+        if let Some(name) = key.strip_prefix("impact_changer.") {
+            return self.impact_changer.parse(name, value);
         }
 
         match key {
@@ -1766,13 +1953,21 @@ mod tests {
             },
             night_mode: NightModeSettings {
                 enabled: true,
-                brightness: 0.2,
-                compensation: 0.5,
-                post_processing: false,
-                tonemap_controller: true,
-                sky: false,
-                lights: true,
-                world_light: false,
+                walls_color: [0.1, 0.2, 0.3],
+                light_color: [0.4, 0.5, 0.6],
+                skybox_color: [0.7, 0.8, 0.9],
+                skybox_map: "de_ancient".to_owned(),
+            },
+            impact_changer: ImpactChangerSettings {
+                enabled: true,
+                shots: true,
+                shots_color: [0.1, 0.2, 0.3],
+                explosion: true,
+                explosion_color: [0.2, 0.3, 0.4],
+                fire: true,
+                fire_color: [0.3, 0.4, 0.5],
+                smoke: true,
+                smoke_color: [0.4, 0.5, 0.6],
             },
             world_dump: WorldDumpSettings {
                 enabled: false,
@@ -1844,16 +2039,36 @@ mod tests {
         assert!(config.killfeed_preserver_enabled);
         assert!(config.set_key("night_mode.enabled", "1"));
         assert!(config.night_mode.enabled);
-        assert!(config.set_key("night_mode.brightness", "0.25"));
-        assert_eq!(config.night_mode.brightness, 0.25);
-        assert!(config.set_key("night_mode.brightness", "5"));
-        assert_eq!(config.night_mode.brightness, 1.0);
-        assert!(config.set_key("night_mode.post_processing", "false"));
-        assert!(!config.night_mode.post_processing);
-        assert!(config.set_key("night_mode.sky", "false"));
-        assert!(!config.night_mode.sky);
-        assert!(config.set_key("night_mode.lights", "false"));
-        assert!(!config.night_mode.lights);
+        assert!(config.set_key("night_mode.walls_color", "#102030"));
+        assert_eq!(config.night_mode.walls_color[0], 16.0 / 255.0);
+        assert!(config.set_key("night_mode.light_color", "#405060"));
+        assert_eq!(
+            config.night_mode.light_color,
+            [64.0 / 255.0, 80.0 / 255.0, 96.0 / 255.0]
+        );
+        assert!(config.set_key("night_mode.skybox_color", "#708090"));
+        assert_eq!(config.night_mode.skybox_color[2], 144.0 / 255.0);
+        assert!(config.set_key("night_mode.skybox_map", "de_mirage"));
+        assert_eq!(config.night_mode.skybox_map, "de_mirage");
+        assert!(config.set_key("night_mode.skybox_preset", "dusk"));
+        assert!(config.set_key("night_mode.walls_enabled", "0"));
+        assert!(config.set_key("night_mode.bloom_enabled", "1"));
+        assert!(config.set_key("night_mode.colorize_smoke", "1"));
+        assert!(config.set_key("night_mode.lightning_intensity", "0.4"));
+        assert!(config.set_key("night_mode.ambient_color", "#112233"));
+        assert_eq!(config.night_mode.light_color[0], 17.0 / 255.0);
+        assert!(config.set_key("impact_changer.enabled", "1"));
+        assert!(config.impact_changer.enabled);
+        assert!(config.set_key("impact_changer.shots", "1"));
+        assert!(config.impact_changer.shots);
+        assert!(config.set_key("impact_changer.shots_color", "#010203"));
+        assert_eq!(
+            config.impact_changer.shots_color,
+            [1.0 / 255.0, 2.0 / 255.0, 3.0 / 255.0]
+        );
+        assert!(config.set_key("impact_changer.explosion", "1"));
+        assert!(config.set_key("impact_changer.fire_color", "#040506"));
+        assert!(config.set_key("impact_changer.smoke", "1"));
         assert!(config.set_key("misc.auto_bhop", "1"));
         assert!(config.auto_bhop_enabled);
         assert!(config.set_key("grenade_predict.enabled", "1"));

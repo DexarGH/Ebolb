@@ -36,6 +36,10 @@ use crate::core::platform::{self, Process};
 
 const CAMERA_CVAR: &str = "sv_grenade_trajectory_prac_pipreview";
 const FFA_CVAR: &str = "mp_teammates_are_enemies";
+/// Global bloom override read by the renderer. `-1` keeps the map's own
+/// post-processing strength; a positive value forces bloom and sets its scale.
+const BLOOM_CVAR: &str = "r_csgo_render_post_bloom_strength";
+const BLOOM_DEFAULT: f32 = -1.0;
 const HEAP_STEP: usize = 4 << 20;
 const MAX_STRINGS: usize = 32;
 const SCAN_ATTEMPTS: u32 = 3;
@@ -86,6 +90,7 @@ const NODE_LEN: usize = 0x60;
 struct Resolved {
     camera: Vec<usize>,
     ffa: Vec<usize>,
+    bloom: Vec<usize>,
 }
 
 #[derive(Clone, Copy)]
@@ -96,6 +101,10 @@ struct GameModeSites {
 
 static CAMERA_SITES: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 static FFA_SITES: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+static BLOOM_SITES: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+/// Bits of the bloom strength last written to the live cvar, so the render
+/// thread does not hit `/proc/self/mem` every frame.
+static BLOOM_APPLIED: Mutex<Option<u32>> = Mutex::new(None);
 static SCANNING: AtomicBool = AtomicBool::new(false);
 static SCAN_DONE: AtomicBool = AtomicBool::new(false);
 static LAST_FFA: AtomicU8 = AtomicU8::new(u8::MAX);
@@ -123,6 +132,55 @@ pub fn enable_grenade_camera() -> bool {
     }
     start_scan();
     false
+}
+
+/// Applies the night-mode bloom strength through the live renderer convar.
+///
+/// `None` restores the map default (`-1`). Returns false until the convar has
+/// been resolved; the first call starts the background scan.
+pub fn set_bloom_strength(strength: Option<f32>) -> bool {
+    let desired = strength
+        .map(|strength| strength.clamp(0.0, 4.0))
+        .unwrap_or(BLOOM_DEFAULT);
+    let bits = desired.to_bits();
+
+    let sites = BLOOM_SITES
+        .lock()
+        .map(|sites| sites.clone())
+        .unwrap_or_default();
+    if sites.is_empty() {
+        start_scan();
+        return false;
+    }
+    if BLOOM_APPLIED.lock().ok().and_then(|applied| *applied) == Some(bits) {
+        return true;
+    }
+
+    let mut applied = false;
+    let mut written = bits;
+    for site in sites {
+        let Some(process) = Process::current() else {
+            return false;
+        };
+        let Some(kind) = read_u32(&process, site + TYPE) else {
+            continue;
+        };
+        let bits = if kind & 0xffff == 7 {
+            desired.to_bits()
+        } else {
+            desired.round() as i32 as u32
+        };
+        if write_value(site + VALUE, bits) {
+            applied = true;
+            written = bits;
+        }
+    }
+    if applied {
+        if let Ok(mut stored) = BLOOM_APPLIED.lock() {
+            *stored = Some(written);
+        }
+    }
+    applied
 }
 
 /// Whether the server runs a free-for-all mode, i.e. teammates are enemies.
@@ -524,7 +582,7 @@ fn start_scan() {
     if SCAN_DONE.load(Ordering::Acquire) || SCANNING.swap(true, Ordering::AcqRel) {
         return;
     }
-    logging::info("convar scanner: resolving the grenade camera and FFA convars");
+    logging::info("convar scanner: resolving the grenade camera, FFA and bloom convars");
     let mut thread: libc::pthread_t = 0;
     let result = unsafe {
         libc::pthread_create(
@@ -556,6 +614,9 @@ extern "C" fn scan_thread(_: *mut libc::c_void) -> *mut libc::c_void {
         }
         if resolved.ffa.is_empty() {
             resolved.ffa = found.ffa;
+        }
+        if resolved.bloom.is_empty() {
+            resolved.bloom = found.bloom;
         }
 
         // Enable the camera as soon as it is found so FFA probes do not delay
@@ -591,6 +652,12 @@ extern "C" fn scan_thread(_: *mut libc::c_void) -> *mut libc::c_void {
         *stored = resolved.ffa;
         logging::info("FFA: mp_teammates_are_enemies resolved");
     }
+    if resolved.bloom.is_empty() {
+        logging::warn("night mode: r_csgo_render_post_bloom_strength not found");
+    } else if let Ok(mut stored) = BLOOM_SITES.lock() {
+        *stored = resolved.bloom;
+        logging::info("night mode: r_csgo_render_post_bloom_strength resolved");
+    }
     std::ptr::null_mut()
 }
 
@@ -604,8 +671,9 @@ fn resolve_heap() -> Resolved {
     let mut resolved = Resolved {
         camera: resolve_cvar_interface(&process, CAMERA_CVAR, true),
         ffa: resolve_cvar_interface(&process, FFA_CVAR, false),
+        bloom: resolve_cvar_interface(&process, BLOOM_CVAR, false),
     };
-    if !resolved.camera.is_empty() && !resolved.ffa.is_empty() {
+    if !resolved.camera.is_empty() && !resolved.ffa.is_empty() && !resolved.bloom.is_empty() {
         return resolved;
     }
 
@@ -639,6 +707,10 @@ fn resolve_heap() -> Resolved {
     }
     if resolved.ffa.is_empty() {
         resolved.ffa = resolve_heap_name(&process, &read_ranges, &write_ranges, FFA_CVAR, false);
+    }
+    if resolved.bloom.is_empty() {
+        resolved.bloom =
+            resolve_heap_name(&process, &read_ranges, &write_ranges, BLOOM_CVAR, false);
     }
     resolved
 }
@@ -869,7 +941,13 @@ fn cvar_sites(process: &Process, icvar: usize, target: &str, strict: bool) -> Op
         }
     }
     if !target.is_empty() {
-        let bit = if target == CAMERA_CVAR { 0x01 } else { 0x02 };
+        let bit = if target == CAMERA_CVAR {
+            0x01
+        } else if target == FFA_CVAR {
+            0x02
+        } else {
+            0x20
+        };
         report_once(bit, || {
             format!(
                 "convar scanner: walked {walked} convars, found {} matching sites for {target}",
@@ -882,13 +960,21 @@ fn cvar_sites(process: &Process, icvar: usize, target: &str, strict: bool) -> Op
 
 /// Validation used for read-only convars whose help/type/flags layout differs
 /// between builds: the registered name pointer must match and the value must
-/// still be a boolean. Requiring the boolean value keeps the relaxed path from
-/// accepting unrelated memory that merely contains the name pointer.
+/// still be a boolean. Float convars (such as the bloom strength override,
+/// default `-1`) are accepted when the type says float and the value is finite.
+/// Requiring a plausible value keeps the relaxed path from accepting unrelated
+/// memory that merely contains the name pointer.
 fn validate_readonly(process: &Process, site: usize, string: usize) -> Option<usize> {
     if read_u64(process, site + NAME)? != string as u64 {
         return None;
     }
-    let value = read_u64(process, site + VALUE)? as u32 as i32;
+    let kind = read_u32(process, site + TYPE)?;
+    let raw = read_u64(process, site + VALUE)?;
+    if kind & 0xffff == 7 {
+        let value = f32::from_bits(raw as u32);
+        return value.is_finite().then_some(site);
+    }
+    let value = raw as u32 as i32;
     (value == 0 || value == 1).then_some(site)
 }
 
@@ -1087,6 +1173,19 @@ mod tests {
         assert_eq!(validate(&process, site, name.as_ptr() as usize), Some(site));
         assert!(set_enabled(site));
         assert_eq!(unsafe { platform::read::<i32>(site + VALUE) }, Some(1));
+    }
+
+    #[test]
+    fn validates_a_float_readonly_node() {
+        let name = b"r_csgo_render_post_bloom_strength\0";
+        let help = b"Overrides the post-processing bloom strength\0";
+        let node = node(name.as_ptr(), help.as_ptr(), 7, (-1.0f32).to_bits() as u64);
+        let site = node.0.as_ptr() as usize;
+        let process = Process::current().unwrap();
+        assert_eq!(
+            validate_readonly(&process, site, name.as_ptr() as usize),
+            Some(site)
+        );
     }
 
     #[test]

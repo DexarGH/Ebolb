@@ -15,7 +15,7 @@ pub use combat::aimbot_math::{
 };
 pub use esp::{hsb_to_rgb, Chams, ChamsColor, ChamsPass, ChamsTarget, Esp};
 pub use hud::{BombPlantAlert, BombTimer, FovCircle, GameInfo, KillfeedPreserver, SpectatorList};
-pub use misc::GrenadePredict;
+pub use misc::{GrenadePredict, ImpactChanger};
 pub use world::NightMode;
 
 use crate::config::Config;
@@ -43,18 +43,23 @@ pub struct PlantAlertView {
     pub can_finish_arming_before_round_end: Option<bool>,
 }
 
-/// Desired world exposure for one frame. The runtime writes it to the live
-/// post-processing volume and tonemap controller.
+/// Night-mode colours. The runtime applies them to the scene light data, the
+/// world meshes and the sky/fog entities.
 #[derive(Clone, Debug, PartialEq)]
 pub struct NightModeView {
-    pub brightness: f32,
-    pub compensation: f32,
-    pub post_processing: bool,
-    pub tonemap_controller: bool,
-    pub sky: bool,
-    pub lights: bool,
-    /// Scale the engine's baked world lighting.
-    pub world_light: bool,
+    pub walls_color: [f32; 3],
+    pub light_color: [f32; 3],
+    pub skybox_color: [f32; 3],
+    pub skybox_map: String,
+}
+
+/// Particle/smoke colours for the Impact changer module.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ImpactChangerView {
+    pub shots: Option<[f32; 3]>,
+    pub explosion: Option<[f32; 3]>,
+    pub fire: Option<[f32; 3]>,
+    pub smoke: Option<[f32; 3]>,
 }
 
 /// One player observing the local player.
@@ -120,6 +125,7 @@ pub struct Frame {
     pub killfeed_preserver: Option<KillfeedPreserverView>,
     pub chams: Vec<ChamsTarget>,
     pub night_mode: Option<NightModeView>,
+    pub impact_changer: Option<ImpactChangerView>,
     pub fov_circle: Option<FovCircleView>,
     pub grenade_predictions: Vec<GrenadePredictionView>,
     pub game_info: Option<GameInfoView>,
@@ -173,6 +179,7 @@ impl Frame {
         self.killfeed_preserver = None;
         self.chams.clear();
         self.night_mode = None;
+        self.impact_changer = None;
         self.fov_circle = None;
         self.grenade_predictions.clear();
         self.game_info = None;
@@ -195,6 +202,7 @@ pub fn default_features() -> Vec<Box<dyn Feature>> {
         Box::new(Esp::default()),
         Box::new(Chams::default()),
         Box::new(NightMode::default()),
+        Box::new(ImpactChanger::default()),
         Box::new(FovCircle::default()),
         Box::new(GrenadePredict::default()),
         Box::new(GameInfo::default()),
@@ -407,15 +415,35 @@ mod tests {
 
         let mut config = Config::default();
         config.night_mode.enabled = true;
-        config.night_mode.brightness = 0.2;
+        config.night_mode.walls_color = [0.1, 0.2, 0.3];
+        config.night_mode.light_color = [0.4, 0.5, 0.6];
+        config.night_mode.skybox_color = [0.7, 0.8, 0.9];
+        config.night_mode.skybox_map = "de_mirage".to_owned();
         NightMode::default().update(&config, &world(), &mut frame);
         let view = frame.night_mode.as_ref().unwrap();
-        assert_eq!(view.brightness, 0.2);
-        assert!(view.post_processing);
-        assert!(view.tonemap_controller);
-        assert!(view.sky);
-        assert!(view.lights);
-        assert!(view.world_light);
+        assert_eq!(view.walls_color, [0.1, 0.2, 0.3]);
+        assert_eq!(view.light_color, [0.4, 0.5, 0.6]);
+        assert_eq!(view.skybox_color, [0.7, 0.8, 0.9]);
+        assert_eq!(view.skybox_map, "de_mirage");
+    }
+
+    #[test]
+    fn impact_changer_publishes_selected_colours() {
+        let mut frame = Frame::default();
+        ImpactChanger::default().update(&Config::default(), &world(), &mut frame);
+        assert!(frame.impact_changer.is_none());
+
+        let mut config = Config::default();
+        config.impact_changer.enabled = true;
+        config.impact_changer.shots = true;
+        config.impact_changer.shots_color = [1.0, 0.0, 0.0];
+        config.impact_changer.fire = true;
+        config.impact_changer.fire_color = [0.0, 1.0, 0.0];
+        ImpactChanger::default().update(&config, &world(), &mut frame);
+        let view = frame.impact_changer.as_ref().unwrap();
+        assert_eq!(view.shots, Some([1.0, 0.0, 0.0]));
+        assert_eq!(view.fire, Some([0.0, 1.0, 0.0]));
+        assert!(view.explosion.is_none());
     }
 
     #[test]
