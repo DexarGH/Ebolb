@@ -347,6 +347,8 @@ pub struct Snapshot {
     pub local_eye_position: Option<Vec3>,
     pub local_view_angles: Option<Vec2>,
     pub local_velocity: Option<Vec3>,
+    /// `C_BaseEntity::m_fFlags` of the local pawn (`FL_ONGROUND` is bit 0).
+    pub local_flags: Option<u32>,
     pub local_weapon_id: Option<u16>,
     /// Live grenade projectiles; empty unless the prediction feature is on.
     pub grenades: Vec<GrenadeProjectile>,
@@ -3508,6 +3510,12 @@ impl<'offsets> Game<'offsets> {
             .filter(|angles| angles.x.is_finite() && angles.y.is_finite());
         let local_velocity =
             local_pawn.and_then(|pawn| self.read_field::<Vec3>(pawn, aim?.velocity));
+        let local_flags = local_pawn.and_then(|pawn| {
+            let offset = aim?.flags;
+            (offset > 0)
+                .then(|| self.read_field::<u32>(pawn, offset))
+                .flatten()
+        });
         let local_weapon_id = players
             .iter()
             .find(|player| player.is_local)
@@ -3562,6 +3570,7 @@ impl<'offsets> Game<'offsets> {
             local_eye_position,
             local_view_angles,
             local_velocity,
+            local_flags,
             local_weapon_id,
             grenades,
             collision: self.collision_bvh.clone(),

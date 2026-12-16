@@ -78,6 +78,9 @@ fn ru(text: &str) -> Option<&'static str> {
         "Aimbot FOV circle" => "Круг FOV аимбота",
         "Debug" => "Отладка",
         "On-screen debug info" => "Отладочная информация на экране",
+        "Auto Bhop" => "Авто бхоп",
+        "Hold Space to spam bunny hops" => "Удерживайте пробел для прыжков",
+        "Auto Strafe" => "Авто стрейф",
         "Grenade Predict" => "Предсказание гранат",
         "Grenade trajectory, landing icon and fuse timer" => {
             "Траектория гранаты, иконка места падения и таймер взрыва"

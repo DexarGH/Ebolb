@@ -12,7 +12,7 @@ use crate::cs2::schema::AimOffsets;
 use crate::game::{Game, Vec2};
 
 /// `CUserCmd::csgoUserCmd.m_baseCmd` (`CBaseUserCmdPB*`).
-const CMD_BASE_CMD: usize = 0x40;
+pub(crate) const CMD_BASE_CMD: usize = 0x40;
 /// `CBaseUserCmdPB::m_pViewAngles` (`CMsgQAngle*`).
 const BASE_CMD_VIEW_ANGLES: usize = 0x40;
 /// `CMsgQAngle::m_angValue` (a `QAngle`).
@@ -214,7 +214,7 @@ unsafe fn write_input_angle(angles: Vec2) {
 /// The engine adds the player's mouse delta while building the command, so this
 /// is the only place that reliably contains this tick's look movement. Falls
 /// back to the live input angle when the command cannot be read.
-unsafe fn read_command_view() -> Option<Vec2> {
+pub(crate) unsafe fn read_command_view() -> Option<Vec2> {
     let command = super::create_move::current_command();
     if command != 0 {
         let ranges = platform::readable_ranges();

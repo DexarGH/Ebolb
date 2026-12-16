@@ -64,6 +64,8 @@ pub struct AimOffsets {
     pub game_scene_node: i32,
     /// `C_BaseEntity::m_vecVelocity`.
     pub velocity: i32,
+    /// `C_BaseEntity::m_fFlags` (`FL_ONGROUND` is bit 0), used by auto strafe.
+    pub flags: i32,
     /// `CSkeletonInstance::m_modelState`.
     pub model_state: i32,
     /// `CBodyComponentSkeletonInstance::m_skeletonInstance`.
@@ -125,6 +127,7 @@ impl AimOffsets {
             flash_duration: 0x1498,
             game_scene_node: 0x4a0,
             velocity: 0x5a0,
+            flags: 0,
             model_state: 0x140,
             skeleton_instance: 0x80,
             aim_punch_services: 0x1520,
@@ -173,6 +176,7 @@ impl AimOffsets {
         merge(&mut self.flash_duration, fallback.flash_duration);
         merge(&mut self.game_scene_node, fallback.game_scene_node);
         merge(&mut self.velocity, fallback.velocity);
+        merge(&mut self.flags, fallback.flags);
         merge(&mut self.model_state, fallback.model_state);
         merge(&mut self.skeleton_instance, fallback.skeleton_instance);
         merge(&mut self.aim_punch_services, fallback.aim_punch_services);
@@ -234,6 +238,7 @@ impl AimOffsets {
             flash_duration: field("C_CSPlayerPawnBase", "m_flFlashDuration"),
             game_scene_node: field("C_BaseEntity", "m_pGameSceneNode"),
             velocity: field("C_BaseEntity", "m_vecVelocity"),
+            flags: field("C_BaseEntity", "m_fFlags"),
             model_state: field("CSkeletonInstance", "m_modelState"),
             skeleton_instance: field("CBodyComponentSkeletonInstance", "m_skeletonInstance"),
             aim_punch_services: field("C_CSPlayerPawn", "m_pAimPunchServices"),

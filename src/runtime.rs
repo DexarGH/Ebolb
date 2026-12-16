@@ -476,10 +476,16 @@ impl Shared {
             // Polling tick must not clear the fire flag between game ticks.
         }
 
-        // The feature only publishes the flag; the CreateMove hook injects the
-        // alternating `IN_JUMP` taps itself.
+        // The feature only publishes the flags; the CreateMove hook injects the
+        // alternating `IN_JUMP` taps and the strafe movement itself.
         let bhop_start = Instant::now();
-        crate::features::misc::auto_bhop::tick(settings.auto_bhop_enabled, ui_open);
+        crate::features::misc::auto_bhop::tick(
+            settings.auto_bhop_enabled,
+            settings.auto_strafe_enabled,
+            ui_open,
+            snapshot.local_flags,
+            snapshot.local_velocity,
+        );
         profile::record("misc.auto_bhop", "tick", bhop_start.elapsed());
 
         let collect = |pass: crate::features::ChamsPass| {
@@ -681,7 +687,11 @@ impl Shared {
             enabled.push("effects");
         }
         if settings.auto_bhop_enabled {
-            enabled.push("bhop");
+            enabled.push(if settings.auto_strafe_enabled {
+                "bhop+strafe"
+            } else {
+                "bhop"
+            });
         }
         if settings.grenade_predict_enabled {
             enabled.push("nades");
@@ -808,6 +818,7 @@ impl Shared {
 
         control_create_move::set_fire(false);
         control_create_move::set_jump(false);
+        control_create_move::set_strafe(false, 0.0, 0.0);
         self.triggerbot.reset();
 
         crate::game::chams_hook::update_targets(

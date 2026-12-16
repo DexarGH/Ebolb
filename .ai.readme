@@ -821,7 +821,13 @@ The same hook also carries the Misc → Auto Bhop module
 (`misc.auto_bhop`). It only activates while the physical space key is held
 (SDL scancode 44). While active the hook clears `IN_JUMP` from the command so
 the physical hold is swallowed, then ORs `IN_JUMP` in on alternating calls:
-the game only sees the cheat's own press/release taps.
+the game only sees the cheat's own press/release taps. Its `misc.auto_strafe`
+flag additionally writes `CBaseUserCmdPB::m_flForwardMove`/`m_flSideMove`
+(`+0x50`/`+0x54`) perpendicular to the horizontal velocity while airborne
+(`m_fFlags & FL_ONGROUND == 0`, resolved from the live schema) without touching
+view angles; the side is chosen to keep the wish direction closest to the view
+forward. The movement bits (`0x20`/`0x40`) are set in `CBasePB::m_nHasBits`
+(`+0x08`).
 
 `features/combat/rcs.rs` ports recoil control to angle space: it reads the change in
 `m_pAimPunchServices` and writes the scaled delta to the view angles. Only the
@@ -956,7 +962,7 @@ aimbot.flash_check (true), aimbot.fov (2.5), aimbot.smooth (5),
 aimbot.inertia (1), aimbot.pitch_scale (1), aimbot.yaw_scale (1),
 aimbot.prediction_time (0.05),
 aimbot.targeting_mode (fov|distance), aimbot.bones (head,neck,spine4..hip)
-misc.auto_bhop (false)
+misc.auto_bhop (false), misc.auto_strafe (false)
 night_mode.enabled (false),
 night_mode.walls_color (#8ca6e6), night_mode.light_color (#1f2942),
 night_mode.skybox_color (#1a2952), night_mode.skybox_map (empty = current map)

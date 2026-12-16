@@ -2160,7 +2160,11 @@ fn build(config: &Config) -> Vec<Tab> {
                     "Hold Space to spam bunny hops",
                     "misc.auto_bhop",
                     config.auto_bhop_enabled,
-                    Vec::new(),
+                    vec![flag(
+                        "Auto Strafe",
+                        "misc.auto_strafe",
+                        config.auto_strafe_enabled,
+                    )],
                 ),
                 module(
                     "Grenade Predict",

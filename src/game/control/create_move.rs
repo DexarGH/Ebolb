@@ -5,7 +5,7 @@
 //! module is the only place that patches the vtable or writes `CUserCmd`.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use crate::core::build::CLIENT_MODULE;
 use crate::core::pattern::{self, Resolved};
@@ -17,10 +17,24 @@ use crate::cs2::patterns;
 const BUTTONS: usize = 0x60;
 /// `CUserCmd::m_nButtonsChanged`.
 const BUTTONS_CHANGED: usize = 0x68;
+/// `CBaseUserCmdPB::m_flForwardMove`.
+const BASE_CMD_FORWARD_MOVE: usize = 0x50;
+/// `CBaseUserCmdPB::m_flSideMove`.
+const BASE_CMD_SIDE_MOVE: usize = 0x54;
+/// `CBasePB::m_nHasBits`.
+const BASE_CMD_HAS_BITS: usize = 0x08;
+/// `EBaseCmdBits::BASE_BITS_FORWARDMOVE`.
+const BASE_BITS_FORWARDMOVE: u32 = 0x20;
+/// `EBaseCmdBits::BASE_BITS_LEFTMOVE`.
+const BASE_BITS_LEFTMOVE: u32 = 0x40;
 /// `IN_ATTACK`.
 const IN_ATTACK: u64 = 1;
 /// `IN_JUMP`.
 const IN_JUMP: u64 = 1 << 1;
+/// Command movement field clamp (`cl_forwardspeed`/`cl_sidespeed` max).
+const STRAFE_SPEED: f32 = 450.0;
+/// Below this horizontal speed the strafe direction is meaningless.
+const MIN_STRAFE_SPEED: f32 = 10.0;
 /// Fallback vtable slot for `CCSGOInput::CreateMove` on the current build.
 const CREATE_MOVE_INDEX: usize = 6;
 
@@ -38,6 +52,9 @@ static JUMP: AtomicBool = AtomicBool::new(false);
 /// Alternates between press and release so the jump is re-triggered every
 /// other command instead of being held down.
 static JUMP_PRESS: AtomicBool = AtomicBool::new(false);
+static STRAFE_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Horizontal velocity packed as two `f32` bit patterns (x low, y high).
+static STRAFE_VELOCITY: AtomicU64 = AtomicU64::new(0);
 static INSTALLED: AtomicBool = AtomicBool::new(false);
 
 /// Publishes whether the next `CreateMove` should hold `IN_ATTACK`.
@@ -50,6 +67,23 @@ pub fn set_jump(jump: bool) {
     JUMP.store(jump, Ordering::SeqCst);
     if !jump {
         JUMP_PRESS.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Publishes whether the next `CreateMove` should apply air strafing, together
+/// with the current horizontal velocity it should strafe perpendicular to.
+pub fn set_strafe(active: bool, velocity_x: f32, velocity_y: f32) {
+    if active
+        && velocity_x.is_finite()
+        && velocity_y.is_finite()
+        && velocity_x * velocity_x + velocity_y * velocity_y
+            >= MIN_STRAFE_SPEED * MIN_STRAFE_SPEED
+    {
+        let packed = (velocity_x.to_bits() as u64) | ((velocity_y.to_bits() as u64) << 32);
+        STRAFE_VELOCITY.store(packed, Ordering::Release);
+        STRAFE_ACTIVE.store(true, Ordering::Release);
+    } else {
+        STRAFE_ACTIVE.store(false, Ordering::Release);
     }
 }
 
@@ -135,6 +169,7 @@ pub fn uninstall() {
     FIRE.store(false, Ordering::SeqCst);
     JUMP.store(false, Ordering::SeqCst);
     JUMP_PRESS.store(false, Ordering::SeqCst);
+    STRAFE_ACTIVE.store(false, Ordering::SeqCst);
     let entry = ENTRY.swap(0, Ordering::SeqCst);
     let original = ORIGINAL.load(Ordering::SeqCst);
     if entry == 0 || original == 0 {
@@ -198,6 +233,9 @@ unsafe extern "C" fn create_move_hook(this: *mut c_void, slot: i32, active: bool
     if press != 0 || release != 0 {
         set_buttons(press, release);
     }
+    if STRAFE_ACTIVE.load(Ordering::Acquire) {
+        apply_strafe();
+    }
     super::angles::commit_input_angle();
     super::angles::apply_command_angles();
     result
@@ -226,6 +264,97 @@ pub(crate) unsafe fn current_command() -> usize {
     get_cmd(controller, sequence)
 }
 
+/// Computes the movement fields that point perpendicular to the horizontal
+/// velocity, expressed in the view frame. Returns `None` when the speed is too
+/// low to define a direction.
+///
+/// Choosing the side whose direction is closest to the view forward makes the
+/// trajectory track the crosshair: with a velocity left of the view it picks
+/// the right-hand strafe and vice versa, alternating around the view heading.
+fn strafe_move(velocity_x: f32, velocity_y: f32, view_yaw_deg: f32) -> Option<(f32, f32)> {
+    let speed = (velocity_x * velocity_x + velocity_y * velocity_y).sqrt();
+    if !speed.is_finite() || speed < MIN_STRAFE_SPEED || !view_yaw_deg.is_finite() {
+        return None;
+    }
+    let yaw = view_yaw_deg.to_radians();
+    let (sin_yaw, cos_yaw) = yaw.sin_cos();
+    // Source view basis on the XY plane: forward = (cos, sin), left = (-sin, cos).
+    // `flSideMove` is positive to the left (matching `IN_MOVELEFT`).
+    let forward_x = cos_yaw;
+    let forward_y = sin_yaw;
+    let view_left_x = -sin_yaw;
+    let view_left_y = cos_yaw;
+
+    let left_x = -velocity_y / speed;
+    let left_y = velocity_x / speed;
+    let right_strafe_x = velocity_y / speed;
+    let right_strafe_y = -velocity_x / speed;
+    let dot_left = left_x * forward_x + left_y * forward_y;
+    let dot_right = right_strafe_x * forward_x + right_strafe_y * forward_y;
+    let (wish_x, wish_y) = if dot_left > dot_right {
+        (left_x, left_y)
+    } else {
+        (right_strafe_x, right_strafe_y)
+    };
+
+    let forward = wish_x * forward_x + wish_y * forward_y;
+    let side = wish_x * view_left_x + wish_y * view_left_y;
+    Some((forward * STRAFE_SPEED, side * STRAFE_SPEED))
+}
+
+/// Writes the strafe wish direction into `CBaseUserCmdPB`.
+unsafe fn apply_strafe() {
+    let command = current_command();
+    if command == 0 {
+        return;
+    }
+    let Some(view) = super::angles::read_command_view() else {
+        return;
+    };
+    let packed = STRAFE_VELOCITY.load(Ordering::Acquire);
+    let velocity_x = f32::from_bits(packed as u32);
+    let velocity_y = f32::from_bits((packed >> 32) as u32);
+    let Some((forward, side)) = strafe_move(velocity_x, velocity_y, view.y) else {
+        return;
+    };
+
+    let ranges = platform::readable_ranges();
+    let Some(base_address) = command.checked_add(super::angles::CMD_BASE_CMD) else {
+        return;
+    };
+    if !platform::contains_readable(&ranges, base_address, std::mem::size_of::<usize>()) {
+        return;
+    }
+    let Some(base) = platform::read::<usize>(base_address) else {
+        return;
+    };
+    if base == 0 {
+        return;
+    }
+    let Some(forward_address) = base.checked_add(BASE_CMD_FORWARD_MOVE) else {
+        return;
+    };
+    let Some(side_address) = base.checked_add(BASE_CMD_SIDE_MOVE) else {
+        return;
+    };
+    if !platform::contains_readable(&ranges, forward_address, std::mem::size_of::<f32>())
+        || !platform::contains_readable(&ranges, side_address, std::mem::size_of::<f32>())
+    {
+        return;
+    }
+    let _ = platform::write::<f32>(forward_address, forward);
+    let _ = platform::write::<f32>(side_address, side);
+
+    if let Some(bits_address) = base.checked_add(BASE_CMD_HAS_BITS) {
+        if platform::contains_readable(&ranges, bits_address, std::mem::size_of::<u32>()) {
+            if let Some(mut has_bits) = platform::read::<u32>(bits_address) {
+                has_bits |= BASE_BITS_FORWARDMOVE | BASE_BITS_LEFTMOVE;
+                let _ = platform::write::<u32>(bits_address, has_bits);
+            }
+        }
+    }
+}
+
 /// Applies `(current & !release) | press` to the current command.
 unsafe fn set_buttons(press: u64, release: u64) {
     let command = current_command();
@@ -241,5 +370,35 @@ unsafe fn set_buttons(press: u64, release: u64) {
             let new_buttons = (current & !release) | press;
             let _ = platform::write::<u64>(address, new_buttons);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::strafe_move;
+    use super::STRAFE_SPEED;
+
+    #[test]
+    fn strafe_is_perpendicular_to_velocity_with_full_speed() {
+        let (forward, side) = strafe_move(250.0, 0.0, 0.0).expect("moving");
+        // yaw 0: forward = +x, left = +y -> world wish = (forward, side)
+        assert!(forward.abs() < 1e-3);
+        let length = (forward * forward + side * side).sqrt();
+        assert!((length - STRAFE_SPEED).abs() < 0.01);
+        assert!(side.abs() >= STRAFE_SPEED - 0.01);
+    }
+
+    #[test]
+    fn strafe_curves_velocity_toward_the_view() {
+        let (forward, side) = strafe_move(250.0, 250.0, 0.0).expect("moving");
+        assert!(forward > 0.0, "wish direction should have a forward component");
+        assert!(side < 0.0, "velocity left of view -> strafe right");
+    }
+
+    #[test]
+    fn strafe_skips_stationary_or_invalid_velocity() {
+        assert!(strafe_move(0.0, 0.0, 0.0).is_none());
+        assert!(strafe_move(5.0, 0.0, 0.0).is_none());
+        assert!(strafe_move(f32::NAN, 100.0, 0.0).is_none());
     }
 }

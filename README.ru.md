@@ -141,7 +141,7 @@ cargo build --release
   * Player ESP - рисует стрелку на экране
   * Chams - светяшки
 * Misc
-  * Auto Bhop - попрыгунчик
+  * Auto Bhop + Auto Strafe - попрыгунчик и стрейф в воздухе
   * Grenade Predict - траектория, иконка приземления и таймер; сохраняет PiP-превью на тренировке
 
 <br>

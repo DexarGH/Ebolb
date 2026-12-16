@@ -1264,6 +1264,8 @@ pub struct Config {
     pub rcs: RcsSettings,
     /// Spam the jump button to bunny hop.
     pub auto_bhop_enabled: bool,
+    /// Rotate the movement input while airborne to gain speed in bhop.
+    pub auto_strafe_enabled: bool,
     /// Draw the predicted grenade trajectory, landing icon and fuse timer.
     pub grenade_predict_enabled: bool,
 }
@@ -1296,6 +1298,7 @@ impl Default for Config {
             triggerbot: TriggerbotSettings::default(),
             rcs: RcsSettings::default(),
             auto_bhop_enabled: false,
+            auto_strafe_enabled: false,
             grenade_predict_enabled: false,
         }
     }
@@ -1356,6 +1359,7 @@ impl Config {
         self.triggerbot.serialize_into(&mut output);
         self.rcs.serialize_into(&mut output);
         let _ = writeln!(output, "misc.auto_bhop = {}", self.auto_bhop_enabled);
+        let _ = writeln!(output, "misc.auto_strafe = {}", self.auto_strafe_enabled);
         let _ = writeln!(
             output,
             "grenade_predict.enabled = {}",
@@ -1484,6 +1488,7 @@ impl Config {
                 }
                 "aimbot.enabled" => config.aimbot_enabled = parse_bool(value),
                 "misc.auto_bhop" => config.auto_bhop_enabled = parse_bool(value),
+                "misc.auto_strafe" => config.auto_strafe_enabled = parse_bool(value),
                 "grenade_predict.enabled" => config.grenade_predict_enabled = parse_bool(value),
                 _ => {
                     if let Some(name) = key.strip_prefix("aimbot.") {
@@ -1575,6 +1580,7 @@ impl Config {
             }
             "aimbot.enabled" => self.aimbot_enabled = parse_bool(value),
             "misc.auto_bhop" => self.auto_bhop_enabled = parse_bool(value),
+            "misc.auto_strafe" => self.auto_strafe_enabled = parse_bool(value),
             "grenade_predict.enabled" => self.grenade_predict_enabled = parse_bool(value),
             _ => {
                 if let Some(name) = key.strip_prefix("aimbot.") {
@@ -1991,6 +1997,7 @@ mod tests {
                 accel_yaw: 0.8,
             },
             auto_bhop_enabled: true,
+            auto_strafe_enabled: true,
             grenade_predict_enabled: true,
         };
 
@@ -2071,6 +2078,8 @@ mod tests {
         assert!(config.set_key("impact_changer.smoke", "1"));
         assert!(config.set_key("misc.auto_bhop", "1"));
         assert!(config.auto_bhop_enabled);
+        assert!(config.set_key("misc.auto_strafe", "1"));
+        assert!(config.auto_strafe_enabled);
         assert!(config.set_key("grenade_predict.enabled", "1"));
         assert!(config.grenade_predict_enabled);
         assert!(!config.set_key("does.not.exist", "1"));

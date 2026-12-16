@@ -139,7 +139,7 @@ cargo build --release
   * Player ESP - draws an arrow on the screen
   * Chams - shine
 * Misc
-  * Auto Bhop - bouncy boy
+  * Auto Bhop + Auto Strafe - bouncy boy, airborne strafing
   * Grenade Predict - trajectory, landing icon and fuse timer; keeps the practice PiP preview on
 
 <br>
