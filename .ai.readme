@@ -10,19 +10,22 @@ third-party or "foreign" work to preserve. When asked to commit, stage the
 whole working tree — do not split out or temporarily revert files to protect
 "someone else's" changes.
 
-## Verified state (2026-12-14)
+## Verified state (2026-12-16)
 
-- `cargo test --all-targets` → **178 unit tests + 3 diag tests pass**.
-- `cargo build --release` → `.so` + `ebolb-diag` built on Linux.
+- `cargo test --all-targets` -> **193 library tests + 5 `ebolb-diag`
+  tests pass**.
+- `cargo build --release` -> `libebolb.so` + `ebolb-diag` on Linux.
 - CLI smoke test: `EBOLB_DIAG=1 ebolb-diag --self --module libc.so.6`
-   prints 23 signatures, JSON parses, exit code 2 (patterns absent in libc).
-- The game's ImGui is dead code in this build: `ImGui::Render` was never called
-  (checked in-game). The menu and player ESP use egui; the HUD uses Panorama.
-- CI: `.github/workflows/rust.yml` (Linux test+build only).
+  prints **40 signatures**, JSON parses, exit code 2 (patterns absent in libc).
+- `ImGui::Render` has no in-tree caller outside the reference dump code; the
+  live "zero calls in 20 s" observation was made in-game and is not re-checked
+  by the test suite.
+- CI: `.github/workflows/rust.yml` runs `cargo test` and
+  `cargo build --release` on Linux.
 
 Linux-only crate: non-Linux targets fail with a `compile_error!` in `lib.rs`.
 Rerun `cargo test` after touching `pattern`, `cs2`, `config`, `game`,
-`features`, `core`, `game`, `ui` or `world`.
+`features`, `core`, `ui` or `world`.
 
 ## Module map
 
@@ -31,37 +34,45 @@ src/lib.rs          crate root; modules; #![allow(dead_code)] is intentional
 build.rs            parses dumper/offsets.txt ($EBOLB_OFFSETS) into
                     OUT_DIR/offsets.rs: DUMP_SOURCE + DUMPED table
 src/entry.rs        .init_array constructor. Gated with `not(test)`; skipped in
-                    ebolb-diag (exe name or EBOLB_DIAG env var).
+                    ebolb-diag / ebolb-dumper (exe name or EBOLB_DIAG env var).
 src/runtime.rs      startup thread + Shared state + on_game_frame() + fallback
 src/core/mod.rs     shared infrastructure
 src/core/build.rs   names/constants: EBOLB_DIR_NAME, CONFIG_FILE_NAME, TICK_HZ,
                     CLIENT_MODULE ("libclient.so"), VERSION
 src/core/logging.rs file logger, EBOLB_LOG level override
 src/core/paths.rs   ~/ebolb
-src/core/hooks.rs   VmtHook (copy table; hook/install/uninstall)
-src/core/render_hook.rs VMT hook on CViewRender::OnRenderStart (index 4)
+src/core/hooks.rs   VmtHook (copied table; used by generic hook helpers)
+src/core/profile.rs per-frame timing counters for the debug HUD
+src/core/render_hook.rs in-place patch of CViewRender::OnRenderStart (vtable
+                    entry 4); it does not swap or copy the vtable
 src/core/platform/  Module/Segment/Protection/Process; read/write/protect
 src/core/pattern/   Pattern, find/count, scan_segments, PatternSpec, Resolved
 src/cs2/mod.rs      constants, Offsets, SPECS, is_optional, Diagnostics
 src/cs2/catalog.rs  registry of every signature per module + fallback offsets
 src/cs2/patterns.rs Linux signatures
-src/cs2/schema.rs   runtime schema reader; resolves aimbot, night-mode and
-                    spectator offsets
+src/cs2/schema.rs   runtime schema reader; aimbot, night-mode, spectator and
+                    bomb offsets
 src/cs2/input.rs    RTTI lookup of the live CCSGOInput (m_angViewAngles)
+src/cs2/cvar.rs     FFA convar/readers (game_type/game_mode, teammates-enemies)
+src/cs2/imgui.rs    reference ImGui signatures/offsets; not rendered
 src/game/mod.rs     Game<'offsets>, entity list/handles, players, bomb, C4
-src/game/control/   view-angle I/O + the single CreateMove hook/buttons
-src/game/chams_hook.rs GeneratePrimitives + DrawArray vtable hooks + native chams materials
+src/game/control/   view-angle I/O + the single CreateMove hook/buttons/strafe
+src/game/chams_hook.rs DrawArray/GeneratePrimitives/aggregate light hooks +
+                    native chams materials + static world tint
 src/game/particle_hook.rs particle submit call patch + effect tinting
+src/game/light_hook.rs scene light-data queue (kept neutral by runtime)
 src/game/dump.rs    world/entity dump
+src/game/skybox.rs  map VPK `.vmat` sky-material lookup
 src/game/w2s.rs     clip_space + world_to_screen (pure math)
 src/features/mod.rs Frame + Feature trait + default_features()
 src/features/combat/ aimbot, aimbot math, RCS, triggerbot
 src/features/esp/   player ESP + chams decision/colour layer
-src/features/hud/   bomb timer, plant alert, game info, spectators, FOV circle
+src/features/hud/   bomb timer/defuse alert, plant alert, game info,
+                    spectators, FOV circle, killfeed preserver
 src/features/world/ night mode
-src/features/misc/  grenade prediction + auto bhop
+src/features/misc/  grenade prediction, auto bhop/strafe, impact changer
 src/ui/mod.rs       shared UI plumbing
-src/ui/egui/        egui menu/ESP + input ownership; filter.rs = night screen tint
+src/ui/egui/        egui menu/ESP + night screen filter; owns INSERT and menu
 src/ui/panorama/    Panorama HUD bridge + native panels/patterns
 src/ui/input/       SDL helpers and X11 menu grab
 src/world/          shared f64 geometry (Vec3/Aabb/Triangle), BVH, map, VPK
@@ -74,109 +85,129 @@ src/bin/ebolb-diag.rs read-only signature report for a PID
 
 ## Runtime data flow
 
-1. `entry::*` calls `runtime::start()` unless this is a diagnostics process.
-2. Startup thread waits for the client module (120 s).
-3. `Offsets::resolve(&client)` — retries every 5 s, reports all missing names
-   at once. Optional names (`view_render`, player-color pair) are stripped
-   from the missing list; their consumers fall back to polling / team hues.
-4. `log_diagnostics` rescans the module once, counts matches, warns about
-   duplicates, logs the full table at debug level.
+1. `entry::*` calls `runtime::start()` unless this is a diagnostics/dumper
+   process.
+2. The startup thread waits for the client module (120 s).
+3. `Offsets::resolve(&client)` uses the build-time dump when present, otherwise
+   scans; a failed scan retries every 5 s and reports all missing names at
+   once. Optional names (22 entries in `is_optional`, covering render hook,
+   player hue, scene-object diagnostics, bomb info, skybox rebuild and
+   `vphys_world`) are stripped from the missing list.
+4. `log_diagnostics` rescans the module once, warns about duplicate matches and
+   logs `signatures: X/Y resolved`; it does not dump the full table.
 5. `Shared { offsets, config, features, frame }` is stored in
    `static SHARED: Mutex<Option<Shared>>`.
-6. Every 2 s the runtime checks `view_render` → instance. When the instance is
-   new, `render_hook::install` hooks vtable entry 4 and sets `shared.hooked`.
-7. Hook mode: `on_render_start` → `runtime::on_game_frame()` (every rendered
-   frame) → `Shared::tick()` → original `OnRenderStart`.
-   Fallback mode: the startup thread calls `Shared::tick()` at 60 Hz itself.
-8. `Shared::tick`: config reload → `Game::snapshot()` → all features →
-   `ui::egui::publish_frame()` and `Panorama::update()` (game thread only).
+6. The startup loop checks `view_render` every 2 s. When the instance is new,
+   `render_hook::install` patches vtable entry 4 in place and sets
+   `shared.hooked`.
+7. Hook mode: the replacement calls the original `OnRenderStart` first, then
+   `on_game_frame()` -> `Shared::tick()`. The original-first order lets the
+   game refresh scene objects before chams/world tint are applied. Fallback
+   mode calls `Shared::tick()` at 60 Hz from the startup thread.
+8. `Shared::tick`: config reload -> `Game::snapshot()` -> all features ->
+   `Panorama::update()` (game thread only), then `ui::egui::publish_frame()`.
    Panorama runs JavaScript that writes the HUD panels; egui publishes the
-   menu and player ESP. ESP projection uses the live SDL window size
-   (`ui::input::sdl::screen_size()`), falling back to `esp.screen_width/height`.
-9. `Panorama::update()` runs on the game thread after the features tick and
-   handles only the Panorama HUD. It rewrites the JS/DOM layer at 30 Hz
-   (`HUD_UPDATE_INTERVAL`), not every rendered frame; rewriting at 300+ Hz
-   made Panorama relayout/repaint on the critical path. The egui overlay owns
-   INSERT, the settings menu and the player ESP, and is hidden
-   (`set_visible(false)`) whenever the menu is closed and neither ESP nor
-   grenade prediction is enabled, so an idle injection skips egui's UI pass.
-   The menu is shown/hidden in both hosts at once; each host reports
-   `vk_menu_open`/`vk_menu_failed` through panel attributes.
+   menu, player ESP and night screen filter. ESP projection uses the live SDL
+   window size (`ui::input::sdl::screen_size()`), falling back to
+   `esp.screen_width/height`.
+9. `Panorama::update()` rewrites the JS/DOM layer at 30 Hz
+   (`HUD_UPDATE_INTERVAL`), not every rendered frame; this avoids a Panorama
+   relayout on the critical path. The egui overlay owns INSERT and the settings
+   menu. It is hidden (`set_visible(false)`) when the menu is closed, ESP and
+   grenade prediction are off, and night mode is off; `needed()` also keeps it
+   alive while night mode is on and the game is in progress. The old Panorama
+   menu attributes (`vk_menu_open`/`vk_menu_failed`) no longer exist; the menu
+   is egui-only.
 
 `runtime::start()` is latched by `STARTED`; `stop()` cannot be followed by a
 restart in the same process and does not join the thread. Shutdown sets
 `SHARED = None`, so a late hook call is a no-op but still chains the original.
 
 The runtime also owns the process teardown with two watchdog threads. The
-`ebolb-exit` thread polls `/proc/self/task/<pid>` and hard-exits (`libc::_exit`)
-once the game's main thread is gone, and the main loop hard-exits after the
-client module has been missing for two consecutive checks. It also watches the
-SDL window: destroyed for 8 s means CS2 is closing. A separate
-`ebolb-sc-exit` thread watches the Vulkan swapchain using only atomics, sleep
-and `_exit`, so a blocked allocator/logger/`/proc` call in the other watchdog
-cannot keep the process alive: a swapchain destroyed and not recreated for 3 s
-means the game stopped presenting. Only a real `SDL_WINDOW_MINIMIZED` window
-gets a 120 s grace (closing may merely hide the window, which must not delay
-the exit). The swapchain signal matters because closing CS2 destroys the
-swapchain first and can then hang before the main thread or window go away.
-Window state is refreshed on the game thread because calling SDL from a
-watchdog during teardown can block on SDL's or the loader's lock.
-SIGTERM/SIGINT/SIGQUIT/SIGHUP hard-exit immediately. `_exit` is used instead of
-`std::process::exit` so no destructor/atexit path can block, and forced-exit
-logging uses a pre-opened fd with `write(2)` so it never touches the allocator
-or the logger mutex. Core dumps are disabled at startup (`RLIMIT_CORE=0` plus
-`PR_SET_DUMPABLE=0`): a crash during teardown otherwise makes the kernel pipe a
-multi-GB core dump to `core_pattern`, and if that helper does not drain the pipe
-the process wedges in `do_exit` forever.
+`ebolb-exit` thread polls `/proc/self/task/<pid>` and hard-exits once the game's
+main thread is gone, and the main loop hard-exits after the client module has
+been missing for two consecutive checks. It also watches the SDL window:
+destroyed for 8 s means CS2 is closing. A separate `ebolb-sc-exit` thread
+watches the Vulkan swapchain using only atomics, sleep and hard exit, so a
+blocked allocator/logger/`/proc` call in the other watchdog cannot keep the
+process alive: a swapchain destroyed and not recreated for 3 s means the game
+stopped presenting. Only a real `SDL_WINDOW_MINIMIZED` window gets a 120 s grace
+(closing may merely hide the window, which must not delay the exit). The
+swapchain signal matters because closing CS2 destroys the swapchain first and
+can then hang before the main thread or window go away. Window state is
+refreshed on the game thread because calling SDL from a watchdog during
+teardown can block on SDL's or the loader's lock.
+SIGTERM/SIGINT/SIGQUIT/SIGHUP hard-exit immediately. Forced exit sends
+`SIGKILL` and then calls `_exit(0)`; the signal is what actually terminates a
+wedged group. `_exit` is used instead of `std::process::exit` so no
+destructor/atexit path can block, and forced-exit logging uses a pre-opened fd
+with `write(2)` so it never touches the allocator or the logger mutex. Core
+dumps are disabled at startup (`RLIMIT_CORE=0` plus `PR_SET_DUMPABLE=0`), so a
+crash during teardown cannot wedge the kernel in `do_exit` producing a
+multi-GB core dump.
 
 ## Signatures
 
 `PatternSpec::op` semantics (upstream `CodePatternOperation`):
 
-- `Op::None` (default) → match address (`Resolved::Address`).
-- `Op::Read` → little-endian `i32` at `match + add` (`Resolved::Offset`).
-- `Op::Abs(n)` → `match + add + n + i32` (RIP-relative).
-- `Op::Get` → dereference pointer at `match + add`.
+- `Op::None` (default) -> match address (`Resolved::Address`).
+- `Op::Read` -> little-endian `i32` at `match + add` (`Resolved::Offset`).
+- `Op::ReadI8` -> one byte at `match + add` (`Resolved::Offset`).
+- `Op::Abs(n)` -> `match + add + n + i32` (RIP-relative).
+- `Op::Get` -> dereference pointer at `match + add`.
+- `Op::AbsGet(n)` -> RIP-relative displacement, then dereference.
 
 `Offsets::resolve` rejects resolved offsets `<= 0` or `>= 0x4000`.
 `entity_list` is an **int8** offset (`Resolver::offset_i8`, reads one byte).
-All others are int32. Optional signatures: `view_render` (game-thread hook),
-`player_controller_handle` and `player_color_index` (player hue in
-`player_or_team` mode); the runtime falls back to polling / team colors when
-they are absent.
+Several other client fields also use `ReadI8`: `round_start_time`,
+`round_restart_time`, `round_length`, `scene_object_updaters`,
+`scene_object_updater` and `scene_object_renderable_flags`. All remaining
+offset fields are int32.
+
+`is_optional` currently lists 22 names: `view_render`, `active_weapon`,
+`player_controller_handle`, `player_color_index`,
+`player_scene_object_updater_handle`, `render_component`,
+`scene_object_updaters`, `scene_object_updater`, `scene_object_attributes`,
+`scene_object_renderable_flags`, `scene_system`, `set_scene_object_attribute`,
+`night_skybox_update`, `game_rules`, `round_start_time`, `round_restart_time`,
+`round_length`, `round_win_status`, `player_resource`, `bombsite_a_center`,
+`bombsite_b_center` and `vphys_world`.
 
 `SPECS` is the client signature table used by `Offsets` and diagnostics.
-`cs2::catalog::entries()` is the registry both CLI tools iterate: it adds the
-scenesystem, panorama, schemasystem, particles, input and physics signatures (each with
-its `ModuleId`). Adding a signature means: pattern const, `SpecEntry`/catalog
-entry, `Offsets` field (if any), resolve call, optional `is_optional` entry and
-consumer.
+`cs2::catalog::entries()` is the registry both CLI tools iterate. It adds the
+scenesystem, panorama, schemasystem and particles entries; input/CreateMove
+signatures and `vphys_world` are catalog entries that live in `libclient.so`,
+so they use `ModuleId::Client`. There is no separate `ModuleId::Input` or
+`ModuleId::Physics`. Adding a signature means: pattern const,
+`SpecEntry`/catalog entry, `Offsets` field (if any), resolve call, optional
+`is_optional` entry and consumer.
 
 ## Offsets dump (build-time)
 
 `dumper/` is a **separate package** (not a workspace member) depending on the
 `ebolb` rlib. `ebolb-dumper` waits for a process whose `/proc/<pid>/comm` is
 `cs2`, attaches read-only, waits for `libclient.so`, then scans
-`cs2::catalog` for every loaded module (`libclient.so`, `libscenesystem.so`,
-`libpanorama.so`, `libschemasystem.so`) and writes `dumper/offsets.txt`.
-The catalog is the single registry of signatures: client `SPECS`, ImGui,
-chams `DrawArray`, input/`CreateMove`, `vphys_world`, Panorama and the schema
-system. `cs2::catalog::fallback_offsets()` is also written as comments so the
-hand-maintained schema fallbacks are visible in the dump.
+`cs2::catalog` for every loaded module. `ModuleId::ALL` contains
+`libclient.so`, `libscenesystem.so`, `libpanorama.so`, `libschemasystem.so` and
+`libparticles.so`; a module that is not loaded produces no entries. The current
+checked-in dump says `modules: 4` because particles was not loaded during that
+run.
 
-Dump format: non-comment lines are `<name> <kind> <value>`; client/module kinds
-are `address` (RVA from the module base, so ASLR-safe), `offset` (raw struct
-field), `imgui_address` (RVA from the `libscenesystem.so` base). Non-client
-modules use `panorama_address`/`panorama_offset` and
-`schema_address`/`schema_offset`, which `build.rs` deliberately ignores (the
-runtime resolves those live). Comments carry the per-module signature table and
-pattern bytes.
+Dump format: non-comment lines are `<name> <kind> <value>`. Client kinds are
+`address` (RVA from the module base, so ASLR-safe) and `offset` (raw struct
+field). Non-client modules use their prefix: `imgui_address`,
+`panorama_address`/`panorama_offset`, `schema_address`/`schema_offset` and
+`particles_address`/`particles_offset`. `build.rs` embeds only client
+`address`/`offset` plus `imgui_address`; it deliberately ignores the
+panorama/schema/particles kinds because the runtime resolves those live.
+Comments carry the per-module signature table and pattern bytes.
 
 `build.rs` embeds the file; `Offsets::from_dump(base)` builds a complete
 `Offsets` (optional entries may be absent -> 0) and `Offsets::resolve` uses it
 before falling back to `Offsets::scan`. `Offsets::scan` is the old resolve
-body. A missing/incomplete file logs a cargo warning and leaves `DUMPED`
-empty. Re-run the dumper + rebuild after a game update.
+body. A missing/unreadable file logs a cargo warning and leaves `DUMPED`
+empty; an existing empty or partially parsed file silently yields an empty or
+partial table. Re-run the dumper + rebuild after a game update.
 
 `entry.rs::diagnostic_process` also skips `ebolb-dumper*` by exe stem, so the
 dumper never starts the game runtime. Dumper target dir is `/dumper/target/`
@@ -197,7 +228,8 @@ counts matches and resolves the first. `SpecScan { matches, resolved, error }`.
   same `MemSegment` logic as the in-process runtime.
 - `--all` scans every module in `cs2::catalog` in one run; `--list` prints the
   catalog and fallback offsets without attaching; `--json` still works.
-- Exit codes: 0 complete, 2 missing, 1 usage/IO/module error.
+- Exit codes: 0 complete, 2 missing signatures **or a requested module is not
+  loaded**, 1 usage/IO/required-argument error.
 - `--self` inspects its own process (works with any module, e.g. `libc.so.6`)
   and is the smoke test used in CI-less development.
 - Entry point is suppressed for this binary; keep that guard if the binary is
@@ -205,197 +237,183 @@ counts matches and resolves the first. `SpecScan { matches, resolved, error }`.
 
 ## Chams (native material hook)
 
-Merged from the upstream `Features/Visuals/ModelGlow` + `OutlineGlow` into one
-feature, `Chams`, with one settings block, one style selector and two
-independent passes:
+`src/features/esp/chams.rs` is the decision layer: it publishes
+`ChamsTarget { entity, team, color, pass }` values from the current
+`Snapshot`, with `ChamsPass::Visible` or `ChamsPass::Invisible` and
+`ChamsColor { r, g, b, a }`. The actual scene-material work lives in
+`src/game/chams_hook.rs`. `runtime::Shared` converts the frame targets into
+`(entity, colour)` lists and calls `update_targets` every tick.
 
-- `ChamsSettings`: enabled, players, only_enemies, visible, invisible, style,
-  color_mode, competitive player palette (`0..5`), T/CT colours, one custom
-  colour, and separate visible/through-wall colours. All colours are RGB.
-- Disabled by default; `visible` is on and `invisible` (through walls) is off.
-- Styles: `flat`, `metallic`, `glow`, `texture`, `othermodels`. `style` is
-  parsed as `flat|float`, `metallic|metalic|metal`, `glow|glowing`,
-  `texture|textured|glass`, and
-  `othermodels|other_models|r_drawothermodels|drawothermodels|wireframe`.
-  `othermodels` is a `tools_wireframe.vfx` wireframe that recreates the old
-  `r_drawothermodels 2` look and uses the selected chams colours.
-- Colour modes: `player` (competitive colour via
-  `CCSPlayerController::m_iCompTeammateColor`, falling back to team, no colour
-  pickers), `team`, `custom`, `visibility`.
-- Visible pass uses alpha 255; through-wall pass uses alpha 102. `player`,
-  `team` and `custom` use one RGB for both passes; `visibility` has a visible
-  colour and a through-wall colour.
-- Filters: not local, health > 0, team 2/3, and `only_enemies` treats an
-  unknown enemy relation as enemy (`value_or(true)` upstream).
-- Root cause of red bleed on `metallic`/`glow`/`texture`: each part is a
-  separate `DrawArray` call with `count=1` (body, head, mask, gloves, belt,
-  knife...) and the engine draws a protruding part (mask) before the part behind
-  it (head). All hidden primitives for a part are emitted before that part's
-  visible primitive, so a later part's hidden pass repaints an earlier part's
-  already-drawn visible pass. `flat` is immune because its translucent passes
-  blend and write no depth, so the visible pass still paints over the red.
-  Setting `F_IGNOREZ` / depth-write flags on the visible materials changed
-  nothing; the interleaving is fixed at the primitive level.
-- Visible lit materials keep the depth **test** but disable the depth **write**
-  (`F_DISABLE_Z_WRITE = 1`) and the prepass (`F_DISABLE_Z_PREPASS = 1`), and
-  drop `F_RENDER_BACKFACES` (without depth write, back faces would overdraw
-  front faces); hidden keeps it for the full silhouette. Wireframe visible
-  (`wireframe_text` else-branch and `OTHERMODELS_VISIBLE`) also sets
-  `F_DISABLE_Z_WRITE`.
-- The SceneSystem sorts generated primitives by material pointer, so draw order
-  relies on it: `create_text_pair` now allocates the hidden material first and
-  the visible material second, retrying (`MATERIAL_ORDER_ATTEMPTS`) until
-  `visible > hidden` so the visible pass sorts last and draws on top. `flat`
-  stays translucent; through-wall keeps `F_IGNOREZ` + `F_DISABLE_Z_*`. `glow`
-  hidden no longer sets `F_SELF_ILLUM` (its `[10,10,10,10]` tint went through
-  bloom and could not be covered).
-- MEASUREMENT RESULT: `F_IGNOREZ = 1` on the visible lit materials changed
-  nothing, so the visible pass was not being depth-rejected by its own material
-  state. The real cause was `DrawArray` interleaving: every body part is a
-  separate `count=1` call, so a later part's hidden pass repainted an earlier
-  part's already-drawn visible pass.
-- The animatable vtable's `GeneratePrimitives` (slot 4) is now hooked:
-  `generate_hook` calls the original twice (hidden first, visible second) and
-  rewrites each newly appended primitive range's material/material2/colour.
-  Because both passes share one buffer that the engine then sorts by material
-  pointer, all visible primitives draw after all hidden primitives instead of
-  per-part interleaving. The old slot-1 `animatable_hook` stays as a fallback
-  and bails out once `GENERATE_ACTIVE` is set, so passes are not applied twice.
-  `log_vtable_slots` still dumps slots 0..12 for offset discovery.
-- `mesh_colors` no longer early-returns a partial pair: when the scene/owner
-  resolves to an entity it merges the missing side from the handle map and from
-  `targets.entities[entity]`. The visible pass also restores the original
-  material for any mesh still missing a visible colour. The hidden pass gives
-  meshes with a visible colour but no through-wall colour the visible material.
-  These are safety nets; the actual `count=1` frame had `hidden_only = 0`.
-- `othermodels` far-side wireframe edges still need stencil or
-  `GeneratePrimitives`; visible lines do not write dense depth and line thickness
-  is identical for both passes.
-- All chams materials set `F_RENDER_BACKFACES = 1` so inner/silhouette faces
-  (knife, defuse kit, glasses, hood) cannot stay uncovered.
-- Player entities carry `entity` (address) and `is_enemy`; `Snapshot` carries
-  `local_team`.
+Settings are one `ChamsSettings` block: enabled, players, only_enemies,
+visible, invisible, style, colour mode, the five competitive player colours,
+T/CT colours, one custom colour and separate visible/through-wall colours.
+Defaults are disabled, players on, only enemies on, visible on, invisible off,
+`flat` style, `player` colour mode, `player_blue #409cff`, `player_green
+#40dc40`, `player_yellow #ffdc40`, `player_orange #ff9140`, `player_purple
+#b464ff`, `team_t #ffa500`, `team_ct #5aaaff`, `custom_color #ff5050`, and
+`visible_color`/`invisible_color` both `#50ff78` (RGB `[80,255,120]`).
 
-`src/features/esp/chams.rs` only decides which players get which final RGBA in each
-pass. `runtime::Shared` turns `Frame.chams` into `(entity, colour)` lists and
-calls `game::chams::update_targets` every tick. That module resolves the entity
-handle (`entity + 0x10` -> identity, `identity + IDENTITY_HANDLE`) and keeps
-two `HashMap<u32, [u8; 4]>` maps keyed by the full `CBaseHandle`.
+Styles are `flat` (`flat|float`), `metallic` (`metallic|metalic|metal`), `glow`
+(`glow|glowing`), `texture` (`texture|textured|glass`) and `othermodels`
+(`othermodels|other_models|r_drawothermodels|drawothermodels|wireframe`).
+`othermodels` is a `tools_wireframe.vfx` material pair built per unique RGB
+target colour and cached. Colour modes are `player`, `team`, `custom` and
+`visibility`; `player` uses
+`CCSPlayerController::m_iCompTeammateColor`, falling back to team.
 
-Global PVS is disabled (`CEnginePVSManager::SetPvsEnabled(false)`) only while
-chams actually has targets, and is re-enabled when the target lists become
-empty. Doing this unconditionally every tick even with chams disabled forced
-the engine to render without PVS culling and cost a large part of the game's
-frame rate. The vtable hooks also take an atomic fast path
-(`TARGETS_ACTIVE`) and call the original immediately when there are no targets,
-so an injected but idle cheat does not pay the per-primitive target lookup.
+The visible pass uses alpha 255; the through-wall pass uses alpha 102.
+`player`, `team` and `custom` use one RGB for both passes; `visibility` has a
+visible colour and a through-wall colour. Filtering skips the local player,
+requires health > 0, requires team 2 or 3, and treats an unknown enemy relation
+as an enemy when `only_enemies` is set. The fallback RGB is `[191,191,191]`.
 
-**What the hook patches.** `game::chams::install` scans `libscenesystem.so`
-for `SCENE_DRAW_ARRAY`, finds the pointer to `DrawArray` in the module image,
-and validates the surrounding Itanium vtable: `offset-to-top == 0`, RTTI
-pointer at `vtable - 8`, and a typeinfo name containing
-`CAggregateSceneObjectDesc`. In the current build this is the
-`CAggregateSceneObjectDesc` vtable at `0xa1fd40`, with `DrawArray` in slot
-index `1` at `0xa1fd48`. The older `CAggregateSceneObject` vtable is a
-different vtable and does not contain `DrawArray`. The slot is checked rather
-than hard-coded so a layout shift does not patch unrelated data.
+`update_targets` resolves each entity handle (`entity + 0x10` -> identity,
+`identity + IDENTITY_HANDLE`) and keeps `HashMap<u32, [u8; 4]>` maps keyed by
+the full `CBaseHandle`. Scene-object matching checks the owner-handle slots at
+`scene + 0xB8` and `scene + 0xC0`; these are the only owner slots used. Global
+PVS is disabled through `CEnginePVSManager` (slot 6, enabled byte at
+`+0x2C`) only while chams has actual targets, and restored when the target
+lists become empty. The hooks take an atomic `TARGETS_ACTIVE` fast path and
+call the original immediately when idle.
 
-**What the hook does.** `DrawArray(descriptor, render_context, mesh_array,
-count, ...)` walks `mesh_array` as `count` records of stride `0x70`:
+The scene hook scans `libscenesystem.so` for `SCENE_DRAW_ARRAY`, finds the
+`DrawArray` pointer in the module image and validates the surrounding Itanium
+vtable (`offset-to-top == 0`, RTTI pointer at `vtable - 8`, typeinfo name
+containing `CAggregateSceneObjectDesc`). It checks the slot instead of
+hard-coding a vtable address. The dynamic and animatable scene-object vtables
+are located the same way; the animatable render slot is `1`, the
+`GeneratePrimitives` slot is `4`, and the aggregate light-data slot is `8`.
 
-- `+0x18`: `sceneAnimatable`; the hook scans its owner-handle slots
-  `+0x98..+0xE0` in 8-byte steps and matches the low `u32` against the target
-  maps.
-- `+0x20`: original material pointer.
-- `+0x40`: RGBA mesh colour used by the materials' `F_PAINT_VERTEX_COLORS`.
+`DrawArray(descriptor, render_context, mesh_array, count, ...)` walks `count`
+records with stride `0x70`:
 
-For matched meshes it backs up material/colour, applies the through-wall
-material and colour and calls the original, then applies the visible material
-and colour and calls the original again, then restores the backup. If only one
-pass is enabled it calls the original once. A `try_lock` failure or any invalid
-read falls back to the original draw.
+- `+0x18`: `sceneAnimatable`;
+- `+0x20`: original material;
+- `+0x28`: original material2;
+- `+0x50`: RGBA mesh colour.
 
-**GeneratePrimitives.** For animatable player objects the hook also patches the
-`CAnimatableSceneObjectDesc` vtable slot `4`. `generate_hook` reads the
-`CMeshPrimitiveOutputBuffer` (`m_out` at `+0x0`, `m_max_output_primitives` at
-`+0x8`, `m_start_primitive` at `+0xC`), resolves the object's colours, then
-calls the original twice and rewrites each appended `0x70`-stride record's
-material, material2 and colour. `GENERATE_ACTIVE` makes the slot-1
-`animatable_hook` pass straight through so meshes are not recoloured twice.
+For a matched mesh it backs up material/material2/colour, emits the hidden pass
+and then the visible pass, and restores the backup. If only one pass is
+enabled it calls the original once. Invalid reads fall back to the original
+draw. The lock helpers recover a poisoned mutex instead of failing a draw.
 
-**Materials.** `create_materials` uses
-`VMaterialSystem2_001` from `libmaterialsystem2.so` (vfunc 28 returns a
-resource binding; the material is its first pointer) and `LoadKV3` from
-`libtier0.so` (export
+`GeneratePrimitives` is the primary player-chams path. `generate_hook` reads
+the `CMeshPrimitiveOutputBuffer` (`m_out` at `+0x0`,
+`m_max_output_primitives` at `+0x8`, `m_start_primitive` at `+0xC`), resolves
+the object's colours, calls the original twice (hidden first, visible second)
+and rewrites each newly appended `0x70`-stride record's material, material2
+and colour. The engine then sorts the shared primitive buffer by material
+pointer, so all visible primitives draw after all hidden primitives instead of
+per-part interleaving. Once `GENERATE_ACTIVE` is set, the slot-1 animatable
+hook passes straight through so meshes are not recoloured twice. The slot-1
+hook remains as a fallback when `GeneratePrimitives` is not available.
+`generate_hook` and the draw hook use `MAX_MESHES=4096`; target and material
+locks use poison recovery, not `try_lock`.
+
+Materials are created through `VMaterialSystem2_001` from
+`libmaterialsystem2.so` (vfunc 28 returns a resource binding whose first
+pointer is the material) and `LoadKV3` from `libtier0.so` (export
 `_Z7LoadKV3P10KeyValues3P10CUtlStringPKcRK7KV3ID_tS4_j`, fallback base +
-`0x206ac0`). KV3 objects live at offset `+0x100` in a `0x200`-byte aligned
-buffer. The KV3 ID uses `"generic"` first, then the material name. Styles are
-built once at install; `texture` keeps the original visible material and uses
-a flat through-wall material. `othermodels` uses `tools_wireframe.vfx`; a
-wireframe material pair is created per unique RGB target colour and cached, so
-the menu's colour settings drive each pass. The flat pair is required; other
-styles fall back to flat if their KV3 material fails.
+`0x206ac0` on the current build). KV3 objects live at `+0x100` in a `0x200`-
+byte aligned buffer. The KV3 ID tries `"generic"` first, then the material
+name. Each style, including `texture`, owns a generated visible/hidden pair;
+styles fall back to the flat pair if their KV3 material cannot be created.
+The hidden material is allocated before the visible material and the visible
+material is recreated until `visible > hidden` (`MATERIAL_ORDER_ATTEMPTS=16`),
+because SceneSystem sorts generated primitives by material pointer. The flat
+pair is required.
 
-Limitations: the vtable patch is global, so it affects every
-`CAggregateSceneObjectDesc::DrawArray` call, but the hook only rewrites meshes
-whose owner handle matches a chams target. Only players are supported; weapons,
-bombs, grenades, defuse kits and hostages need entity-class classification,
-which is not ported. Native material creation and the vtable patch are not yet
-verified in-game.
+Visible lit materials keep the depth **test** but disable the depth **write**
+(`F_DISABLE_Z_WRITE`) and the prepass (`F_DISABLE_Z_PREPASS`), and drop
+`F_RENDER_BACKFACES`; hidden materials keep `F_RENDER_BACKFACES` for the full
+silhouette. Wireframe visible materials also set `F_DISABLE_Z_WRITE`.
+Through-wall materials keep `F_IGNOREZ` plus the disabled-depth flags. All
+chams materials render back faces so silhouette parts (knife, defuse kit,
+glasses, hood) cannot leave uncovered inner faces.
 
-`glow.*` config keys are no longer read; the current keys are `chams.*`.
+`othermodels` far-side wireframe edges still rely on the depth/wireframe
+combination rather than a stencil pass; visible lines do not write dense depth
+and line thickness is identical for both passes. `mesh_colors` merges a missing
+side from the handle map and from `targets.entities[entity]` instead of
+returning a partial pair early. The visible pass restores the original
+material for a mesh that still has no visible colour; the hidden pass gives a
+mesh with a visible colour but no through-wall colour the visible material.
+These are safety nets, not the normal path.
+
+Only players are currently classified as chams targets. Weapons, bombs,
+grenades, defuse kits and hostages need entity-class classification, which is
+not ported. The vtable patches are global but only rewrite meshes whose owner
+handle matches a target. Native material creation and the vtable patches are
+implemented; live in-game verification is not asserted by this document.
+`glow.*` keys are no longer read; the current keys are `chams.*`.
 
 ## Bomb info (BombTimer + BombPlantAlert)
 
-Ported 1:1 from Osiris' `Features/Hud/BombTimer` and
-`Features/Hud/BombPlantAlert`. The real panels are created natively in
-`src/ui/panorama/native.rs` through the same `CPanel2D`/`CLabel`/`CImagePanel`
-constructors and `CStyleProperty*` structs Osiris uses. They are children of
-the game's own `ScoreAndTimeAndBomb` panel (HUD → `HudTeamCounter` →
-`ScoreAndTimeAndBomb`), found with the layout-file traversal, exactly like
-`GameClient/Hud/Hud.h`. The old JavaScript `VK_BombTimer`/`VK_PlantAlert`
-panels stay as a fallback and are hidden whenever the native path is active.
+Ported from Osiris' `Features/Hud/BombTimer` and
+`Features/Hud/BombPlantAlert`. The panels are created natively in
+`src/ui/panorama/native.rs` through `CPanel2D`/`CLabel`/`CImagePanel` and the
+`CStyleProperty*` structs. They are children of the game's own
+`ScoreAndTimeAndBomb` panel (`HUD` -> `HudTeamCounter` ->
+`ScoreAndTimeAndBomb`), found with the layout-file traversal used by
+`GameClient/Hud/Hud.h`. The JavaScript `VK_BombTimer` and `VK_PlantAlert`
+panels remain as a fallback and are hidden whenever the native path is active.
 
-Native signatures live in `src/ui/panorama/patterns.rs`; the style-property vtables
+Native signatures live in `src/ui/panorama/patterns.rs`; style-property vtables
 are located from Itanium RTTI in `libpanorama.so`, and `g_pMemAlloc` comes from
-`libtier0.so`. If any native signature or the allocator is unavailable, the JS
+`libtier0.so`. If a native signature or the allocator is unavailable, the JS
 panels are used instead. Panel sizes, fonts, icons, colours and the
 `int(seconds).tenth` truncation match the upstream files.
 
-- `BombTimer` shows while `planted_c4` exists, is ticking and has
-  `blow_time - curtime > 0`, and while the native `BombPlanted` panel is
-  visible (missing panel counts as visible, like upstream `valueOr(true)`).
-  The icon comes from the nearest bombsite center, falling back to
-  `CPlantedC4::m_nBombSite` on the polling thread.
-- `BombPlantAlert` only shows while the local pawn's active C4 has
-  `m_bStartedArming` set and `arming_end - curtime > 0`. The container is
-  green/red when arming does/does not finish before the round ends, with black
-  and white as the optional fallback. It shows the `chatwheel_sitea/b` icon for
-  the nearest bombsite.
+`NativeHud::update` returns `false` while setup is unusable so the fallback HUD
+stays visible. Once usable it updates the native bomb timer, plant alert and
+defuse panels. `BombStatus` is hidden while the custom bomb panel is active and
+restored otherwise. The `BombPlanted` panel is treated as visible when it
+cannot be found, matching upstream's `valueOr(true)`. The defuse countdown uses
+`timer.defuse_seconds_left` and `timer.can_be_defused`.
 
-The new optional signatures (`game_rules`, `round_start_time`,
+`BombTimer` publishes a view only while `bomb_timer.enabled`, a planted C4
+exists, it is ticking, and `blow_time - curtime > 0`. The view carries
+`seconds_left`, `bombsite`, `defusing`, `defuse_seconds_left` and
+`can_be_defused = defuse_end < blow_time`. The icon comes from the nearest
+bombsite centre, falling back to `CPlantedC4::m_nBombSite` on the polling
+thread. `bomb_timer.show_defuse_countdown` controls the defuse row.
+
+`BombPlantAlert` lives in `src/features/hud/plant_alert.rs`; it tracks
+`active` and `fallback_started_at`, logs only when activation changes, and only
+shows while the local pawn's active C4 has `m_bStartedArming` set and
+`arming_end - curtime > 0`. When the timestamps are unavailable it uses a
+3-second fallback (`arming_end <= 0` and `time_to_arming_end <= 0`). The
+container is green/red when arming does/does not finish before the round ends,
+with black/white as the optional fallback, and shows the
+`chatwheel_sitea/b` icon for the nearest bombsite.
+
+The optional signatures (`game_rules`, `round_start_time`,
 `round_restart_time`, `round_length`, `round_win_status`, `player_resource`,
 `bombsite_a_center`, `bombsite_b_center`) are in `SPECS`; `from_dump` reads
-them when present and `Offsets::resolve_bomb_info` scans for the ones an older
-build-time dump lacks. Calling
-the bombsite-center getters is restricted to the game thread; a missing
-signature just drops the colour or the icon, never the whole feature.
+them when present and `Offsets::resolve_bomb_info` scans for ones an older
+build-time dump lacks. Bombsite-centre getters are restricted to the game
+thread; a missing signature drops only the colour or icon, never the whole
+feature.
 
 ## Killfeed preserver
 
-`features/hud/killfeed_preserver.rs` publishes `KillfeedPreserverView { curtime,
-round_start_time }` only while `killfeed_preserver.enabled` and the round start
-was readable. `game/mod.rs` adds `Snapshot::round_start_time`, read from
+`features/hud/killfeed_preserver.rs` publishes
+`KillfeedPreserverView { curtime, round_start_time }` only while
+`killfeed_preserver.enabled`, `world.in_game` is true and the round start was
+readable. `game/mod.rs` adds `Snapshot::round_start_time`, read from
 `GameRules` with the same optional-signature rules as the bomb info; a missing
 value drops the feature for that tick.
 
-`ui/panorama/mod.rs` walks `HudDeathNotice` → `VisibleNotices`, then keeps every
-notice whose class list contains `DeathNotice_Killer` and whose `SpawnTime`
-attribute is at or after the round start by rewriting `SpawnTime` to
-`<curtime as u64>.0` (Osiris' `markAsJustSpawned`). The child-panel, panel-id and
-panel-class offsets are optional in `PanoramaOffsets`: `ChildPanelsVectorOffset`,
-`OffsetToPanelId` and `PanelClassesVectorOffset` resolve to 0 with a warning when
-absent, which disables only the killfeed instead of the whole HUD.
+`ui/panorama/mod.rs` walks `HudDeathNotice` -> `VisibleNotices`, then keeps
+every notice whose class list contains `DeathNotice_Killer` and whose
+`SpawnTime` attribute is at or after the round start, rewriting `SpawnTime` to
+`<curtime as u64>.0` (Osiris' `markAsJustSpawned`). The config comment says
+“local player's own kill notices”, but the implementation preserves every
+current-round killer notice; the code is authoritative. The child-panel,
+panel-id and panel-class offsets are optional in `PanoramaOffsets`:
+`ChildPanelsVectorOffset`, `OffsetToPanelId` and `PanelClassesVectorOffset`
+resolve to 0 with a warning when absent, disabling only the killfeed rather
+than the whole HUD.
 
 ## Spectator list
 
@@ -404,457 +422,296 @@ absent, which disables only the killfeed instead of the whole HUD.
 `C_BasePlayerPawn::m_pObserverServices`, reading
 `CPlayer_ObserverServices::m_iObserverMode` and `m_hObserverTarget`, resolving
 the target handle and keeping only observers whose target is the local pawn.
-The controller must still point at the pawn through `m_hObserverPawn` or
-`m_hPawn`, and `m_bPawnIsAlive` must be false, so an observer pawn or stale
-target left over from the previous round is dropped. Names and Steam IDs come
-from the controller (`m_hController`, falling back to
+The observer mode must be non-zero. The controller must still point at the
+pawn through `m_hObserverPawn` or `m_hPawn`, and `m_bPawnIsAlive` must be
+false, so an observer pawn or stale target from the previous round is dropped.
+Names and Steam IDs come from the controller (`m_hController`, falling back to
 `C_CSObserverPawn::m_hOriginalController`). A controller that cannot be
 resolved is ignored instead of producing a permanent `Unknown` row.
 
-The Panorama panel `VK_Spectators` uses the same HUD styling as the native bomb
-panels (vertical dark gradient, world blur, Stratum2). It is placed 8 px below
-`HudRadar` (falling back to `HudTopLeft`) and has 16 fixed rows, each with a
-`CSGOAvatarImage` populated via `PopulateFromSteamID`. A missing name on a
-resolved controller is shown as `Unknown` in red; this is a heuristic because
-the scoreboard cannot be read directly. Spectator signatures are resolved only
-from the runtime schema; the Windows dumper offsets are not used as a fallback.
+The Panorama panel `VK_Spectators` uses the native HUD styling (vertical dark
+gradient, world blur, Stratum2), is placed 8 px below `HudRadar` (falling back
+to `HudTopLeft`) and has 16 fixed rows, each with a `CSGOAvatarImage` populated
+via `PopulateFromSteamID`. A resolved controller with no name is shown as
+`Unknown` in red; this is a heuristic because the scoreboard cannot be read
+directly. Spectator signatures are resolved only from the runtime schema; the
+Windows dumper offsets are not used as a fallback.
 
 ## Night mode
 
-`features/world/night_mode.rs` is a pure feature: it publishes `NightModeView` in
-`Frame` only while `night_mode.enabled`. `runtime::Shared` owns
-`NightModeState` and calls `Game::apply_night_mode` every tick, including while
-the feature is off so saved values can be restored.
+`features/world/night_mode.rs` is a pure feature: it publishes `NightModeView`
+in `Frame` only while `night_mode.enabled`. `NightModeView` has exactly
+`walls_color`, `light_color`, `skybox_color` and `skybox_map`. `runtime::Shared`
+owns `NightModeState` and calls `Game::apply_night_mode` every tick, including
+while the feature is off so saved values can be restored. The apply path is
+game-thread-only.
 
-The feature is deliberately reduced to three colours plus an optional sky
-source. `NightModeView` carries `walls_color`, `light_color`, `skybox_color` and
-`skybox_map`.
+`walls_color` owns map surfaces. It is published as the static aggregate world
+tint through `chams_hook::set_world_tint`, which writes the per-instance colour
+of static `C_AggregateSceneObject` data (`m_nCount` at `+0x138`, `m_pData` at
+`+0x140`, stride `0x38`, RGBA at `+0x30`, plus the mirrored
+`+0x150`/`+0x158`/`0x50`/`+0x28` vector). Animatable objects and sky/sun/cloud
+materials are skipped, so the tint cannot bleed onto players or the sun.
+Originals are cached and restored; the cache is dropped without restore on a
+map change. A cached object is re-checked through its first instance so a
+rebuilt object is retinted. The same `walls_color` is written into the
+per-object light-data vectors by the slot-8 hook, which is what reaches the
+baked lightmaps. Uniform world brightness comes from the active
+`C_PostProcessingVolume` exposure window, not from a scene-light multiply.
 
-- `walls_color` owns the map surfaces only. It is published as the world mesh
-  tint (`chams_hook::set_world_tint`), which runs on the static
-  `CAggregateSceneObjectDesc` pass, skips animatable objects (players, chickens)
-  and skips sky/sun/cloud materials, so it can never bleed onto entities or the
-  sun. The tint is multiplied by `light_color`'s hue/brightness, so the baked
-  (shadowed) half of the map follows the light pick as well. The combined
-  luminance drives the active `C_PostProcessingVolume` /
-  `C_TonemapController2` exposure window (`exposure_window`: 0.75..1.2 of the
-  target, so the auto-exposure cannot cancel the pick), which is what dims the
-  whole scene; the hue itself stays on the static meshes.
-- `light_color` is the light, not the walls: its hue/brightness multiplies the
-  static aggregate tint (both halves, since the light queue cannot reach the
-  baked lightmap) and the `C_EnvCombinedLightProbeVolume` colour/brightness
-  (`m_Entity_Color`/`m_Entity_flBrightness`) that lights dynamic objects. It also
-  colours the `C_GlobalLight` sun (with a fraction of its `m_flLightScale`),
-  every `C_BarnLight` lamp (`m_Color`), and `C_EnvSky::m_vTintColorLightingOnly`
-  (the light the sky casts on the map, the only sun/ambient lever on maps
-  without `env_global_light`). The scene light-data queue
-  (`game/light_hook.rs`) is **kept neutral**: it is shared by static and
-  dynamic objects and read asynchronously, so tinting it on top of the aggregate
-  double-applied the pick on the lit half and made coloured picks flicker. The
-  hue is normalised to a hue-only multiplier (the brightest channel stays full)
-  so it tints instead of turning the map black/white; the brightness factor is
-  `sqrt(luminance).clamp(0.2, 1.0)`.
-- `skybox_color` is written to `C_EnvSky` lightmap tint and its brightness is
-  set from the picker luminance, so a dark colour visibly dims a white sky
-  material. It also colours `C_GradientFog` and `C_EnvCubemapFog`.
-- `skybox_map` is the map id chosen in the menu (discovered from
-  `game/csgo/maps/*.vpk`). Empty keeps the current map. Only the `.vmat` name
-  is read from the map archive; the material itself ships in the already
-  mounted game `pak01` archives. Do **not** add the map VPK through
-  `VFileSystem017`: the old indices 11/12 were `Read`/`Write`, not
-  `AddSearchPath`/`RemoveSearchPath` (those are 31/32: 11 `IAppSystem` methods
-  plus the `IFileSystem` order), and calling them crashed the game inside
-  `libfilesystem_stdio.so`. `find_material` passes the uncompiled `.vmat` name
-  (the resource system appends `_c` itself; passing `...vmat_c` aborts with
-  "incorrect extension vmat_c, expected vmat") plus the no-`materials/`
-  variant, and validates the binding before it is written
-  into `C_EnvSky::m_hSkyMaterial` and `m_hSkyMaterialLightingOnly` (the
-  renderer reads both, so the swap has to write both). On this Linux build
-  `vtable[14]` takes only `(this, name)` and returns the binding; the
-  disassembly of `libmaterialsystem2.so` builds the resource name from the
-  second argument, so passing an output pointer as the second argument made
-  every lookup fail.
-- Tint, brightness and material changes set the per-target refresh flag, so
-  `ForceUpdateSkybox` rebuilds the renderer's cached sky after a live menu
-  edit.
+`light_color` is a **screen filter**, not a scene light. `ui::egui::filter`
+paints one translucent rectangle over the whole frame in an `egui::Area` on
+`Order::Background`, before the ESP's background layer. The overlay uses
+premultiplied alpha with
+`alpha = ((1 - luminance) * 0.5).clamp(0.0, 0.65)`, so black is roughly a 50%
+mix, darker colours are stronger and white is a no-op. `runtime` passes
+`[1, 1, 1]` as the world `light_color` to `apply_night_mode`; therefore probes,
+lamps, `C_GlobalLight` colour, `m_vTintColorLightingOnly` and the static
+aggregate are not tinted twice. Sun dimming, cloud removal and exposure still
+run. `apply_post_process` still multiplies its walls input by
+`view.light_color`, but that value is the neutral runtime clone, so it has no
+world effect.
 
-Colour aliases used by the menu picker are `walls_color` / `ambient_color`
-(`#rrggbb`, `rrggbb` or `r,g,b`); effect colours use the same parser. Floats are
-clamped to `0..=1`.
+`skybox_color` is written to the `C_EnvSky` lightmap tint and its brightness
+is set from the picker luminance. It also colours `C_GradientFog` and
+`C_EnvCubemapFog`. `skybox_map` is a map id selected in the menu (discovered
+from `game/csgo/maps/*.vpk`); empty keeps the current map. Only the `.vmat`
+name is read from the map archive; the material itself ships in the mounted
+game `pak01` archives. Do **not** add the map VPK through `VFileSystem017`:
+the old indices 11/12 were `Read`/`Write`, not
+`AddSearchPath`/`RemoveSearchPath` (those are 31/32: 11 `IAppSystem` methods
+plus the `IFileSystem` order), and calling them crashed the game inside
+`libfilesystem_stdio.so`. `find_material` passes the uncompiled `.vmat` name
+(the resource system appends `_c` itself; passing `...vmat_c` aborts with
+“incorrect extension vmat_c, expected vmat”) plus the no-`materials/` variant,
+and validates the binding before writing it into `C_EnvSky::m_hSkyMaterial`
+and `m_hSkyMaterialLightingOnly` (the renderer reads both, so both are
+written). On this Linux build `vtable[14]` takes `(this, name)` and returns the
+binding; the disassembly of `libmaterialsystem2.so` builds the resource name
+from the second argument. Tint, brightness and material changes set the
+per-target refresh flag so `ForceUpdateSkybox` rebuilds the cached sky after a
+live menu edit.
 
-Both entity offsets come from `cs2/schema.rs` (`WorldOffsets`), with a
-known-build fallback (`resolve_world_offsets` / `fallback_world_offsets`).
-Only the currently active entity is tracked; when the handle changes at a map
-or round transition the old target is dropped rather than written, because its
-memory may already be reused. Disabling restores the original fields only when
-the tracked entity is still the active one. Writes go through
-`Game::writable` (`platform::writable_ranges`), not just the readable check.
+`Game::refresh_night_entities` scans the entity list and caches handles for
+`C_EnvSky`, `C_EnvCombinedLightProbeVolume`, the global-light entity,
+`C_GradientFog`, `C_EnvCubemapFog`, the active post-processing volume,
+`C_TonemapController2`, `C_BarnLight` and `C_SmokeGrenadeProjectile`. The scan
+is cached for `NIGHT_SCAN_INTERVAL` (10 s), shortened to 2 s while Impact
+changer smoke colouring is on, and is invalidated immediately when
+`runtime::Shared` sees a map change. Class info pointers are cached so the
+schema-name lookup and string allocation happen once per class rather than once
+per entity. Only `C_BarnLight` is classified as a writable lamp; other
+light-named classes are collected as `other_lights` for diagnostics and
+ignored. `C_GlobalLight` may also appear as `LightEnvironment`.
 
-Night mode also changes the map entities, not the screen:
-`Game::refresh_night_entities` scans the entity list (cached for 10 s, 2 s while
-Impact changer smoke colouring is on, and invalidated immediately when
-`runtime::Shared` sees a map change) and keeps entity handles for `C_EnvSky`,
-`C_EnvCombinedLightProbeVolume`, the `env_global_light` entity,
-`C_GradientFog`, every dynamic `light_*` class and every
-`C_SmokeGrenadeProjectile`.
-The scan classifies each entity by its shared `class_info` pointer, so the
-schema-name chain and its string allocation run once per class instead of once
-per entity.
-It writes the selected sky tint and material, colours the sun and the
-`C_BarnLight` lamps with `light_color`, and tints the gradient/cubemap fog.
-Uniform world brightness is the post-processing exposure driven by the
-combined `walls_color × light_multiplier(light_color)` luminance, while the
-static baked hue comes from the per-instance aggregate tint and the dynamic
-objects from the probe volumes.
-The removed legacy keys (`brightness`, `compensation`, `post_processing`,
-`tonemap_controller`, `sky`, `lights`, `light_intensity`, `world_light`,
-`depth_of_field_enabled`, `lightning_enabled`, `lightning_intensity`,
-`colorize_*`) are accepted by the parser for old configs but do nothing and are
-not serialized any more.
+Matching is by class-name shape, not exact equality: `*EnvSky`, any class
+containing `GlobalLight` or `LightEnvironment`, any class containing
+`PostProcessingVolume`, any class containing `TonemapController`, and classes
+matching `CombinedLightProbeVolume`, `GradientFog`, `EnvCubemapFog` and
+`SmokeGrenadeProjectile`. If the sun entity is absent the scan logs the other
+light-looking names it saw.
 
-**The probe volume only reaches dynamic objects.** Valve's lighting docs split
-the two systems: static world geometry is lit by baked **lightmap textures**,
-while `env_combined_light_probe_volume` + cubemaps supply ambient lighting on
-**dynamic objects** and reflections. Writing `m_Entity_Color`/
-`m_Entity_flBrightness` only darkened players, props and reflections; the walls
-stayed at daytime brightness. That is why the probe is paired with the static
-aggregate tint: the aggregate reaches both halves of the baked world, the probe
-reaches the dynamic objects, and the scene light-data queue is **kept neutral**
-(tinting it on top double-applied the pick on the lit half and made coloured
-picks flicker).
+Both lighting field offsets come from `cs2/schema.rs` (`WorldOffsets`), with a
+known-build fallback (`resolve_world_offsets` / `fallback_world_offsets`). The
+fallback table is the **Linux** client layout (`C_EnvSky` tint `+0x1034`,
+brightness `+0x103c`, enabled `+0x1054`; `C_GradientFog` colour `+0x7ac`,
+strength `+0x7b0`; `C_BarnLight` enabled `+0x1020`, brightness `+0x1030`;
+`C_EnvCombinedLightProbeVolume` colour `+0x898`, brightness `+0x89c`). The
+previous values were Windows offsets and pointed past these entities' fields.
+Cross-check a new field against `Broshan-dumper/output/libclient_so.rs`.
+
+**Lighting offsets are absolute.** `C_GlobalLight` embeds `CGlobalLightBase`,
+and the schema exposes the base fields, so `LightingOffsets::from_scope` adds
+the embedded-base offset to base-relative lookups (the fallback table already
+includes it). The offset is derived, not hardcoded:
+`C_GlobalLight::m_WindClothForceHandle` directly follows the base, and
+`GLOBAL_LIGHT_BASE_SIZE` is `0x4C0` (last field `m_hEnvSky` at `+0x4BC`), so
+`base = m_WindClothForceHandle - 0x4C0` (0x780 on the current Linux build).
+The old 0x600 came from a Windows build with a smaller `C_BaseEntity` and put
+every sun write 0x180 bytes early. Writing the raw base offset (`+0x6c`) also
+misses the light data. Reads are checked for a finite scale and an opaque
+colour before the first write.
+
+Raw field writes do not rebuild cached render state by themselves. After a
+write, `Game` calls `CEntityInstance::PostDataUpdate` (virtual index 7) on the
+game thread, guarded by a readable-vtable and `libclient.so` range check and
+throttled to once per second per entity. This is the same trigger upstream
+cheats use after retinting the sky (`CallVFunc<void, 7>(entity, 1)`).
+
+`PostDataUpdate` alone is **not enough for the skybox**: `C_EnvSky`'s tint and
+brightness are copied into a client-only render state that is rebuilt by its
+change callback. That callback is the Linux client function behind signature
+`night_skybox_update` (`NIGHT_SKYBOX_UPDATE` in `cs2/patterns.rs`, at the head
+of the function that loads the material at `+0x1020` and the tint at
+`+0x1034`); advancedfx calls it `ForceUpdateSkybox`. `Game::refresh_skybox`
+calls it with the entity pointer once per second after the write, on the game
+thread, only when the signature resolved inside `libclient.so`.
+`Offsets::resolve_night_skybox` runs after offsets are obtained in
+`runtime::run` because `dumper/offsets.txt` predates the signature; without it
+the log can show the new tint while the screen keeps the daylight sky.
+Re-derive this signature after a game update (it is unique in the current
+module; offline check: `lea 0x1034(%rdi)` in `client.asm`).
 
 The world-darkening levers are:
 
-1. **Exposure**: `C_PostProcessingVolume` min/max. A map ships several volumes
-   (`post_process=5` on `de_ancient`), but only the one the camera is inside —
-   resolved from `m_hActivePostProcessingVolume` (or the first scanned volume
-   when that handle is null) — is written. Writing every
-   volume was removed: it was unnecessary and the extra writes made injection
-   less stable. The log line
-   `night mode: post-processing written to the active volume min/max=…` proves
-   the write happened; when the camera leaves all volumes the original fields
-   are restored.
-2. **Static aggregate**: `chams_hook::set_world_tint` writes the per-instance
-   colour of every static `C_AggregateSceneObject` (`m_nCount` at `+0x138`,
-   `m_pData` at `+0x140`, stride `0x38`, RGBA `+0x30`, plus the mirrored
-   `+0x150`/`+0x158`/`0x50`/`+0x28` vector) to `walls_color` alone. Originals
-   are cached and restored; animatable objects and sky/sun materials are
-   skipped. The same colour is also the tint of the slot-8 light-data pass
-   (lever 5).
+1. **Exposure**: the active `C_PostProcessingVolume` min/max is resolved from
+   the camera's `m_hActivePostProcessingVolume`, falling back to the first
+   scanned volume when that handle is null. Only that volume is written; the
+   log line `night mode: post-processing written to the active volume
+   min/max=…` proves the write happened. Originals are restored when the
+   camera leaves all volumes. `night_exposure` clamps EV to `-1..1` and emits
+   `0.9 * 2^ev` clamped to `0.05..8.0`; `exposure_window` is
+   `(exposure * 0.75, exposure * 1.2)`.
+2. **Static aggregate**: `chams_hook::set_world_tint` writes `walls_color` into
+   every static `C_AggregateSceneObject` instance colour. This reaches both
+   halves of the baked world because the shaders multiply it into the surface.
 3. **Probe volumes**: `apply_night_probes` tints every
-   `C_EnvCombinedLightProbeVolume` colour by `light_color`'s hue and scales its
-   brightness by the light factor, with per-target originals restored on
-   disable. This is the lever for players, props and reflections. The runtime
-   now passes a neutral light colour here (see lever 6), so `light_color` is
-   not applied twice.
-4. **Scene light data**: `game/light_hook` still resolves
-   `CSceneSystem + 0x24E8 -> queue + 0x18` and can scale the 8192 live entries,
-   but `runtime` now calls `configure(..., false, 1.0, [1.0; 3])` so the queue
-   stays neutral. The machinery (per-buffer shadow cache, `MAX_BASES=8`, reset
-   on scene-global change) is retained but unused while night mode runs.
-5. **Aggregate light-data hook** (`AGGREGATE_LIGHT_SLOT = 8`, Linux
-   `0x3bb100`): `chams_hook` patches the `CAggregateSceneObjectDesc` vtable slot
-   8 (the UnknownCheats' `DrawAggregateSceneObjectArray` method). The original
-   runs first (it resets and refills the data every frame), then
-   `tint_light_data` walks the scene-object pointer vector at
-   `this+0x148 .. this+0x948`. Each object owns a light-data vector
-   (`+0x38` count, `+0x40` data, `+0x48` capacity, stride `0x20`); the first
-   three bytes of every entry are overwritten with the `walls_color` tint. This
-   is the lever that reaches the **baked lightmaps** (the half the per-instance
-   mesh colour does not cover). Entries are rebuilt each frame, so disabling
-   only stops writing; no originals are cached. The probe volumes
-   (`C_EnvCombinedLightProbeVolume`) reach dynamic objects, not the baked walls.
-6. **Screen filter** (`ui::egui::filter`): `light_color` no longer writes any
-   scene light. It is one translucent rectangle over the whole frame, painted
-   by an `egui::Area` on `Order::Background`. Registered areas draw before the
-   ESP's plain background layer, so the ESP and the menu stay above the filter.
-   The overlay composites with premultiplied alpha, so the rectangle mixes the
-   scene toward the pick; `filter_alpha` scales the strength by darkness
-   (`(1 - luminance) * 0.5`, black ≈ 50% mix, white = no-op). `runtime` passes
-   `light_color = [1, 1, 1]` to `apply_night_mode` so the probes, lamps,
-   `C_GlobalLight` colour and `m_vTintColorLightingOnly` are not tinted in
-   addition to the filter; the sun dimming, cloud removal and exposure still
-   run. The egui overlay is kept visible whenever night mode is on and the game
-   is in progress (`needed()`), even with the menu closed and ESP off.
+   `C_EnvCombinedLightProbeVolume` colour and scales its brightness, with
+   per-target originals restored on disable. Runtime passes the neutral light
+   colour here, so this is a plain neutral-preserving path while night mode
+   uses the screen filter.
+4. **Scene light data**: `game/light_hook` resolves
+   `CSceneSystem + 0x24E8 -> queue + 0x18` and can scale the live entries, but
+   `runtime` calls `configure(..., false, 1.0, [1.0; 3])` so the queue stays
+   neutral. Its per-buffer shadow cache and `MAX_BASES=8` machinery remain but
+   are unused while night mode runs.
+5. **Aggregate light-data hook** (`AGGREGATE_LIGHT_SLOT = 8`): `chams_hook`
+   patches the `CAggregateSceneObjectDesc` slot. The original refills the data
+   each frame, then `tint_light_data` walks the scene-object pointer vector at
+   `this+0x148 .. this+0x948`. Each object owns a light-data vector (`+0x38`
+   count, `+0x40` data, `+0x48` capacity, stride `0x20`); the first three bytes
+   of every entry are overwritten with the `walls_color` tint. This reaches the
+   baked lightmaps. Entries are rebuilt every frame, so disabling only stops
+   writing; no originals are cached.
+6. **Screen filter**: `ui::egui::filter` paints `light_color` over the frame as
+   described above. `runtime` passes neutral `[1, 1, 1]` to the world apply
+   path, so probes, lamps, `C_GlobalLight` and the sky light are not tinted in
+   addition to the filter; sun dimming, cloud removal and exposure still run.
+   The overlay remains visible while night mode is on and the game is in
+   progress (`needed()`), even when the menu is closed and ESP is off.
 
 `r_directlighting` / `r_indirectlighting` (FCVAR_CHEAT, present in both
-`libclient.so` and `libengine2.so`) are the other candidate, but the `ConVar`
-objects are created at runtime: the modules contain neither a pointer nor a
-relocation to the name strings.
-Entity class names come from `CEntityInstance::m_pEntity → class info → name`;
-handles are re-resolved and class-checked before every write/restore. Maps can
-contain more than one `C_EnvSky` (main sky and a fog helper), so every handle is
-kept and updated.
+`libclient.so` and `libengine2.so`) are integer toggles, not usable scales;
+their live `ConVar` objects are created on the heap at runtime. The modules
+contain neither a pointer nor a relocation to the name strings, so resolving
+them from inside the game means walking the heap. `ebolb-diag --cvars` does
+that read-only outside the game.
 
-Matching is by class-name shape, not exact equality: `*EnvSky`, any class
-containing `GlobalLight` (`C_GlobalLight`/`CGlobalLight`),
-`*CombinedLightProbeVolume` and `*GradientFog`. If the sun entity is absent the
-scan logs the other
-light-looking class names it saw (`other_lights=[...]`), which is how a map
-that spells it differently is diagnosed.
+Entity class names come from `CEntityInstance::m_pEntity -> class info ->
+name`; handles are re-resolved and class-checked before every write/restore.
+Maps can contain more than one `C_EnvSky`, so every handle is kept and
+updated. The night fog copies the reference geometry (`end 3000`, height fog
+`-200..400`, `maxOpacity 0.7`, `falloff 2.0`) with a colour matched to our sky
+tint, and the cubemap fog fades distance into that sky (`start 0`,
+`opacity 0.85`, `LOD bias 0.5`).
 
-**Lighting offsets are absolute.** `C_GlobalLight` embeds `CGlobalLightBase`,
-and the schema only exposes the base fields, so `LightingOffsets::from_scope`
-adds the embedded-base offset to base-relative lookups (the fallback table
-already includes it). That offset is now **derived**, not hardcoded:
-`C_GlobalLight::m_WindClothForceHandle` directly follows the base, and the base
-is `GLOBAL_LIGHT_BASE_SIZE` (0x4C0, its last field `m_hEnvSky` is at +0x4BC),
-so `base = m_WindClothForceHandle - 0x4C0` — 0x780 on the current Linux build.
-The old 0x600 came from a Windows build with a smaller `C_BaseEntity` and put
-every sun write 0x180 bytes early, in unrelated entity data. Writing the raw
-base offset (`+0x6c`) misses the light data as well. Reads are checked for
-plausible values (finite scale, opaque colour) before the first write, so a
-stale layout cannot scramble the entity.
-
-The fallback table in `schema.rs` is the **Linux** client layout
-(`C_EnvSky` tint +0x1034, brightness +0x103c, enabled +0x1054; `C_GradientFog`
-colour +0x7ac, strength +0x7b0; `C_BarnLight` enabled +0x1020, brightness
-+0x1030; `C_EnvCombinedLightProbeVolume` colour +0x898, brightness +0x89c). The
-previous values were the Windows ones and pointed past the entities' fields.
-Cross-check any new field against `Broshan-dumper/output/libclient_so.rs`.
-
-Raw field writes do not rebuild the cached render state by themselves: the
-`C_EnvSky`/`C_GlobalLight` fields carry a `SkyStateChanged` change callback.
-After writing, `Game` calls `CEntityInstance::PostDataUpdate` (virtual index 7)
-on the game thread, guarded by a readable-vtable check and a range check
-against `libclient.so`; the call is throttled to once per second per entity
-while night mode stays on. This is the same trigger upstream cheats use after
-retinting the sky (`CallVFunc<void, 7>(entity, 1)`).
-
-`PostDataUpdate` alone is **not enough for the skybox**: `C_EnvSky`'s tint and
-brightness are copied into a client-only render state that the engine only
-rebuilds from its change callback. That callback is the Linux client function
-behind signature `night_skybox_update` (`NIGHT_SKYBOX_UPDATE` in
-`cs2/patterns.rs`, found at the head of the function that loads the material
-at `+0x1020` and the tint at `+0x1034`); advancedfx calls it
-`ForceUpdateSkybox` and cs2-internal calls the Windows equivalent by pattern.
-`Game::refresh_skybox` calls it with the entity pointer once per second after
-the write, on the game thread, only when the signature resolved to an address
-inside `libclient.so`. `Offsets::resolve_night_skybox` runs right after the
-offsets are obtained in `runtime::run`: the build-time `dumper/offsets.txt`
-predates the signature, so the dump path used to leave the field at zero and
-only the (uncommon) full-scenario path resolved it — which is exactly why the
-log showed `skybox=0x0` while the signature matched the module once. Without it the log shows the new tint while the screen
-keeps the daylight sky. Re-derive this signature after a game update (it is
-`unique` in the current module; the offline check is
-grepping `client.asm` for `lea 0x1034(%rdi)`).
+`NightModeState` caches `post_process`, `tonemap`, `sky`, `sky_material`,
+`global_light`, `fog`, `cubemap_fog`, `lights`, `probes`, `smoke`,
+`tonemap_target`, `post_process_target`, `last_scan` and `last_scan_counts`.
+`invalidate()` drops them and unmounts the sky on a map change; `unmount_sky()`
+drops the cached sky material and retry timestamp. Smoke is recoloured through
+the smoke entity's `m_vSmokeColor`, separate from particle tinting.
 
 ## World dump (reference-lighting capture)
 
 Tuning night mode by eye is guesswork. `game/dump.rs` captures a map that
-already ships the wanted lighting (for example a real night map) so its values
-can be copied instead of invented.
+already ships the wanted lighting so its values can be copied instead of
+invented. `world_dump.enabled` defaults to `true`; `world_dump.bind` defaults
+to `key:66` (F9). Binding it on the game thread walks the entity list and
+writes `$HOME/ebolb/dumps/world-<map>-<unix>.txt`.
 
-Binding `world_dump.bind` (default `key:66`, i.e. F9, `world_dump.enabled =
-true`) on the game thread walks the entity list and writes
-`$HOME/ebolb/dumps/world-<map>-<unix>.txt` containing:
+The dump contains:
 
-- the lighting/world offsets this build uses, so a raw offset can be mapped to
-  a field name even when the schema lookup differs;
+- the lighting/world offsets this build uses, so a raw offset maps to a field
+  name even when schema lookup differs;
 - the live schema field tables of every lighting-shaped class
   (`cs2::schema::lighting_classes`), offsets sorted;
-- the local pawn → camera-services chain with
+- the local pawn -> camera-services chain with
   `m_hActivePostProcessingVolume` / `m_hTonemapController` handles and the
   current values of both entities;
 - for every lighting entity (class name containing light/sky/fog/probe/
   tonemap/postprocess/barn/cubemap/sun): class, handle, entity index, address,
   every schema field as `f32/i32/u8[4]/raw` plus the address, and the first
-  `0x1300` bytes of the entity as hex;
-- the full entity class histogram, so a class the feature does not handle (and
-  a missing `env_global_light`) is visible immediately.
+  `RAW_SPAN=0x1300` bytes of the entity as hex; entity reads are bounded by
+  `ENTITY_READ_SPAN=0x1800`;
+- the full entity class histogram, so an unhandled class (and a missing
+  `env_global_light`) is visible immediately.
 
-Dump with night mode **off** on both maps: the feature overwrites the very
-fields the diff is meant to compare. Two dumps of the same map taken at
-different spots also differ in pointer/handle noise, so compare field values
-(and the hex only where a value differs structurally).
-
-### What the reference night map showed (de_ancient vs de_ancient_night)
-
-Dumps: `world-de_ancient-*.txt` (209 lighting entities) and
-`world-de_ancient_night-*.txt` (308). Findings that decide where a real night
-look can come from:
-
-| field | day | night |
-|---|---|---|
-| `C_EnvSky.m_vTintColor` | `ffffffff` | `ffffffff` (white) |
-| `C_EnvSky.m_vTintColorLightingOnly` | 0 | 0 |
-| `C_EnvCombinedLightProbeVolume.m_Entity_Color` | white | white |
-| `m_Entity_flBrightness` | 1.0 | 1.0 |
-| `C_GradientFog.m_fogColor` | `c5ccd9` | `7d9dd4` |
-| `m_flFogMaxOpacity` | 0.4 | 0.7 |
-| `m_flFogEndDistance` | 4000 | 3000 |
-| `m_flFogEndHeight` | 600 | 400 |
-| `m_flFogFalloffExponent` | 1.4 | 2.0 |
-| `C_PostProcessingVolume` min/max exposure | 0.8..1.0 / 1.0..1.7 | 0.8..1.0 / 1.0..1.1 |
-| `C_BarnLight` / `C_RectLight` / `C_OmniLight` instances | 15 / 53 / 23 | 48 / 102 / 40 |
-
-So **the reference night is not made by entities**: the sky is untinted, the
-probe volume is at full white brightness, no `C_GlobalLight` /
-`C_LightDirectionalEntity` / `C_TonemapController2` instance exists on either
-map, and `m_hTonemapController` is `0xffffffff`. The darkness lives in the
-baked lightmaps of that map and in its own night sky *material*
-(`m_hSkyMaterial`); none of that can be copied to another map. The ten
-`C_LightEnvironmentEntity` instances are position-only on the client (the
-class has no fields), so the sun cannot be written on such maps either.
-
-Consequences for night mode:
-
-- the tonemap-controller option can never do anything on these maps (there is
-  no controller entity and the camera handle is null);
-- lamps are *on* in the reference night map, and their baked glow is part of
-  the lightmap, so "remove light sources" is not how a night look is made;
-- the portable levers are the sky tint (works, see `ForceUpdateSkybox`), the
-  gradient fog and `C_EnvCubemapFog` (neither is baked), and exposure;
-- the reference does not crush exposure (min 0.8, max 1.0–1.1), which is why
-  the old `min == max == 0.15` clamp read as a black overlay.
-
-### World lighting (`night_mode.walls/light`)
-
-The world-lighting pass has two independent controls:
-
-- `night_mode.walls_color` tints the static aggregate surfaces through the
-  per-instance colour of each `C_AggregateSceneObject` (`m_nCount` at `+0x138`,
-  `m_pData` at `+0x140`, per-instance RGBA at `data + i * 0x38 + 0x30`, plus
-  the mirrored `+0x150`/`+0x158`/`0x50`/`+0x28` vector; only the three colour
-  bytes are written) and drives the exposure/tonemap EV. The
-  originals are cached so disabling night mode restores them, and the cache is
-  dropped without restore on a map change. Animatable objects and sky/sun
-  materials are skipped. A cached object is re-checked through its first
-  instance every frame, so a rebuilt object that overwrote the colour is
-  retinted instead of skipped forever. Writing the `CBaseSceneData` mesh colour
-  at `+0x50` does nothing for world surfaces on this build. The same
-  `walls_color` tint is written into the per-object light-data vectors from the
-  slot-8 hook (see lever 5), which is what reaches the baked half of the map.
-- `night_mode.light_color` is a **screen filter**, not a scene light:
-  `ui::egui::filter` paints one translucent rectangle over the whole frame on a
-  background layer before the ESP. Brightness sets the strength
-  (`(1 - luminance) * 0.5` alpha), so white is a no-op and dark picks a strong
-  tint. `runtime` passes a neutral `[1, 1, 1]` to `apply_night_mode`, so the
-  probes, lamps, `C_GlobalLight` colour and the sky light are not tinted twice;
-  the sun dimming, cloud removal and exposure still run. The old
-  light-data/global-light colour paths remain in the code but receive white.
-
-The `r_directlighting` / `r_indirectlighting` cvars are **not** a usable scale:
-they are integer toggles (value `1`), and their live `ConVar` objects are
-created on the heap at runtime. The modules contain neither a pointer nor a
-relocation to the name strings, so resolving them from inside the game means
-walking the heap. That is what `ebolb-diag --cvars` does read-only outside the
-game.
-
-The darkness of a real night map lives in its baked lightmaps. The static
-aggregate per-instance colour scales the surfaces that read them, the slot-8
-light-data hook tints the baked light entries themselves, and the probe volumes
-scale the dynamic ambient; the global scene light-data queue is kept neutral.
-
-`Tonemap controller` was removed from the menu: neither reference map has a
-`C_TonemapController2` instance and the camera handle is `0xffffffff`, so the
-option could never do anything there.
-
-The night fog now copies the reference geometry (`end 3000`, height fog
-`-200..400`, `maxOpacity 0.7`, `falloff 2.0`) with a colour matched to our sky
-tint, and the cubemap fog fades the distance into that sky (`start 0`,
-`opacity 0.85`, `LOD bias 0.5`). The clip-space darkness of the world itself
-still needs a render-side multiplier — see the notes on `libscenesystem`.
+Dump with night mode **off**: the feature overwrites the fields the diff is
+meant to compare. Two dumps of the same map at different spots also differ in
+pointer/handle noise, so compare field values and only inspect hex where a
+value differs structurally. No `world-*.txt` dumps are checked in.
 
 ## Particle recolour
 
-`game/particle_hook.rs` tints impact, explosion and fire effects. The engine
-submits every live `CParticleCollection` through one routine in
-`libparticles.so` (`+0x2c4590` on the 2026-12 build); the render context it
-receives carries an RGBA multiplier at `+0x20`, and the routine multiplies it
-with the material's definition colour before building the draw command. Writing
-`context+0x20..0x2c` before the original runs therefore tints the whole effect
-without creating materials.
+`src/game/particle_hook.rs` tints impact, explosion and fire effects. The
+engine submits every live `CParticleCollection` through one routine in
+`libparticles.so`; its render context carries a colour multiplier at
+`+0x20`, and the routine multiplies that with the material's definition colour
+before building the draw command. Writing `context+0x20..+0x2c` before the
+original runs tints the whole effect without creating materials.
 
-The routine is called from exactly one site inside the recursive render walk
-(`call` at `+0x2c560c`). The hook patches that `call rel32`, not the function
-prologue: the body stays intact, so the hook calls it directly and no
-instruction has to be relocated. The call site is far outside `rel32` reach of
-this library, so `platform::alloc_executable_near` reserves an RWX page in a
-`/proc/self/maps` gap within ±2 GiB and installs `movabs rax, hook; jmp rax`
-there before the call is redirected. `install()` validates the target
-prologue (`55 48 89 E5 41 57 49 89 FF 41 56 49 89 F6`) and refuses the patch
-otherwise. `uninstall()` writes the original displacement back.
+The submit routine has exactly one call site inside the recursive render walk.
+The hook patches that `call rel32`, not the function prologue: the body stays
+intact, so the hook calls it directly and no instruction needs relocation.
+The call site is outside `rel32` reach of this library, so
+`platform::alloc_executable_near` reserves an RWX page in a `/proc/self/maps`
+gap within ±2 GiB and installs `movabs rax, hook; jmp rax` there (stub length
+16 bytes, allocation 32) before the call is redirected. `install()` validates
+the target prologue (`55 48 89 E5 41 57 49 89 FF 41 56 49 89 F6`) and refuses
+the patch otherwise. `uninstall()` writes the original displacement back.
 
-Effect name chain (confirmed on every live collection): `coll+0x18` is the
-owner wrapper, `+0x08` the shared definition handle, its first word the
-definition pointer, and the definition's first field a `.vpcf` path. Only names
-containing `.vpcf` are considered. Matching is case-insensitive: `explosion` /
-`explode` → explosion, then `impact` → impacts, then `fire` / `burning` /
-`molotov` / `incendiary` / `inferno` → fire. The first matched name of each
-category is logged once.
+Effect name chain: `coll+0x18` is the owner wrapper, `+0x08` the shared
+definition handle, its first word the definition pointer, and the definition's
+first field a `.vpcf` path. Only names containing `.vpcf` are considered.
+Matching is case-insensitive: `explosion`/`explode` -> explosion, then
+`impact` -> impacts, then `fire`/`burning`/`molotov`/`incendiary`/`inferno` ->
+fire. The first matched name of each category is logged once.
 
-The hook runs on the engine's particle worker threads, so it only reads
-atomics and never takes `SHARED`; `runtime::Shared::tick` publishes the menu
-colours with `configure(impacts, explosion, fire)` each frame (and the polling
-fallback does the same). Colors are `0..=1` RGB, packed to `0xRRGGBB` for the
-atomics and written as a multiplier with alpha `1.0`.
+The hook runs on particle worker threads, so it only reads atomics and never
+takes `SHARED`; `runtime::Shared::tick` publishes the menu colours with
+`configure(impacts, explosion, fire)` each frame, and the polling fallback does
+the same. Colours are `0..=1` RGB, packed to `0xRRGGBB` for the atomics and
+written as a multiplier with alpha `1.0`. Only impacts, explosion and fire are
+handled here; smoke is recoloured through the entity field described in the
+night-mode section.
 
-The signature is `patterns::PARTICLE_RENDER_CALL` and is registered in
+The signature is `patterns::PARTICLE_RENDER_CALL`, registered in
 `cs2::catalog` under `ModuleId::Particles` (`libparticles.so`,
 `particle_render_call`). The dumper writes it as `particles_address`; `build.rs`
-ignores that kind like the panorama/schema entries, because the runtime resolves
-it live. `ebolb-diag --module libparticles.so` reports the call RVA.
+ignores that kind like the panorama/schema entries because the runtime
+resolves it live. `ebolb-diag --module libparticles.so` reports the call RVA;
+concrete RVAs are build-specific and must not be hardcoded here.
 
 ## Aimbot
 
-Ported from deadlocked's `cs2/features/combat/aimbot_math.rs` + target selection. External
-deadlocked converts the angle delta into uinput mouse deltas in a loop; this
-build writes one smoothed step directly to the local pawn's `v_angle`,
-`m_angEyeAngles` **and** `CCSGOInput::m_angViewAngles` per game-thread tick.
-The input copy matters: `CreateMove` can rebuild the command from it and
-overwrite `v_angle`. It is a no-op on the polling thread.
+Ported from deadlocked's `cs2/features/combat/aimbot_math.rs` plus target
+selection. External deadlocked converts the angle delta into uinput mouse
+deltas in a loop; this build writes one smoothed step directly to the local
+pawn's `v_angle`, `m_angEyeAngles` **and** `CCSGOInput::m_angViewAngles` per
+game-thread tick. The input copy matters because `CreateMove` can rebuild the
+command from it and overwrite `v_angle`. Writing is a no-op on the polling
+thread.
 
-## Triggerbot and RCS
+`AimbotState` holds `step`, `target` and `previous_aim_punch`;
+`clear_target()` keeps the punch baseline. Bone points use `MAX_BONES=96`;
+`commit_angles(..., CommitMode::Direct)` writes the smoothed step and calls
+`recoil.sync_punch(...)` after the write. Failed/dynamic weapon reads map to
+`WeaponClass::Unknown`, and `disallowed()` disables aiming for that class. The
+source comment claiming unknown items are treated as ordinary guns is stale;
+the code is authoritative.
 
-`features/combat/triggerbot.rs` ports the crosshair checks from deadlocked and replaces
-the evdev mouse press with an in-place `CCSGOInput::CreateMove` vtable hook
-(index 6 on the current Linux build). The hook resolves
-`GetCurrentSequence(controller)` and `GetCUserCmdBySequenceNumber(controller,
-sequence)` from Linux signatures, then sets `IN_ATTACK` in `CUserCmd+0x60` and
-`+0x68` before calling the original. `CreateMove` copies both fields into the
-base command, so the game sees the press without a physical mouse. The
-triggerbot state machine runs on the game-thread tick and publishes a single
-atomic fire flag; the hook never takes the `SHARED` mutex.
-
-The same hook also carries the Misc → Auto Bhop module
-(`misc.auto_bhop`). It only activates while the physical space key is held
-(SDL scancode 44). While active the hook clears `IN_JUMP` from the command so
-the physical hold is swallowed, then ORs `IN_JUMP` in on alternating calls:
-the game only sees the cheat's own press/release taps. Its `misc.auto_strafe`
-flag additionally writes `CBaseUserCmdPB::m_flForwardMove`/`m_flSideMove`
-(`+0x50`/`+0x54`) perpendicular to the horizontal velocity while airborne
-(`m_fFlags & FL_ONGROUND == 0`, resolved from the live schema) without touching
-view angles; the side is chosen to keep the wish direction closest to the view
-forward. The movement bits (`0x20`/`0x40`) are set in `CBasePB::m_nHasBits`
-(`+0x08`).
-
-`features/combat/rcs.rs` ports recoil control to angle space: it reads the change in
-`m_pAimPunchServices` and writes the scaled delta to the view angles. Only the
-sensitivity conversion of the original mouse path is dropped (it cancels out);
-the velocity/acceleration model is kept. `features/combat/aimbot_math.rs` carries the
-ported `AccelTuning`, weighted history average, soft exponential clamp and
-bounded history recorder. Each axis has its own limits (`PITCH_TUNING`,
-`YAW_TUNING`, expressed in degrees per tick), scaled by
-`rcs.acceleration`, `rcs.accel_pitch` and `rcs.accel_yaw`; with
-`rcs.acceleration = 0` the whole correction is written in one tick. Residual
-movement is carried in `unaccounted`, and a momentarily empty punch read after
-the first shot reuses the previous sample instead of snapping back. RCS only
-runs while the aimbot is idle so the two features do not fight over the same
-field. `aimbot.pitch_scale` and `aimbot.yaw_scale` scale the aimbot's angle
-step per axis.
-
-When a feature publishes a command angle with `preserve_mouse`, the hook reads
-the live input angle right before the original `CreateMove`, lets it run, then
-reads the command view and folds `command_view - pre_input` into the published
-angle before re-asserting it. Folding against the pre-call input (instead of the
-angle the feature derived its correction from) avoids both losing the tick's
-mouse movement and counting the correction twice when the render-time write
-persists. Writing the stale absolute angle before/after the original was what
-discarded the player's look for as long as RCS kept correcting after a spray (it
-felt like the mouse sensitivity collapsed). `STRENGTH_GAIN = 2.0`, so the
-working full correction is `rcs.strength_* = 0.5` (the default); `1.0`
-overcompensates and pulls the view down.
+Targets are scored by `AimTargetingMode::Fov` or `AimTargetingMode::Distance`;
+bone points and target motion lead are applied before choosing the closest
+valid target. Smoothing is `(settings.smooth + 1.0).clamp(1.0, 20.0)`, with
+`pitch_scale`/`yaw_scale` per axis and inertia blended by
+`1.0 - settings.inertia.clamp(0.0, 1.0) * 0.5`. `aimbot.enabled` defaults to
+`true`; `enable_override=false`, `mode=hold`, `hotkey=none`,
+`target_friendlies=false`, `start_bullet=0`, `visibility_check=true`,
+`flash_check=true`, `fov=2.5`, `smooth=5.0`, `inertia=1.0`,
+`pitch_scale=1.0`, `yaw_scale=1.0`, `prediction_time=0.05`,
+`targeting_mode=fov`, `bones=[7,6,5,4,3,2,1]`, `fov_circle=true` and an empty
+`collision_mesh_path`. There is no `aimbot.distance_adjusted_fov` key.
 
 Required pawn/skeleton offsets come from `libschemasystem.so` at startup
 (`cs2/schema.rs`), with a built-in fallback for a closed/missing schema:
@@ -862,8 +719,7 @@ Required pawn/skeleton offsets come from `libschemasystem.so` at startup
 `CSkeletonInstance::m_modelState` and
 `CBodyComponentSkeletonInstance::m_skeletonInstance`. Optional fields (shots,
 flash, velocity, aim-punch, spotted, active-weapon item index) degrade
-gracefully when missing; a failed weapon read is treated as an ordinary gun
-rather than disabling the aimbot.
+gracefully when missing.
 
 `cs2/input.rs` finds `CCSGOInput` through RTTI: locate the `10CCSGOInput`
 type-name string, follow its `type_info`, choose the longest vtable and read
@@ -871,15 +727,15 @@ the object whose first qword points at it. This avoids hardcoded code
 signatures (the offsets file's signatures are Windows RVAs).
 
 `visibility_check` reads the live collision BVH from the game's `VPhysWorld`
-(`world/map/read.rs`, ported from deadlocked's `cs2/bvh.rs`) and checks each bone with
-`Bvh::has_line_of_sight`: eye position to bone. The BVH is built once after the
-map loads, on the polling thread; until it is available the check falls back to
-the game's `m_entitySpottedState::m_bSpottedByMask` flag. Penetration
+(`world/map/read.rs`, ported from deadlocked's `cs2/bvh.rs`) and checks each
+bone with `Bvh::has_line_of_sight`: eye position to bone. The BVH is built once
+after the map loads, on the polling thread; until it is available the check
+falls back to `m_entitySpottedState::m_bSpottedByMask`. Penetration
 (`estimate_penetration_damage`) is ported but not wired into the aimbot, so
 penetration fields stay absent from the config. FFA is exposed as
 `Snapshot::is_ffa`; when it is on, ESP, aimbot and triggerbot treat every
 other player as a target regardless of team. `target_friendlies` still
-controls friendly fire in normal modes. Two sources feed it:
+controls friendly fire in normal modes. Two sources feed FFA:
 
 - Deathmatch comes from `libmatchmaking.so`. The `CGameTypes` vtable getters
   read the static `ConVarRefAbstract` objects at `+0x39a200` (`game_type`) and
@@ -887,180 +743,327 @@ controls friendly fire in normal modes. Two sources feed it:
   `+0x58`. `game_type == 1 && game_mode == 2` is FFA. A background resolver
   validates the cached `ConVarData` name and falls back to a name scan for
   `game_type`/`game_mode` if an update moves the refs.
-- `mp_teammates_are_enemies` is ORed with the game-mode result, so custom
-  servers can enable FFA in any mode. The primary source is the static client
-  `ConVar` at `libclient.so +0x47715d0`: `ConVarData*` at `+0x08`, boolean at
-  `+0x58`. The game's own FFA check reads the same object (e.g. the getter at
-  `libclient.so +0x150a6a0`), so this value is what the HUD "Enemy" label uses.
-  The reader validates the `ConVarData` name before trusting the value. If the
-  static object is not registered, `cs2/cvar.rs` falls back to the `g_pCVar`
-  global (cheap sanity probe) and then to decoding `VEngineCvar0` from the
-  `CreateInterface` registration list, so a moved RVA does not break FFA. The
-  camera convar keeps the full layout check. If the server registers the convar
-  after the first scan, a throttled background retry resolves it without walking
-  the convar list on the game thread.
+- `mp_teammates_are_enemies` is ORed with the game-mode result. The primary
+  source is the static client `ConVar` at `libclient.so +0x47715d0`:
+  `ConVarData*` at `+0x08`, boolean at `+0x58`. The game's own FFA check reads
+  the same object, so this is the value the HUD “Enemy” label uses. The reader
+  validates the `ConVarData` name before trusting the value. If the static
+  object is not registered, `cs2/cvar.rs` falls back to the `g_pCVar` global
+  and then to decoding `VEngineCvar0` from the `CreateInterface` registration
+  list. A throttled background retry handles a convar registered after the
+  first scan without walking the convar list on the game thread.
+
+## Triggerbot and RCS
+
+`features/combat/triggerbot.rs` ports the crosshair checks from deadlocked and
+replaces the evdev mouse press with an in-place `CCSGOInput::CreateMove` vtable
+hook. The hook uses the resolved `CreateMove` slot (index 6 is a fallback),
+then resolves `GetCurrentSequence(controller)` and
+`GetCUserCmdBySequenceNumber(controller, sequence)` from Linux signatures, and
+sets `IN_ATTACK` in `CUserCmd+0x60` and `+0x68` before calling the original.
+`CreateMove` copies both fields into the base command, so the game sees the
+press without a physical mouse. The triggerbot state machine runs on the
+game-thread tick and publishes a single atomic fire flag; the hook never takes
+the `SHARED` mutex.
+
+Triggerbot settings include `enabled`, `mode`, `hotkey`, `target_friendlies`,
+`flash_check`, `scope_check`, `velocity_check`, `velocity_threshold`,
+`head_mode` (`off|on|smart`), `micro_adjust`, `micro_adjust_smooth`,
+`micro_adjust_fov`, `delay_min_ms`, `delay_max_ms`, `shot_duration_ms`,
+`after_shot_mode` (`off|constant|smart`) and `after_shot_delay_ms`. Defaults are
+disabled, hold mode, no hotkey, friendly fire off, all three checks on, velocity
+threshold 100, head mode off, micro adjust off with smooth 0 and FOV 3, delay
+100..200 ms, shot duration 200 ms, and after-shot mode off with 250 ms delay.
+
+The same hook carries the Misc -> Auto Bhop module (`misc.auto_bhop`). It only
+activates while the physical space key is held (SDL scancode 44), the menu is
+closed and the feature is enabled. While active the hook clears `IN_JUMP` from
+the command so the physical hold is swallowed, then ORs `IN_JUMP` in on
+alternating calls: the game only sees the cheat's own press/release taps.
+`misc.auto_strafe` additionally writes
+`CBaseUserCmdPB::m_flForwardMove`/`m_flSideMove` (`+0x50`/`+0x54`)
+perpendicular to the horizontal velocity while airborne (`m_fFlags &
+FL_ONGROUND == 0`, resolved from the live schema) without touching view
+angles; the side is chosen to keep the wish direction closest to view forward.
+The movement bits (`0x20`/`0x40`) are set in `CBasePB::m_nHasBits` (`+0x08`).
+`auto_bhop::tick` returns `IN_JUMP | IN_JUMP_CHANGED` for the alternating hold;
+on deactivation the hook releases the synthetic jump. Positive
+`m_flSideMove` means left; view basis forward is `(cos yaw, sin yaw)` and left
+is `(-sin yaw, cos yaw)`. Runtime shutdown calls `set_jump(false)` and
+`set_strafe(false, 0.0, 0.0)`.
+
+`features/combat/rcs.rs` ports recoil control to angle space: it reads the
+change in `m_pAimPunchServices` and writes the scaled delta to the view angles.
+Sensitivity conversion from the original mouse path is dropped because it
+cancels out; the velocity/acceleration model is kept.
+`features/combat/aimbot_math.rs` carries `AccelTuning`, the weighted history
+average, the soft exponential clamp and the bounded history recorder. Each axis
+has its own limits (`PITCH_TUNING`, `YAW_TUNING`, in degrees per tick), scaled
+by `rcs.acceleration`, `rcs.accel_pitch` and `rcs.accel_yaw`; with
+`rcs.acceleration = 0` the whole correction is written in one tick. Residual
+movement is carried in `unaccounted`, and a momentarily empty punch read after
+the first shot reuses the previous sample instead of snapping back. RCS runs
+alongside the aimbot and synchronizes the punch after the aimbot writes;
+`RcsState::sync_punch` re-bases it so the two features do not fight over the
+same field. It only acts after at least one bullet since reset.
+
+When a feature publishes a command angle with `preserve_mouse`, the hook reads
+the live input angle right before the original `CreateMove`, lets it run, then
+reads the command view and folds `command_view - pre_input` into the published
+angle before re-asserting it. Folding against the pre-call input avoids both
+losing the tick's mouse movement and counting the correction twice when the
+render-time write persists. Writing the stale absolute angle before/after the
+original discarded the player's look for as long as RCS kept correcting after a
+spray (it felt like the mouse sensitivity collapsed). `STRENGTH_GAIN = 2.0`, so
+the working full correction is `rcs.strength_* = 0.5` (the default); `1.0`
+overcompensates and pulls the view down. Polling ticks call
+`clear_command_angles()` and must not reset RCS state.
 
 ## Render hook
 
-- `CViewRender` instance comes from the `view_render` global.
-- Vtable index 4 (`OnRenderStart`). The entry is patched **in place**: the
-  `.data.rel.ro` page is made writable for one 8-byte store (`platform::protect`)
-  and restored to read-only. The object keeps its real vtable, so every other
-  virtual method still works.
-- Do **not** swap the object's vtable for a copied table. That was the old
-  design (16 entries) and it crashed the game with `segfault at 0 ip 0`:
-  `libclient+0x19a0410` does `call *0xa0(%rax)` (index 20) on the same object,
-  which read past our 128-byte copy and jumped to NULL. A core dump shows
-  `$rax` = the copy, `$rdi` = `[view_render]`, `$rip` = 0. Any fixed-size copy
-  is wrong; the real table is longer than 16 entries.
-- `ORIGINAL` is a single global atomic; it holds the real `OnRenderStart`
-  read from the table before patching. Re-installing on an already patched
-  entry is a no-op (`original == replacement`), which is what happens when a new
-  instance reuses the same vtable after a map load.
-- Installation happens from the startup thread; the entry write is atomic on
-  x86 (single aligned store).
-- The trampoline updates features *before* calling the original so glow/ESP see
-  the current frame.
-- If `view_render` is missing or the install fails, polling mode remains.
+- `CViewRender` comes from the `view_render` global. The instance changes on a
+  map load, so the runtime re-installs when the pointer changes.
+- Vtable index 4 is `OnRenderStart`. The entry is patched **in place**: the
+  `.data.rel.ro` page is made writable for one 8-byte store
+  (`platform::protect`) and restored to read-only. The object keeps its real
+  vtable, so every other virtual method still works.
+- Do **not** swap the object's vtable for a copied table. A short copy (the
+  old 16-entry test shape) crashed with `segfault at 0 ip 0` when the game
+  called a slot past the copy and jumped to NULL. Any fixed-size copy is
+  wrong. `VTABLE_ENTRIES=16` is only the size of the test's fake table.
+- `ORIGINAL` and `ENTRY` are atomics. `ORIGINAL` holds the real
+  `OnRenderStart` read before patching; re-installing on an already patched
+  entry is a no-op (`original == replacement`), which happens when a new
+  `CViewRender` instance reuses the same vtable.
+- Installation happens from the startup thread; the aligned entry store is
+  atomic on x86.
+- The replacement calls the original first, then `runtime::on_game_frame()`
+  and `game::light_hook::apply()`. The original-first order lets the game
+  refresh scene objects before chams/world tint are applied.
+- The runtime attempts the hook on the first loop iteration and checks it
+  every 2 seconds. If `hooked` and `last_tick` are both older than 2 seconds
+  (and the hook has had 2 seconds to run), it sets `hooked=false`, logs
+  `render hook stalled; falling back to polling`, and keeps ticking every
+  iteration.
+- If `view_render` is missing or installation fails, polling mode remains.
 
 ## Rendering status
 
 The HUD is a set of Panorama panels created by `src/ui/panorama/hud.rs`.
-Bomb timer and plant alert are built natively by `src/ui/panorama/native.rs`;
-the other HUD panels use `RunScript` and panel attributes. The settings menu and
-player ESP live in `src/ui/egui/`. No software rasterizer or draw list remains.
+Bomb timer, plant alert and defuse panels are built natively by
+`src/ui/panorama/native.rs`; the other HUD panels use `RunScript` and panel
+attributes. The settings menu, player ESP, grenade preview and night filter
+live in `src/ui/egui/`. No software rasterizer or draw list remains.
+
+`Panorama::update` rewrites the JS/DOM layer at `HUD_UPDATE_INTERVAL = 33 ms`
+(30 Hz), not every rendered frame, to keep relayout off the render-thread
+critical path. The egui overlay owns INSERT and the settings menu. It is hidden
+(`set_visible(false)`) when `needed()` is false: no menu open/animating, ESP
+off, grenade prediction off and not (in game and night mode on). The old
+Panorama menu attributes (`vk_menu_open`/`vk_menu_failed`) no longer exist; the
+menu is egui-only.
 
 The settings menu and player ESP are drawn by `hao-egui-overlay` on top of the
-Vulkan swapchain. Neither the menu nor the HUD uses the game's ImGui: verified
-live, `ImGui::Render` (`libscenesystem.so` vaddr `0x661b00`) is only reachable
-from the `CImGuiWrapper` tool path and was called **zero times** in 20 s. CS2
-draws with Vulkan; egui owns the menu/ESP and Panorama owns the HUD.
+Vulkan swapchain. Neither the menu nor the HUD uses the game's ImGui.
+`ImGui::Render` (`libscenesystem.so` vaddr `0x661b00`) has no in-tree caller
+outside the reference dump code; the live “zero calls in 20 s” observation is
+historical and is not re-checked by the test suite. CS2 draws with Vulkan; egui
+owns the menu/ESP and Panorama owns the HUD.
 
 The dump section (`imgui_address`, `src/cs2/imgui.rs`, `IMGUI_DUMPED`) stays as
-reference data — the offsets are correct — but nothing patches
-`libscenesystem.so` anymore.
+reference data but nothing patches `libscenesystem.so` anymore.
 
 ## Config schema
 
-Flat `key = value`; `#`/`;` comments; booleans `1/true/yes/on`.
-Existing keys:
+Flat `key = value`; `#`/`;` comments; booleans `1/true/yes/on`. The parser
+accepts the prefixes `chams.`, `night_mode.`, `impact_changer.` and
+`world_dump.`; unknown keys are reported once. Reload is mtime-based (no
+watcher). Save writes a temporary file and renames it. `ConfigStore::open(None)`
+keeps the config in memory.
 
 ```
 bomb_timer.enabled (false)
 bomb_timer.show_defuse_countdown (true)
 bomb_plant_alert.enabled (false)
 spectator_list.enabled (false)
+game_info.enabled (false)
+killfeed_preserver.enabled (false)
 esp.enabled (false)
+esp.size (1.0)
+esp.hide_teammates (false)
+esp.arrow_color_mode (player|team|custom)
+esp.arrow_color (#ffffff)
 esp.screen_width (1920)
 esp.screen_height (1080)
-aimbot.enabled (false), aimbot.enable_override (false),
-aimbot.mode (hold|toggle), aimbot.hotkey (none|mouse1|mouse2|mouse4|mouse5|
-  key:<sdl_scancode>|alt|ctrl|shift|space|tab|capslock),
-aimbot.target_friendlies (false), aimbot.distance_adjusted_fov (true),
-aimbot.start_bullet (0), aimbot.visibility_check (false),
-aimbot.flash_check (true), aimbot.fov (2.5), aimbot.smooth (5),
-aimbot.inertia (1), aimbot.pitch_scale (1), aimbot.yaw_scale (1),
-aimbot.prediction_time (0.05),
-aimbot.targeting_mode (fov|distance), aimbot.bones (head,neck,spine4..hip)
-misc.auto_bhop (false), misc.auto_strafe (false)
-night_mode.enabled (false),
-night_mode.walls_color (#8ca6e6), night_mode.light_color (#1f2942),
-night_mode.skybox_color (#1a2952), night_mode.skybox_map (empty = current map)
-impact_changer.enabled (false), impact_changer.shots (false),
-impact_changer.shots_color, impact_changer.explosion (false),
-impact_changer.explosion_color, impact_changer.fire (false),
-impact_changer.fire_color, impact_changer.smoke (false),
-impact_changer.smoke_color
-legacy night aliases still parsed: brightness, compensation, post_processing,
-tonemap_controller, sky, lights, light_intensity, world_light,
-depth_of_field_enabled, lightning_enabled, lightning_intensity,
-colorize_* (ignored)
-world_dump.enabled (true), world_dump.bind (key:66 = F9)
-chams.*:
-  enabled (false), players (true), only_enemies (true),
-  visible (true), invisible (false),
-  style (flat|metallic|glow|texture|othermodels, default flat),
-  color_mode (player|team|custom|visibility, default player),
-  player_blue (#409cff), player_green (#40dc40), player_yellow (#ffdc40),
-  player_orange (#ff9140), player_purple (#b464ff),
-  team_t (#ffa500), team_ct (#5aaaff), custom_color (#ff5050),
-  visible_color (#50ff78), invisible_color (#50ff78)
+debug.enabled (false)
+ui.language (en|ru)
+ui.scale (1.0, clamped 0.75..1.5)
+aimbot.enabled (true)
+aimbot.enable_override (false)
+aimbot.mode (hold|toggle)
+aimbot.hotkey (none|mouse1|mouse2|mouse3|mouse4|mouse5|key:<sdl_scancode>|alt|ctrl|shift|space|tab|capslock)
+aimbot.target_friendlies (false)
+aimbot.start_bullet (0)
+aimbot.visibility_check (true)
+aimbot.flash_check (true)
+aimbot.fov (2.5)
+aimbot.smooth (5.0)
+aimbot.inertia (1.0)
+aimbot.pitch_scale (1.0)
+aimbot.yaw_scale (1.0)
+aimbot.prediction_time (0.05)
+aimbot.targeting_mode (fov|distance)
+aimbot.bones (hip,spine1..spine4,neck,head,left/right shoulder/elbow/hand/hip/knee/foot)
+aimbot.fov_circle (true)
+aimbot.collision_mesh_path (empty)
+triggerbot.enabled (false)
+triggerbot.mode (hold|toggle)
+triggerbot.hotkey (same values as aimbot.hotkey)
+triggerbot.target_friendlies (false)
+triggerbot.flash_check (true)
+triggerbot.scope_check (true)
+triggerbot.velocity_check (true)
+triggerbot.velocity_threshold (100.0)
+triggerbot.head_mode (off|on|smart)
+triggerbot.micro_adjust (false)
+triggerbot.micro_adjust_smooth (0.0)
+triggerbot.micro_adjust_fov (3.0)
+triggerbot.delay_min_ms (100)
+triggerbot.delay_max_ms (200)
+triggerbot.shot_duration_ms (200)
+triggerbot.after_shot_mode (off|constant|smart)
+triggerbot.after_shot_delay_ms (250)
+rcs.enabled (false)
+rcs.strength_pitch (0.5)
+rcs.strength_yaw (0.5)
+rcs.acceleration (1.0, clamped 0.0..2.0)
+rcs.accel_pitch (1.0, clamped 0.05..4.0)
+rcs.accel_yaw (1.0, clamped 0.05..4.0)
+misc.auto_bhop (false)
+misc.auto_strafe (false)
+grenade_predict.enabled (false)
+night_mode.enabled (false)
+night_mode.walls_color (#8ca6e6)
+night_mode.light_color (#1f2942)
+night_mode.skybox_color (#1a2952)
+night_mode.skybox_preset (night|deep_night|dusk|dawn|default)
+night_mode.skybox_map (empty = current map)
+impact_changer.enabled (false)
+impact_changer.shots (false)
+impact_changer.shots_color (rgb)
+impact_changer.explosion (false)
+impact_changer.explosion_color (rgb)
+impact_changer.fire (false)
+impact_changer.fire_color (rgb)
+impact_changer.smoke (false)
+impact_changer.smoke_color (rgb)
+world_dump.enabled (true)
+world_dump.bind (key:66 = F9)
+chams.enabled (false)
+chams.players (true)
+chams.only_enemies (true)
+chams.visible (true)
+chams.invisible (false)
+chams.style (flat|metallic|glow|texture|othermodels)
+chams.color_mode (player|team|custom|visibility)
+chams.player_blue (#409cff)
+chams.player_green (#40dc40)
+chams.player_yellow (#ffdc40)
+chams.player_orange (#ff9140)
+chams.player_purple (#b464ff)
+chams.team_t (#ffa500)
+chams.team_ct (#5aaaff)
+chams.custom_color (#ff5050)
+chams.visible_color (#50ff78)
+chams.invisible_color (#50ff78)
 ```
 
-Colours accept `#rrggbb` or `rrggbb`; invalid values keep the previous value. Unknown keys are
-reported once. Reload is mtime-based (no watcher). Save is temp file + rename.
-`ConfigStore::open(None)` keeps the config in memory.
+Colours accept `#rrggbb` or `rrggbb`. Night-mode colours also accept three
+comma/space-separated floats in `0.0..=1.0`; invalid values keep the previous
+value. `night_mode.skybox_preset` is a colour preset, not a serialized field;
+the serializer writes only `enabled`, `walls_color`, `light_color`,
+`skybox_color` and a non-empty `skybox_map`.
+
+The removed night-mode switches (`walls_enabled`, `walls_brightness`,
+`ambient_enabled`, `ambient_intensity`, `skybox_enabled`, `skybox_3d_enabled`,
+`exposure`, `bloom_enabled`, `bloom_intensity`, `brightness`, `compensation`,
+`post_processing`, `tonemap_controller`, `depth_of_field_enabled`,
+`lightning_enabled`, `lightning_intensity`, the `colorize_*` keys, `sky`,
+`lights`, `world_light` and `light_intensity`) are accepted and ignored so old
+configs load.
 
 Profiles are the `*.cfg` files in `$HOME/ebolb/configs`. The settings menu lists
 them, switches the active file (reload and save follow it), and creates a new
 profile by copying the current settings. Names are bare stems: `.cfg` is
 optional and path separators are rejected. `ConfigStore` caches the sorted name
-list; the runtime refreshes it every 2 s and after a create.
+list; the runtime refreshes it every 2 seconds and after a create.
 
 ## Threading and safety
 
 - Game-thread mode is safe by construction; polling mode is not. Pointers
   (planted C4, entity chunks, weapon services) can be freed between reads.
-- Every pointer read out of game data is validated with
-  `platform::contains_readable(&platform::readable_ranges(), ...)` before it is
-  dereferenced. `readable_ranges()` caches `/proc/self/maps` for one second, so
-  this is cheap enough for the 60 Hz loop. `platform::find_module()` caches
-  `/proc/self/maps` lookups too (1 s for hits, 250 ms for misses); calling it
+- Not every game pointer read is independently validated. `platform::read`
+  only null-checks; callers use `platform::readable_ranges` and
+  `platform::contains_readable` before dereferencing pointers read out of game
+  data. `readable_ranges()` caches `/proc/self/maps`; `find_module()` caches
+  module lookups (1 s for hits, 250 ms for misses). Calling `find_module`
   uncached from `is_ffa` on every snapshot cost about 2.5 ms per tick. Do not
-  drop these checks: a single
-  bad identity pointer raised SIGSEGV in the game, which then wrote a multi-GB
-  core dump for minutes and looked like a dead freeze.
-- `CEntityIdentity` layout is confirmed from the game's own handle resolver:
+  drop the range checks: a single bad identity pointer previously raised
+  SIGSEGV in the game and produced a multi-GB core dump that looked like a
+  freeze.
+- `CEntityIdentity` layout is confirmed from the game's handle resolver:
   `index = handle & 0x7FFF`, chunk `= index >> 9` masked by `0x3F` (64 chunks),
   identity stride `0x70`, entity pointer at `+0x0`, handle (u32) at `+0x10`.
-  The handle itself is a 16-bit value at controller `+0xc8`.
+  The pawn handle is a `u32` at `+0x83c`; `+0xc8` is the body origin.
 - `abs_origin` is a scanned function pointer called as
   `extern "C" fn(usize) -> *const Vec3`; it must live inside the client module.
   It is `C_BaseEntity::GetAbsOrigin`-like: it reads `m_CBodyComponent` at
   `+0x4a0` and may call into the engine to refresh the scene node. **Never call
-  it (or any other game function) from the polling thread** — `Game::game_thread`
-  is false there and `players()` then reports `position: None`. Calling it from
-  the polling thread froze CS2 on the first tick: `~/ebolb/ebolb.log`
-  ended ~0.2 s after `runtime started`, before the ImGui detour had ever been
-  entered (`DETOUR_ENTRIES == 0`) and before the `CViewRender` hook installed.
+  it (or any other game function) from the polling thread.** Disassembly shows
+  it returns `&body->m_vecAbsOrigin` (`entity + 0x4a0`, then `body + 0xc8`), so
+  `Game::body_origin` reads those bytes directly and polling `players()` still
+  reports positions without calling the helper. Calling it from the polling
+  thread froze CS2 on the first tick.
 - Release uses `panic = "abort"`: a panic kills the game. Avoid `unwrap` in
   runtime paths.
 - A SIGSEGV in `libebolb.so` does not "hang" the game: CS2 then dumps core
   (`CoreDumping: 1`, all threads in `do_exit`). Check `coredumpctl list` /
-  `journalctl -k | grep segfault` before blaming the render hook.
-- The render hook runs arbitrary feature code on the render thread; keep ticks
-  short and never block on IO except the config mtime check.
-- Only the game thread may call game functions. The polling tick is read-only,
-  but it still produces positions: disassembling the scanned `GetAbsOrigin`
-  showed it just returns `&body->m_vecAbsOrigin` (`entity + 0x4a0`, then
-  `body + 0xc8`), so `Game::body_origin` reads those bytes directly instead of
-  calling the helper. The render hook stays the safer mode and is attempted on
-  the first loop iteration, not after 2 s.
+  `journalctl -k | grep segfault` before blaming the render hook. Core dumps
+  are disabled at startup (`RLIMIT_CORE=0` plus `PR_SET_DUMPABLE=0`).
+- The render hook runs feature code on the render thread; keep ticks short and
+  never block on IO except the config mtime check. Blocking IO remains in
+  profile select/create/save and world dump.
+- Only the game thread may call game functions. The render hook is the safer
+  mode and is attempted on the first loop iteration.
 
 ## Tests (what they cover)
 
 - `pattern`: parse, invalid bytes, first match, end-of-buffer, count,
   `scan_segments` counts/offset/missing, `ScanResult` abs/offset/address.
-- `config`: round-trip incl. chams settings/style, comments/unknown keys, hue
-  clamp, color-mode names, atomic save.
-- `cs2`: diagnostics classification and JSON escaping.
-- `game`: offset add, w2s center/behind/NDC corners.
+- `config`: round-trip including chams and night settings, comments/unknown
+  keys, colour clamping, enum/alias parsing, atomic save, profiles.
+- `cs2`: diagnostics classification and JSON escaping, cvar decoding, schema
+  helpers.
+- `game`: offset add, w2s centre/behind/NDC corners.
 - `particle_hook`: effect-name classification, colour packing, relative call
   target and prologue checks.
-- `hooks`: VMT swap/restore and range check.
-- `render_hook`: installs a replacement on a fake vtable and chains the original.
+- `render_hook`: installs a replacement on a fake vtable and chains the
+  original.
 - `features`: bomb timer, plant alert, spectator list, ESP gating, chams
-  filters/colors, HSB primaries, health interpolation, player hue with team
-  fallback, fallback for unknown enemy. Split into `combat`, `esp`, `hud`,
-  `world` and `misc` by menu tab.
+  filters/colours, HSB primaries, health interpolation, player hue with team
+  fallback, unknown-enemy fallback, auto bhop/strafe, grenade prediction, night
+  mode.
 - `ui::panorama`: HUD empty frame, player info in world, weapon/bombsite
-  mapping, timer/alert text, spectator avatars/names, shared attribute names.
+  mapping, timer/alert/defuse text, spectator avatars/names, native bomb
+  panels, shared attribute names.
 - `ui::egui`: menu tabs/keys/role toggles and the egui player ESP.
 - `platform::linux`: attaches to self, reads its own ELF magic, and reserves
   executable memory within relative-branch reach.
 
-Nothing tests real game memory, material creation, the `DrawArray` vtable patch
-or the particle call-site patch in a live process.
+`cargo test --all-targets` currently reports **193 library tests + 5
+`ebolb-diag` tests pass**. Nothing tests real game memory, native material
+creation, the DrawArray/GeneratePrimitives vtable patches or the particle
+call-site patch in a live process.
 
 ## Gotchas
 
@@ -1068,11 +1071,12 @@ or the particle call-site patch in a live process.
   data (the engine's own world-to-screen reads `m[0][0..3]` from that address
   and a getter returns `&global`). Read it at the resolved address; treating it
   as a pointer made `Game::view_matrix` return `None` and nothing projected.
-
 - `Pattern::find` anchors on the first concrete byte and searches only up to
   `last_start`; a previous off-by-one caused a slice panic.
-- `ScanResult` can only read `add` bytes inside the matched pattern; a spec
-  must include the bytes it reads after `add`.
+- `ScanResult::remaining()` is bounded by `found`. In `scan_segments`, `found`
+  is the rest of the segment, so a spec may read past the signature bytes; the
+  old claim that only `add` bytes inside the matched pattern are readable is
+  wrong. `ScanResult` still limits reads to the buffer it was given.
 - `PatternSpec::abs(n)` takes the distance from the displacement field to the
   end of the instruction, not the instruction length. Copying Osiris'
   `.abs(5)` onto the `E8 rel32` in `SET_STYLE_PROPERTY` resolved it to the
@@ -1084,12 +1088,42 @@ or the particle call-site patch in a live process.
 - `Module::segment_bytes` ties a borrowed slice to the module reference.
 - `Player::entity_index` is the raw handle index, not an array index.
 - Release strips symbols.
-- There is no `LICENSE` file (deleted before the rewrite); upstream Osiris is
-  MIT and `Cargo.toml` declares MIT. Restore the license if publishing.
+- `#![allow(dead_code)]` in `lib.rs` is intentional.
+- Linux-only crate: non-Linux targets fail with `compile_error!` in `lib.rs`.
+- `entry.rs` is gated with `not(test)` and skipped by `ebolb-diag`/
+  `ebolb-dumper` (exe name or `EBOLB_DIAG`). Keep that guard if a binary is
+  renamed.
+- `build.rs` parses `dumper/offsets.txt` (override with `$EBOLB_OFFSETS`) into
+  `OUT_DIR/offsets.rs`; it embeds only client `address`/`offset` plus
+  `imgui_address`.
+- The checked-in `dumper/offsets.txt` says `modules: 4` because
+  `libparticles.so` was not loaded during that run; the dumper scans all five
+  catalog modules when they are loaded.
+- `LICENSE` exists, is tracked and is MIT. Upstream Osiris is MIT; keep the
+  attribution.
+- `ImGui::Render` has no in-tree caller outside the reference dump code.
+- `features/esp/chams.rs` has a stale top comment that describes material
+  swapping during `DrawArray`; the primary player path is
+  `GeneratePrimitives`.
+- `Aimbot`'s `WeaponClass::Unknown` comment is stale: unknown/failed weapon
+  reads are disallowed by the code.
+- The killfeed config comment says “local player's own” notices, but the
+  implementation preserves every current-round `DeathNotice_Killer` notice.
+- `apply_post_process` still multiplies walls by `view.light_color`; runtime
+  passes the neutral clone, so `light_color` remains a screen filter.
 
 ## Remaining upstream features (not ported)
 
-Chams for non-player entities, ImGui rendering, entity class
-lookup/names, ConVars, client mode hooks,
-inline hooks, SDL PeepEvents, DefusingAlert, PostRoundTimer,
-PlayerInfoInWorld, SniperRifles, custom allocator.
+Audit this list before extending it; the old version mixed already-ported
+features into it. Known missing from the current tree:
+
+- chams for weapons, bombs, grenades, defuse kits and hostages (players only);
+- `PostRoundTimer`;
+- `SniperRifles` HUD;
+- an SDL `PeepEvents` input hook (input is sampled through SDL/X11 instead);
+- a custom allocator;
+- the game's ImGui renderer (egui replaced it).
+
+Already present: ConVars/FFA, schema/entity class-name lookup, native
+`DefusingAlert`, `PlayerInfoInWorld`/ESP, and inline call-site patches for the
+particle submit call and scene-object vtable slots.
