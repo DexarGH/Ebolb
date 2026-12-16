@@ -527,16 +527,7 @@ impl Shared {
             // on the render hook.
             if game_thread {
                 let night_start = Instant::now();
-                // `light_color` is now a screen filter (egui overlay), so the
-                // world entities are written with a neutral light colour: the
-                // sun keeps its dimming and the clouds stop, but probes, lamps
-                // and the sky light are not tinted twice on top of the filter.
-                let neutral_night = self.frame.night_mode.as_ref().map(|view| {
-                    let mut view = view.clone();
-                    view.light_color = [1.0; 3];
-                    view
-                });
-                game.apply_night_mode(neutral_night.as_ref(), &mut self.night_mode);
+                game.apply_night_mode(self.frame.night_mode.as_ref(), &mut self.night_mode);
                 profile::record("world.night_mode", "apply", night_start.elapsed());
                 game.apply_impact_changer(self.frame.impact_changer.as_ref(), &mut self.night_mode);
                 // The baked scene light-data queue is shared by static and
@@ -550,16 +541,15 @@ impl Shared {
                     1.0,
                     [1.0; 3],
                 );
-                // `walls_color` is the per-instance colour of the static
-                // aggregate objects (the only colour world shaders read):
-                // animatable objects and sky/sun materials are skipped, so it
-                // cannot bleed onto players, chickens or the sun. `light_color`
-                // no longer multiplies it: it is a separate screen filter.
+                // `walls_hsv` + overlay transparency is the per-instance colour
+                // of the static aggregate objects (the only colour world
+                // shaders read): animatable objects and sky/sun materials are
+                // skipped, so it cannot bleed onto players or the sun.
                 crate::game::chams_hook::set_world_tint(
                     self.frame
                         .night_mode
                         .as_ref()
-                        .map(|view| view.walls_color),
+                        .map(|view| (view.walls_hsv, view.overlay_transparency)),
                 );
             }
         }

@@ -838,6 +838,15 @@ fn exposure_window(exposure: f32) -> (f32, f32) {
     (exposure * 0.75, exposure * 1.2)
 }
 
+/// Target exposure for a night-mode view. `exposure` is a multiplier on the
+/// luminance-derived EV trim.
+fn night_exposure_for_view(view: &crate::features::NightModeView) -> f32 {
+    let walls = view.walls_rgb();
+    let luminance =
+        (0.2126 * walls[0] + 0.7152 * walls[1] + 0.0722 * walls[2]).clamp(0.02, 1.0);
+    night_exposure(luminance.log2()) * view.exposure.clamp(0.05, 8.0)
+}
+
 /// Packs four floats the way the game's attribute setter expects them: two
 /// `double`s holding the same 16 bytes.
 fn pack_attribute(values: [f32; 4]) -> (f64, f64) {
@@ -1660,13 +1669,11 @@ impl<'offsets> Game<'offsets> {
             return;
         };
 
-        let Some(view) = view else {
+        let Some(view) = view.filter(|view| view.enabled) else {
             self.restore_night_sky(lighting, state);
             self.restore_night_global_light(lighting, state);
             self.restore_night_lamps(lighting, state);
             self.restore_night_probes(lighting, state);
-            self.restore_night_fog(lighting, state);
-            self.restore_night_cubemap_fog(lighting, state);
             state.unmount_sky();
             if let Some(world) = self.offsets.world.as_ref().filter(|world| world.is_ready()) {
                 self.restore_post_process(world, state);
@@ -1675,26 +1682,22 @@ impl<'offsets> Game<'offsets> {
             return;
         };
 
+        let neutral_light = [1.0; 3];
         let sky_start = Instant::now();
         self.apply_night_sky(
             lighting,
             state,
-            color_rgba(view.skybox_color, 1.0),
-            color_rgba(view.light_color, 1.0),
+            color_rgba(view.skybox_tint, 1.0),
+            [255; 4],
             &view.skybox_map,
         );
         crate::core::profile::record("night_mode", "sky", sky_start.elapsed());
 
         let global_start = Instant::now();
-        self.apply_night_global_light(lighting, state, view.light_color);
-        self.apply_night_lamps(lighting, state, view.light_color);
-        self.apply_night_probes(lighting, state, view.light_color);
+        self.apply_night_global_light(lighting, state);
+        self.apply_night_lamps(lighting, state, neutral_light);
+        self.apply_night_probes(lighting, state, neutral_light);
         crate::core::profile::record("night_mode", "global_light", global_start.elapsed());
-
-        let fog_start = Instant::now();
-        self.apply_night_fog(lighting, state, color_rgba(view.skybox_color, 0.6));
-        self.apply_night_cubemap_fog(lighting, state);
-        crate::core::profile::record("night_mode", "fog", fog_start.elapsed());
 
         let exposure_start = Instant::now();
         if let Some(world) = self.offsets.world.as_ref().filter(|world| world.is_ready()) {
@@ -2055,8 +2058,8 @@ impl<'offsets> Game<'offsets> {
         lighting_color: [u8; 4],
         skybox_map: &str,
     ) {
-        let sky_material = if !skybox_map.is_empty() && lighting.sky.sky_material > 0 {
-            self.night_sky_material(skybox_map, state)
+        let sky_material = if !skybox_map.trim().is_empty() && lighting.sky.sky_material > 0 {
+            self.night_sky_material(skybox_map.trim(), state)
         } else {
             state.unmount_sky();
             None
@@ -2133,7 +2136,7 @@ impl<'offsets> Game<'offsets> {
                         );
                     }
                 }
-                None if skybox_map.is_empty() => {
+                None if skybox_map.trim().is_empty() => {
                     if let (Some(material), Some(_applied)) =
                         (original.material, target.applied_material.take())
                     {
@@ -2231,7 +2234,6 @@ impl<'offsets> Game<'offsets> {
         &self,
         lighting: &crate::cs2::schema::LightingOffsets,
         state: &mut NightModeState,
-        light_color: [f32; 3],
     ) {
         let Some(target) = state.global_light.as_mut() else {
             return;
@@ -2277,45 +2279,28 @@ impl<'offsets> Game<'offsets> {
             return;
         }
 
-        // `light_color` is the colour of the light itself. The sun keeps its
-        // colour and a fraction of its intensity, so the pick shows up in the
-        // sun rays and on every surface they hit. The wall lightmaps are
-        // tinted separately through `walls_color`.
-        let color = color_rgba(light_color, 1.0);
-        let luminance = (0.2126 * light_color[0] + 0.7152 * light_color[1] + 0.0722 * light_color[2])
-            .clamp(0.02, 1.0);
-        let scale = (original.light_scale * luminance.sqrt() * 0.5).clamp(0.0, 1000.0);
-        // The three ambient colours are the light the map keeps in shadow.
-        // Tinting them with the same hue is what extends the pick past the
-        // directionally lit half; without it the shadowed geometry keeps the
-        // baked daytime ambient. The brightest channel stays full, so the
-        // ambient keeps its brightness while only its hue shifts.
-        let hue = crate::game::light_hook::hue_tint(light_color);
-        let ambient = |value: [u8; 4]| -> [u8; 4] {
-            [
-                (f32::from(value[0]) * hue[0]).round().clamp(0.0, 255.0) as u8,
-                (f32::from(value[1]) * hue[1]).round().clamp(0.0, 255.0) as u8,
-                (f32::from(value[2]) * hue[2]).round().clamp(0.0, 255.0) as u8,
-                value[3],
-            ]
-        };
+        // The sun keeps its colour at half intensity while the wall
+        // lightmaps are tinted separately through `walls_hsv`.
         let light = &light;
         self.write_field::<[f32; 3]>(entity, light.angles, [28.0, 140.0, 0.0]);
-        self.write_field::<[u8; 4]>(entity, light.light_color, color);
-        self.write_field::<[u8; 4]>(entity, light.ambient1, ambient(original.ambient1));
-        self.write_field::<[u8; 4]>(entity, light.ambient2, ambient(original.ambient2));
-        self.write_field::<[u8; 4]>(entity, light.ambient3, ambient(original.ambient3));
-        self.write_field::<f32>(entity, light.light_scale, scale);
+        self.write_field::<[u8; 4]>(entity, light.light_color, [255; 4]);
+        self.write_field::<f32>(
+            entity,
+            light.light_scale,
+            (original.light_scale * 0.5).clamp(0.0, 1000.0),
+        );
         self.write_field::<f32>(entity, light.cloud_scale, 0.0);
         self.write_field::<f32>(entity, light.cloud1_speed, 0.0);
         self.write_field::<f32>(entity, light.cloud2_speed, 0.0);
 
         if !NIGHT_SUN_LOGGED.swap(true, Ordering::Relaxed) {
             logging::info(format!(
-                "night mode: env_global_light entity={entity:#x} color@{:#x} scale@{:#x} original_scale={} color={color:?} scale={scale} ambient={:?}/{:?}/{:?}",
+                "night mode: env_global_light entity={entity:#x} color@{:#x} scale@{:#x} original_scale={} color={:?} scale={} ambient={:?}/{:?}/{:?}",
                 light.light_color,
                 light.light_scale,
                 original.light_scale,
+                [255u8; 4],
+                original.light_scale * 0.5,
                 original.ambient1,
                 original.ambient2,
                 original.ambient3
@@ -2502,6 +2487,7 @@ impl<'offsets> Game<'offsets> {
         &self,
         lighting: &crate::cs2::schema::LightingOffsets,
         state: &mut NightModeState,
+        density: f32,
         color: [u8; 4],
     ) {
         let Some(target) = state.fog.as_mut() else {
@@ -2543,7 +2529,11 @@ impl<'offsets> Game<'offsets> {
         self.write_field::<u8>(entity, lighting.fog.height_fog_enabled, 1);
         self.write_field::<f32>(entity, lighting.fog.start_height, -200.0);
         self.write_field::<f32>(entity, lighting.fog.end_height, 400.0);
-        self.write_field::<f32>(entity, lighting.fog.max_opacity, 0.7);
+        self.write_field::<f32>(
+            entity,
+            lighting.fog.max_opacity,
+            density.clamp(0.0, 1.0),
+        );
         self.write_field::<f32>(entity, lighting.fog.falloff, 2.0);
         self.write_field::<f32>(entity, lighting.fog.vertical_exponent, 1.5);
         self.write_field::<f32>(entity, lighting.fog.fade_time, 1.0);
@@ -2724,6 +2714,7 @@ impl<'offsets> Game<'offsets> {
         &self,
         lighting: &crate::cs2::schema::LightingOffsets,
         state: &mut NightModeState,
+        density: f32,
     ) {
         for target in &mut state.cubemap_fog {
             if !refresh_due(target.last_refresh, target.handle) {
@@ -2754,7 +2745,7 @@ impl<'offsets> Game<'offsets> {
             self.write_field::<f32>(entity, fog.height_end, 400.0);
             self.write_field::<f32>(entity, fog.height_exponent, 1.0);
             self.write_field::<f32>(entity, fog.lod_bias, 0.5);
-            self.write_field::<f32>(entity, fog.max_opacity, 0.85);
+            self.write_field::<f32>(entity, fog.max_opacity, density.clamp(0.0, 1.0));
             self.write_field::<u8>(entity, fog.active, 1);
             if !NIGHT_CUBEMAP_FOG_LOGGED.swap(true, Ordering::Relaxed) {
                 let opacity = self.field::<f32>(entity, fog.max_opacity);
@@ -3020,15 +3011,7 @@ impl<'offsets> Game<'offsets> {
         // offset so a dark pick dims the complete scene. `light_color` is
         // folded in as a scene-wide hue/brightness multiplier so the same
         // pick dims the baked surfaces, not just the direct-light queue.
-        let light = crate::game::light_hook::light_multiplier(view.light_color);
-        let walls = [
-            view.walls_color[0] * light[0],
-            view.walls_color[1] * light[1],
-            view.walls_color[2] * light[2],
-        ];
-        let luminance = (0.2126 * walls[0] + 0.7152 * walls[1] + 0.0722 * walls[2])
-            .clamp(0.02, 1.0);
-        let exposure = night_exposure(luminance.log2());
+        let exposure = night_exposure_for_view(view);
         if target.original.is_none() {
             target.original = self.read_post_process(volume, world);
         }
@@ -3302,15 +3285,7 @@ impl<'offsets> Game<'offsets> {
             state.tonemap = Some((controller, original));
         }
 
-        let light = crate::game::light_hook::light_multiplier(view.light_color);
-        let walls = [
-            view.walls_color[0] * light[0],
-            view.walls_color[1] * light[1],
-            view.walls_color[2] * light[2],
-        ];
-        let luminance = (0.2126 * walls[0] + 0.7152 * walls[1] + 0.0722 * walls[2])
-            .clamp(0.02, 1.0);
-        let exposure = night_exposure(luminance.log2());
+        let exposure = night_exposure_for_view(view);
         // A wide window keeps the contrast: the renderer can still adapt up in
         // dark rooms and down on bright surfaces, so the map does not split
         // into black and blown-out halves.

@@ -2347,16 +2347,25 @@ fn material_for(targets: &Targets, fallback: MaterialPair, color: [u8; 4], hidde
 
 /// World mesh tint used by night mode. `None` disables it.
 ///
-/// The colour is written to the per-instance colour of the static aggregate
-/// objects, which the world shaders multiply into the surface. Animatable
-/// objects and sky/sun meshes are skipped, so it only affects world surfaces.
-pub fn set_world_tint(color: Option<[f32; 3]>) {
-    let Some(color) = color else {
+/// Accepts the picked HSV and overlay transparency (`0` keeps the original
+/// textures, `1` paints the full HSV colour). The final RGB is written to the
+/// per-instance colour of the static aggregate objects, which the world
+/// shaders multiply into the surface. Animatable objects and sky/sun meshes
+/// are skipped, so it only affects world surfaces.
+pub fn set_world_tint(tint: Option<([f32; 3], f32)>) {
+    let Some((hsv, overlay)) = tint else {
         if WORLD_TINT.swap(0, Ordering::AcqRel) != 0 {
             restore_world_tint();
         }
         return;
     };
+    let rgb = crate::config::hsv_to_rgb(hsv);
+    let alpha = overlay.clamp(0.0, 1.0);
+    let color = [
+        1.0 - alpha + rgb[0] * alpha,
+        1.0 - alpha + rgb[1] * alpha,
+        1.0 - alpha + rgb[2] * alpha,
+    ];
     let r = (color[0].clamp(0.0, 1.0) * 255.0).round() as u32;
     let g = (color[1].clamp(0.0, 1.0) * 255.0).round() as u32;
     let b = (color[2].clamp(0.0, 1.0) * 255.0).round() as u32;

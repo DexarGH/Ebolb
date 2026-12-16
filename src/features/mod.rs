@@ -43,14 +43,30 @@ pub struct PlantAlertView {
     pub can_finish_arming_before_round_end: Option<bool>,
 }
 
-/// Night-mode colours. The runtime applies them to the scene light data, the
-/// world meshes and the sky/fog entities.
+/// Night-mode scene description. The feature only publishes it; the runtime
+/// writes the world material tint, lighting and sky entity.
 #[derive(Clone, Debug, PartialEq)]
 pub struct NightModeView {
-    pub walls_color: [f32; 3],
-    pub light_color: [f32; 3],
-    pub skybox_color: [f32; 3],
+    pub enabled: bool,
+    pub walls_hsv: [f32; 3],
+    pub overlay_transparency: f32,
+    pub exposure: f32,
     pub skybox_map: String,
+    pub skybox_tint: [f32; 3],
+}
+
+impl NightModeView {
+    /// Final RGB multiplied into the world meshes: the HSV pick mixed from
+    /// neutral white by `overlay_transparency` (0 keeps the textures).
+    pub fn walls_rgb(&self) -> [f32; 3] {
+        let rgb = crate::config::hsv_to_rgb(self.walls_hsv);
+        let alpha = self.overlay_transparency.clamp(0.0, 1.0);
+        [
+            1.0 - alpha + rgb[0] * alpha,
+            1.0 - alpha + rgb[1] * alpha,
+            1.0 - alpha + rgb[2] * alpha,
+        ]
+    }
 }
 
 /// Particle/smoke colours for the Impact changer module.
@@ -415,16 +431,24 @@ mod tests {
 
         let mut config = Config::default();
         config.night_mode.enabled = true;
-        config.night_mode.walls_color = [0.1, 0.2, 0.3];
-        config.night_mode.light_color = [0.4, 0.5, 0.6];
-        config.night_mode.skybox_color = [0.7, 0.8, 0.9];
+        config.night_mode.walls_hsv = [0.1, 0.2, 0.3];
+        config.night_mode.overlay_transparency = 0.5;
+        config.night_mode.exposure = 1.5;
         config.night_mode.skybox_map = "de_mirage".to_owned();
+        config.night_mode.skybox_tint = [0.7, 0.8, 0.9];
         NightMode::default().update(&config, &world(), &mut frame);
         let view = frame.night_mode.as_ref().unwrap();
-        assert_eq!(view.walls_color, [0.1, 0.2, 0.3]);
-        assert_eq!(view.light_color, [0.4, 0.5, 0.6]);
-        assert_eq!(view.skybox_color, [0.7, 0.8, 0.9]);
+        assert!(view.enabled);
+        assert_eq!(view.walls_hsv, [0.1, 0.2, 0.3]);
+        assert_eq!(view.overlay_transparency, 0.5);
+        assert_eq!(view.exposure, 1.5);
         assert_eq!(view.skybox_map, "de_mirage");
+        assert_eq!(view.skybox_tint, [0.7, 0.8, 0.9]);
+        let expected = crate::config::hsv_to_rgb([0.1, 0.2, 0.3]);
+        let walls = view.walls_rgb();
+        for index in 0..3 {
+            assert!((walls[index] - (0.5 + expected[index] * 0.5)).abs() < 1e-5);
+        }
     }
 
     #[test]

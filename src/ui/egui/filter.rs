@@ -1,16 +1,17 @@
 //! Full-screen night-mode colour filter.
 //!
-//! `light_color` is applied as one translucent rectangle over the whole frame
-//! instead of rewriting the map's baked light. The overlay composites with
-//! premultiplied alpha, so the rectangle mixes the scene toward the picked
-//! colour; the darker the pick, the stronger the filter. A bright pick (for
-//! example white) is a no-op.
+//! A black translucent rectangle is drawn over the whole frame instead of
+//! rewriting the map's baked light. The overlay composites with premultiplied
+//! alpha, mixing the scene halfway toward black.
 
 use egui::{Color32, Id, Order};
 
 use crate::config::Config;
 
-/// Alpha of the tint for a `light_color`, `None` when it would be invisible.
+/// Night mode always applies a black filter at half strength.
+const FILTER_COLOR: [f32; 3] = [0.0, 0.0, 0.0];
+
+/// Alpha of the tint for a filter colour, `None` when it would be invisible.
 fn filter_alpha(color: [f32; 3]) -> Option<u8> {
     let luminance =
         (0.2126 * color[0] + 0.7152 * color[1] + 0.0722 * color[2]).clamp(0.0, 1.0);
@@ -25,7 +26,7 @@ pub fn draw(ctx: &egui::Context, config: &Config, in_game: bool) {
     if !in_game || !config.night_mode.enabled {
         return;
     }
-    let color = config.night_mode.light_color;
+    let color = FILTER_COLOR;
     let Some(alpha) = filter_alpha(color) else {
         return;
     };

@@ -165,31 +165,31 @@ impl Default for ChamsSettings {
     }
 }
 
-/// Night mode: three colours and the sky source. Everything else (exposure,
-/// bloom, fog geometry, sun handling) is fixed so the feature stays simple.
+/// Night mode: world HSV material tint, exposure and skybox.
 #[derive(Clone, Debug, PartialEq)]
 pub struct NightModeSettings {
     pub enabled: bool,
-    /// Tint multiplied into the world geometry (walls, props, static meshes).
-    pub walls_color: [f32; 3],
-    /// Screen-filter colour. The darker the pick, the stronger the tint; a
-    /// bright pick (white) is a no-op.
-    pub light_color: [f32; 3],
-    /// Sky/fog tint.
-    pub skybox_color: [f32; 3],
-    /// Empty keeps the current map's sky material; otherwise a map id whose
-    /// `.vmat` sky material is loaded from the game VPKs.
+    /// World wall colour as HSV (`hue` wraps, `saturation`/`value` in `0..1`).
+    pub walls_hsv: [f32; 3],
+    /// `0` leaves the original textures, `1` applies the full HSV colour.
+    pub overlay_transparency: f32,
+    /// Exposure multiplier applied on top of the night-mode EV trim.
+    pub exposure: f32,
+    /// Map id whose `.vmat` sky material is loaded from the game VPKs.
     pub skybox_map: String,
+    /// Sky tint.
+    pub skybox_tint: [f32; 3],
 }
 
 impl Default for NightModeSettings {
     fn default() -> Self {
         Self {
             enabled: false,
-            walls_color: [0.55, 0.65, 0.9],
-            light_color: [0.12, 0.16, 0.26],
-            skybox_color: [0.1, 0.16, 0.32],
+            walls_hsv: rgb_to_hsv([0.55, 0.65, 0.9]),
+            overlay_transparency: 1.0,
+            exposure: 1.0,
             skybox_map: String::new(),
+            skybox_tint: [0.1, 0.16, 0.32],
         }
     }
 }
@@ -198,59 +198,94 @@ impl NightModeSettings {
     fn parse(&mut self, name: &str, value: &str) -> bool {
         match name {
             "enabled" => self.enabled = parse_bool(value),
-            "walls_color" => {
-                if let Some(color) = parse_color(value) {
-                    self.walls_color = color;
+            "walls_hsv" => {
+                if let Some(hsv) = parse_hsv(value) {
+                    self.walls_hsv = hsv;
                 }
             }
-            "walls_color_r" => {
-                self.walls_color[0] = parse_f32(value, self.walls_color[0]).clamp(0.0, 1.0)
+            "walls_hsv_h" => {
+                let hue = parse_f32(value, self.walls_hsv[0]);
+                let hue = if hue > 1.0 && hue <= 360.0 {
+                    hue / 360.0
+                } else {
+                    hue
+                };
+                self.walls_hsv[0] = hue.rem_euclid(1.0);
             }
-            "walls_color_g" => {
-                self.walls_color[1] = parse_f32(value, self.walls_color[1]).clamp(0.0, 1.0)
+            "walls_hsv_s" => {
+                self.walls_hsv[1] = parse_f32(value, self.walls_hsv[1]).clamp(0.0, 1.0)
             }
-            "walls_color_b" => {
-                self.walls_color[2] = parse_f32(value, self.walls_color[2]).clamp(0.0, 1.0)
+            "walls_hsv_v" => {
+                self.walls_hsv[2] = parse_f32(value, self.walls_hsv[2]).clamp(0.0, 1.0)
             }
-            "light_color" | "ambient_color" => {
+            "overlay_transparency" => {
+                self.overlay_transparency =
+                    parse_f32(value, self.overlay_transparency).clamp(0.0, 1.0)
+            }
+            "exposure" => {
+                self.exposure = parse_f32(value, self.exposure).clamp(0.05, 8.0);
+            }
+            "skybox_map" => self.skybox_map = value.trim().to_owned(),
+            "skybox_tint" | "skybox_color" => {
                 if let Some(color) = parse_color(value) {
-                    self.light_color = color;
-                }
-            }
-            "light_color_r" | "ambient_color_r" => {
-                self.light_color[0] = parse_f32(value, self.light_color[0]).clamp(0.0, 1.0)
-            }
-            "light_color_g" | "ambient_color_g" => {
-                self.light_color[1] = parse_f32(value, self.light_color[1]).clamp(0.0, 1.0)
-            }
-            "light_color_b" | "ambient_color_b" => {
-                self.light_color[2] = parse_f32(value, self.light_color[2]).clamp(0.0, 1.0)
-            }
-            "skybox_color" => {
-                if let Some(color) = parse_color(value) {
-                    self.skybox_color = color;
+                    self.skybox_tint = color;
                 }
             }
             "skybox_preset" => {
-                self.skybox_color = sky_preset_color(value).unwrap_or(self.skybox_color);
+                self.skybox_tint = sky_preset_color(value).unwrap_or(self.skybox_tint);
             }
-            "skybox_map" => self.skybox_map = value.trim().to_owned(),
-            // Removed switches. Old configs still load; the new controls are
-            // always active while night mode is on.
-            "walls_enabled"
+            // Legacy RGB wall colour: convert so old configs keep their look.
+            "walls_color" => {
+                if let Some(color) = parse_color(value) {
+                    self.walls_hsv = rgb_to_hsv(color);
+                }
+            }
+            "walls_color_r" => {
+                let mut rgb = hsv_to_rgb(self.walls_hsv);
+                rgb[0] = parse_f32(value, rgb[0]).clamp(0.0, 1.0);
+                self.walls_hsv = rgb_to_hsv(rgb);
+            }
+            "walls_color_g" => {
+                let mut rgb = hsv_to_rgb(self.walls_hsv);
+                rgb[1] = parse_f32(value, rgb[1]).clamp(0.0, 1.0);
+                self.walls_hsv = rgb_to_hsv(rgb);
+            }
+            "walls_color_b" => {
+                let mut rgb = hsv_to_rgb(self.walls_hsv);
+                rgb[2] = parse_f32(value, rgb[2]).clamp(0.0, 1.0);
+                self.walls_hsv = rgb_to_hsv(rgb);
+            }
+            // Removed settings. Old configs still load.
+            "light_color"
+            | "light_color_r"
+            | "light_color_g"
+            | "light_color_b"
+            | "ambient_color"
+            | "ambient_color_r"
+            | "ambient_color_g"
+            | "ambient_color_b"
+            | "sunlight_mode"
+            | "skybox_material"
+            | "clouds_color"
+            | "fog_enabled"
+            | "fog_density"
+            | "fog_color"
+            | "dof_enabled"
+            | "depth_of_field_enabled"
+            | "weather"
+            | "fullbright"
+            | "walls_enabled"
             | "walls_brightness"
             | "ambient_enabled"
             | "ambient_intensity"
             | "skybox_enabled"
             | "skybox_3d_enabled"
-            | "exposure"
             | "bloom_enabled"
             | "bloom_intensity"
             | "brightness"
             | "compensation"
             | "post_processing"
             | "tonemap_controller"
-            | "depth_of_field_enabled"
             | "lightning_enabled"
             | "lightning_intensity"
             | "colorize_impacts"
@@ -277,23 +312,89 @@ impl NightModeSettings {
         let _ = writeln!(output, "night_mode.enabled = {}", self.enabled);
         let _ = writeln!(
             output,
-            "night_mode.walls_color = {}",
-            format_color(self.walls_color)
+            "night_mode.walls_hsv = {}",
+            format_color(self.walls_hsv)
         );
         let _ = writeln!(
             output,
-            "night_mode.light_color = {}",
-            format_color(self.light_color)
+            "night_mode.overlay_transparency = {}",
+            self.overlay_transparency
         );
-        let _ = writeln!(
-            output,
-            "night_mode.skybox_color = {}",
-            format_color(self.skybox_color)
-        );
+        let _ = writeln!(output, "night_mode.exposure = {}", self.exposure);
         if !self.skybox_map.is_empty() {
             let _ = writeln!(output, "night_mode.skybox_map = {}", self.skybox_map);
         }
+        let _ = writeln!(
+            output,
+            "night_mode.skybox_tint = {}",
+            format_color(self.skybox_tint)
+        );
     }
+}
+
+/// Parses three HSV floats (hue may be `0..1` or `0..360` degrees).
+fn parse_hsv(value: &str) -> Option<[f32; 3]> {
+    let parts: Vec<&str> = value
+        .split([',', ' ', '\t'])
+        .filter(|part| !part.is_empty())
+        .collect();
+    if parts.len() != 3 {
+        return None;
+    }
+    let hue = parse_f32(parts[0], f32::NAN);
+    if !hue.is_finite() {
+        return None;
+    }
+    let hue = if hue > 1.0 && hue <= 360.0 {
+        hue / 360.0
+    } else {
+        hue
+    };
+    Some([
+        hue.rem_euclid(1.0),
+        parse_f32(parts[1], 0.0).clamp(0.0, 1.0),
+        parse_f32(parts[2], 0.0).clamp(0.0, 1.0),
+    ])
+}
+
+/// Converts RGB (`0..1` per channel) to HSV (`hue` in `0..1`).
+pub fn rgb_to_hsv(rgb: [f32; 3]) -> [f32; 3] {
+    let r = rgb[0].clamp(0.0, 1.0);
+    let g = rgb[1].clamp(0.0, 1.0);
+    let b = rgb[2].clamp(0.0, 1.0);
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let delta = max - min;
+    let hue = if delta <= f32::EPSILON {
+        0.0
+    } else if max == r {
+        ((g - b) / delta).rem_euclid(6.0) / 6.0
+    } else if max == g {
+        ((b - r) / delta + 2.0) / 6.0
+    } else {
+        ((r - g) / delta + 4.0) / 6.0
+    };
+    let saturation = if max <= f32::EPSILON { 0.0 } else { delta / max };
+    [hue.rem_euclid(1.0), saturation.clamp(0.0, 1.0), max]
+}
+
+/// Converts HSV (`hue` wraps, `saturation`/`value` in `0..1`) to RGB.
+pub fn hsv_to_rgb(hsv: [f32; 3]) -> [f32; 3] {
+    let h = hsv[0].rem_euclid(1.0) * 6.0;
+    let s = hsv[1].clamp(0.0, 1.0);
+    let v = hsv[2].clamp(0.0, 1.0);
+    let c = v * s;
+    let x = c * (1.0 - (h % 2.0 - 1.0).abs());
+    let m = v - c;
+    let (r, g, b) = match h as u32 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    [r + m, g + m, b + m]
 }
 
 fn sky_preset_color(name: &str) -> Option<[f32; 3]> {
@@ -1959,10 +2060,11 @@ mod tests {
             },
             night_mode: NightModeSettings {
                 enabled: true,
-                walls_color: [0.1, 0.2, 0.3],
-                light_color: [0.4, 0.5, 0.6],
-                skybox_color: [0.7, 0.8, 0.9],
+                walls_hsv: [0.55, 0.7, 0.8],
+                overlay_transparency: 0.75,
+                exposure: 1.5,
                 skybox_map: "de_ancient".to_owned(),
+                skybox_tint: [0.7, 0.8, 0.9],
             },
             impact_changer: ImpactChangerSettings {
                 enabled: true,
@@ -2046,24 +2148,40 @@ mod tests {
         assert!(config.killfeed_preserver_enabled);
         assert!(config.set_key("night_mode.enabled", "1"));
         assert!(config.night_mode.enabled);
+        assert!(config.set_key("night_mode.walls_hsv", "0.25,0.5,0.75"));
+        assert_eq!(config.night_mode.walls_hsv, [0.25, 0.5, 0.75]);
+        assert!(config.set_key("night_mode.walls_hsv_h", "90"));
+        assert_eq!(config.night_mode.walls_hsv[0], 0.25);
+        assert!(config.set_key("night_mode.walls_hsv_s", "0.8"));
+        assert_eq!(config.night_mode.walls_hsv[1], 0.8);
+        assert!(config.set_key("night_mode.overlay_transparency", "0.6"));
+        assert_eq!(config.night_mode.overlay_transparency, 0.6);
         assert!(config.set_key("night_mode.walls_color", "#102030"));
-        assert_eq!(config.night_mode.walls_color[0], 16.0 / 255.0);
-        assert!(config.set_key("night_mode.light_color", "#405060"));
-        assert_eq!(
-            config.night_mode.light_color,
-            [64.0 / 255.0, 80.0 / 255.0, 96.0 / 255.0]
-        );
+        let legacy = crate::config::hsv_to_rgb(config.night_mode.walls_hsv);
+        assert!((legacy[0] - 16.0 / 255.0).abs() < 1e-4);
+        assert!(config.set_key("night_mode.exposure", "1.5"));
+        assert_eq!(config.night_mode.exposure, 1.5);
+        assert!(config.set_key("night_mode.skybox_tint", "#708090"));
+        assert_eq!(config.night_mode.skybox_tint[2], 144.0 / 255.0);
         assert!(config.set_key("night_mode.skybox_color", "#708090"));
-        assert_eq!(config.night_mode.skybox_color[2], 144.0 / 255.0);
+        assert_eq!(config.night_mode.skybox_tint[2], 144.0 / 255.0);
         assert!(config.set_key("night_mode.skybox_map", "de_mirage"));
         assert_eq!(config.night_mode.skybox_map, "de_mirage");
         assert!(config.set_key("night_mode.skybox_preset", "dusk"));
+        // Removed settings are accepted from old configs but ignored.
+        assert!(config.set_key("night_mode.light_color", "#405060"));
+        assert!(config.set_key("night_mode.sunlight_mode", "override"));
+        assert!(config.set_key("night_mode.skybox_material", "materials/skybox/sky_night.vmat_c"));
+        assert!(config.set_key("night_mode.clouds_color", "#203040"));
+        assert!(config.set_key("night_mode.fog_enabled", "0"));
+        assert!(config.set_key("night_mode.dof_enabled", "1"));
+        assert!(config.set_key("night_mode.weather", "snow"));
+        assert!(config.set_key("night_mode.fullbright", "1"));
         assert!(config.set_key("night_mode.walls_enabled", "0"));
         assert!(config.set_key("night_mode.bloom_enabled", "1"));
         assert!(config.set_key("night_mode.colorize_smoke", "1"));
         assert!(config.set_key("night_mode.lightning_intensity", "0.4"));
         assert!(config.set_key("night_mode.ambient_color", "#112233"));
-        assert_eq!(config.night_mode.light_color[0], 17.0 / 255.0);
         assert!(config.set_key("impact_changer.enabled", "1"));
         assert!(config.impact_changer.enabled);
         assert!(config.set_key("impact_changer.shots", "1"));
