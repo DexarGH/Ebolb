@@ -12,7 +12,7 @@ whole working tree — do not split out or temporarily revert files to protect
 
 ## Verified state (2026-12-16)
 
-- `cargo test --all-targets` -> **193 library tests + 5 `ebolb-diag`
+- `cargo test --all-targets` -> **190 library tests + 5 `ebolb-diag`
   tests pass**.
 - `cargo build --release` -> `libebolb.so` + `ebolb-diag` on Linux.
 - CLI smoke test: `EBOLB_DIAG=1 ebolb-diag --self --module libc.so.6`
@@ -72,7 +72,7 @@ src/features/hud/   bomb timer/defuse alert, plant alert, game info,
 src/features/world/ night mode
 src/features/misc/  grenade prediction, auto bhop/strafe, impact changer
 src/ui/mod.rs       shared UI plumbing
-src/ui/egui/        egui menu/ESP + night screen filter; owns INSERT and menu
+src/ui/egui/        egui menu/ESP; owns INSERT and the menu
 src/ui/panorama/    Panorama HUD bridge + native panels/patterns
 src/ui/input/       SDL helpers and X11 menu grab
 src/world/          shared f64 geometry (Vec3/Aabb/Triangle), BVH, map, VPK
@@ -107,7 +107,7 @@ src/bin/ebolb-diag.rs read-only signature report for a PID
 8. `Shared::tick`: config reload -> `Game::snapshot()` -> all features ->
    `Panorama::update()` (game thread only), then `ui::egui::publish_frame()`.
    Panorama runs JavaScript that writes the HUD panels; egui publishes the
-   menu, player ESP and night screen filter. ESP projection uses the live SDL
+   menu and player ESP. ESP projection uses the live SDL
    window size (`ui::input::sdl::screen_size()`), falling back to
    `esp.screen_width/height`.
 9. `Panorama::update()` rewrites the JS/DOM layer at 30 Hz
@@ -439,40 +439,36 @@ Windows dumper offsets are not used as a fallback.
 
 ## Night mode
 
-`features/world/night_mode.rs` is a pure feature: it publishes `NightModeView`
-in `Frame` only while `night_mode.enabled`. `NightModeView` has exactly
-`walls_color`, `light_color`, `skybox_color` and `skybox_map`. `runtime::Shared`
-owns `NightModeState` and calls `Game::apply_night_mode` every tick, including
-while the feature is off so saved values can be restored. The apply path is
-game-thread-only.
+`features/world/night_mode.rs` publishes `NightModeView` in `Frame` only while
+`night_mode.enabled`. The view carries `enabled`, `walls_hsv`,
+`overlay_transparency`, `exposure`, `skybox_map` and `skybox_tint`.
+`NightModeView::walls_rgb` mixes the picked HSV from neutral white by the
+overlay transparency (`0` keeps the original textures, `1` applies the full
+colour). `runtime::Shared` owns `NightModeState` and calls
+`Game::apply_night_mode` every tick, including while the feature is off so
+saved values can be restored. The apply path is game-thread-only.
 
-`walls_color` owns map surfaces. It is published as the static aggregate world
-tint through `chams_hook::set_world_tint`, which writes the per-instance colour
-of static `C_AggregateSceneObject` data (`m_nCount` at `+0x138`, `m_pData` at
-`+0x140`, stride `0x38`, RGBA at `+0x30`, plus the mirrored
-`+0x150`/`+0x158`/`0x50`/`+0x28` vector). Animatable objects and sky/sun/cloud
-materials are skipped, so the tint cannot bleed onto players or the sun.
-Originals are cached and restored; the cache is dropped without restore on a
-map change. A cached object is re-checked through its first instance so a
-rebuilt object is retinted. The same `walls_color` is written into the
+The `walls_hsv`/`overlay_transparency` pair owns map surfaces. It is published
+as the static aggregate world tint through `chams_hook::set_world_tint`, which
+writes the per-instance colour of static `C_AggregateSceneObject` data
+(`m_nCount` at `+0x138`, `m_pData` at `+0x140`, stride `0x38`, RGBA at `+0x30`,
+plus the mirrored `+0x150`/`+0x158`/`0x50`/`+0x28` vector). Animatable objects
+and sky/sun/cloud materials are skipped, so the tint cannot bleed onto players
+or the sun. Originals are cached and restored; the cache is dropped without
+restore on a map change. A cached object is re-checked through its first
+instance so a rebuilt object is retinted. The same tint is written into the
 per-object light-data vectors by the slot-8 hook, which is what reaches the
 baked lightmaps. Uniform world brightness comes from the active
-`C_PostProcessingVolume` exposure window, not from a scene-light multiply.
+`C_PostProcessingVolume` exposure window and the sun/cloud changes, not from a
+scene-light multiply.
 
-`light_color` is a **screen filter**, not a scene light. `ui::egui::filter`
-paints one translucent rectangle over the whole frame in an `egui::Area` on
-`Order::Background`, before the ESP's background layer. The overlay uses
-premultiplied alpha with
-`alpha = ((1 - luminance) * 0.5).clamp(0.0, 0.65)`, so black is roughly a 50%
-mix, darker colours are stronger and white is a no-op. `runtime` passes
-`[1, 1, 1]` as the world `light_color` to `apply_night_mode`; therefore probes,
-lamps, `C_GlobalLight` colour, `m_vTintColorLightingOnly` and the static
-aggregate are not tinted twice. Sun dimming, cloud removal and exposure still
-run. `apply_post_process` still multiplies its walls input by
-`view.light_color`, but that value is the neutral runtime clone, so it has no
-world effect.
+There is **no screen-space filter**. Night mode changes only the world, so
+chams (own materials, drawn during scene rendering) and the egui ESP keep their
+full colours. Do not reintroduce a full-frame egui overlay to darken the
+frame. `runtime` passes neutral `[1, 1, 1]` as the light colour to probes and
+lamps, so only the chosen world tint reaches the world.
 
-`skybox_color` is written to the `C_EnvSky` lightmap tint and its brightness
+`skybox_tint` is written to the `C_EnvSky` lightmap tint and its brightness
 is set from the picker luminance. It also colours `C_GradientFog` and
 `C_EnvCubemapFog`. `skybox_map` is a map id selected in the menu (discovered
 from `game/csgo/maps/*.vpk`); empty keeps the current map. Only the `.vmat`
@@ -562,14 +558,14 @@ The world-darkening levers are:
    camera leaves all volumes. `night_exposure` clamps EV to `-1..1` and emits
    `0.9 * 2^ev` clamped to `0.05..8.0`; `exposure_window` is
    `(exposure * 0.75, exposure * 1.2)`.
-2. **Static aggregate**: `chams_hook::set_world_tint` writes `walls_color` into
-   every static `C_AggregateSceneObject` instance colour. This reaches both
-   halves of the baked world because the shaders multiply it into the surface.
+2. **Static aggregate**: `chams_hook::set_world_tint` writes the
+   `walls_hsv` + overlay-transparency RGB into every static
+   `C_AggregateSceneObject` instance colour. This reaches both halves of the
+   baked world because the shaders multiply it into the surface.
 3. **Probe volumes**: `apply_night_probes` tints every
    `C_EnvCombinedLightProbeVolume` colour and scales its brightness, with
    per-target originals restored on disable. Runtime passes the neutral light
-   colour here, so this is a plain neutral-preserving path while night mode
-   uses the screen filter.
+   colour here, so this path only preserves the world instead of tinting it.
 4. **Scene light data**: `game/light_hook` resolves
    `CSceneSystem + 0x24E8 -> queue + 0x18` and can scale the live entries, but
    `runtime` calls `configure(..., false, 1.0, [1.0; 3])` so the queue stays
@@ -580,15 +576,14 @@ The world-darkening levers are:
    each frame, then `tint_light_data` walks the scene-object pointer vector at
    `this+0x148 .. this+0x948`. Each object owns a light-data vector (`+0x38`
    count, `+0x40` data, `+0x48` capacity, stride `0x20`); the first three bytes
-   of every entry are overwritten with the `walls_color` tint. This reaches the
-   baked lightmaps. Entries are rebuilt every frame, so disabling only stops
-   writing; no originals are cached.
-6. **Screen filter**: `ui::egui::filter` paints `light_color` over the frame as
-   described above. `runtime` passes neutral `[1, 1, 1]` to the world apply
-   path, so probes, lamps, `C_GlobalLight` and the sky light are not tinted in
-   addition to the filter; sun dimming, cloud removal and exposure still run.
-   The overlay remains visible while night mode is on and the game is in
-   progress (`needed()`), even when the menu is closed and ESP is off.
+   of every entry are overwritten with the world tint. This reaches the baked
+   lightmaps. Entries are rebuilt every frame, so disabling only stops writing;
+   no originals are cached.
+
+There is no screen filter: `ui::egui` only draws the menu, ESP and grenade
+preview. The night overlay was removed so chams and ESP stay at full
+brightness; `needed()` no longer keeps the egui overlay alive for night mode
+alone.
 
 `r_directlighting` / `r_indirectlighting` (FCVAR_CHEAT, present in both
 `libclient.so` and `libengine2.so`) are integer toggles, not usable scales;
@@ -852,14 +847,14 @@ overcompensates and pulls the view down. Polling ticks call
 The HUD is a set of Panorama panels created by `src/ui/panorama/hud.rs`.
 Bomb timer, plant alert and defuse panels are built natively by
 `src/ui/panorama/native.rs`; the other HUD panels use `RunScript` and panel
-attributes. The settings menu, player ESP, grenade preview and night filter
-live in `src/ui/egui/`. No software rasterizer or draw list remains.
+attributes. The settings menu, player ESP and grenade preview live in
+`src/ui/egui/`. No software rasterizer or draw list remains.
 
 `Panorama::update` rewrites the JS/DOM layer at `HUD_UPDATE_INTERVAL = 33 ms`
 (30 Hz), not every rendered frame, to keep relayout off the render-thread
 critical path. The egui overlay owns INSERT and the settings menu. It is hidden
 (`set_visible(false)`) when `needed()` is false: no menu open/animating, ESP
-off, grenade prediction off and not (in game and night mode on). The old
+off and grenade prediction off. The old
 Panorama menu attributes (`vk_menu_open`/`vk_menu_failed`) no longer exist; the
 menu is egui-only.
 
@@ -943,11 +938,12 @@ misc.auto_bhop (false)
 misc.auto_strafe (false)
 grenade_predict.enabled (false)
 night_mode.enabled (false)
-night_mode.walls_color (#8ca6e6)
-night_mode.light_color (#1f2942)
-night_mode.skybox_color (#1a2952)
+night_mode.walls_hsv (hsv; default #8ca6e6)
+night_mode.overlay_transparency (1.0, clamped 0.0..1.0)
+night_mode.exposure (1.0, clamped 0.05..8.0)
 night_mode.skybox_preset (night|deep_night|dusk|dawn|default)
 night_mode.skybox_map (empty = current map)
+night_mode.skybox_tint (#1a2952)
 impact_changer.enabled (false)
 impact_changer.shots (false)
 impact_changer.shots_color (rgb)
@@ -981,16 +977,17 @@ chams.invisible_color (#50ff78)
 Colours accept `#rrggbb` or `rrggbb`. Night-mode colours also accept three
 comma/space-separated floats in `0.0..=1.0`; invalid values keep the previous
 value. `night_mode.skybox_preset` is a colour preset, not a serialized field;
-the serializer writes only `enabled`, `walls_color`, `light_color`,
-`skybox_color` and a non-empty `skybox_map`.
+the serializer writes `enabled`, `walls_hsv`, `overlay_transparency`,
+`exposure`, `skybox_tint` and a non-empty `skybox_map`.
 
 The removed night-mode switches (`walls_enabled`, `walls_brightness`,
 `ambient_enabled`, `ambient_intensity`, `skybox_enabled`, `skybox_3d_enabled`,
-`exposure`, `bloom_enabled`, `bloom_intensity`, `brightness`, `compensation`,
+`bloom_enabled`, `bloom_intensity`, `brightness`, `compensation`,
 `post_processing`, `tonemap_controller`, `depth_of_field_enabled`,
 `lightning_enabled`, `lightning_intensity`, the `colorize_*` keys, `sky`,
 `lights`, `world_light` and `light_intensity`) are accepted and ignored so old
-configs load.
+configs load. `walls_color`/`walls_color_r/g/b` and `skybox_color` are parsed
+as legacy aliases; `light_color*` and `ambient_color*` are accepted and ignored.
 
 Profiles are the `*.cfg` files in `$HOME/ebolb/configs`. The settings menu lists
 them, switches the active file (reload and save follow it), and creates a new
@@ -1060,7 +1057,7 @@ list; the runtime refreshes it every 2 seconds and after a create.
 - `platform::linux`: attaches to self, reads its own ELF magic, and reserves
   executable memory within relative-branch reach.
 
-`cargo test --all-targets` currently reports **193 library tests + 5
+`cargo test --all-targets` currently reports **190 library tests + 5
 `ebolb-diag` tests pass**. Nothing tests real game memory, native material
 creation, the DrawArray/GeneratePrimitives vtable patches or the particle
 call-site patch in a live process.
@@ -1109,8 +1106,9 @@ call-site patch in a live process.
   reads are disallowed by the code.
 - The killfeed config comment says “local player's own” notices, but the
   implementation preserves every current-round `DeathNotice_Killer` notice.
-- `apply_post_process` still multiplies walls by `view.light_color`; runtime
-  passes the neutral clone, so `light_color` remains a screen filter.
+- Night mode has **no screen filter**: it darkens the world through exposure,
+  the aggregate tint and the sky. Chams and the egui ESP draw afterwards, so
+  they keep their colours. Do not add a full-frame egui overlay for night mode.
 
 ## Remaining upstream features (not ported)
 

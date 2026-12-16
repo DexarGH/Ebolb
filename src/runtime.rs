@@ -532,9 +532,9 @@ impl Shared {
                 game.apply_impact_changer(self.frame.impact_changer.as_ref(), &mut self.night_mode);
                 // The baked scene light-data queue is shared by static and
                 // dynamic objects and is read asynchronously by the renderer,
-                // so it is kept neutral. The static baked half is tinted
-                // through the aggregate per-instance colour and the slot-8
-                // light-data hook; `light_color` is only the screen filter.
+                // so it is kept neutral. Night mode only darkens the world
+                // through the aggregate colour, exposure and sky; chams and
+                // the ESP overlay keep their own colours.
                 crate::game::light_hook::configure(
                     game.offsets.scene_system,
                     false,

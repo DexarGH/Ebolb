@@ -7,7 +7,6 @@
 //! runtime keeps owning persistence and the feature tick.
 
 mod esp;
-mod filter;
 mod grenade;
 mod i18n;
 mod menu;
@@ -67,7 +66,6 @@ fn needed(state: &State) -> bool {
         || state.menu_anim > 0.0
         || state.config.esp_enabled
         || state.config.grenade_predict_enabled
-        || (state.in_game && state.config.night_mode.enabled)
 }
 /// CPU time of the last overlay draw, published for the debug HUD.
 static DRAW_NANOS: AtomicU64 = AtomicU64::new(0);
@@ -292,7 +290,6 @@ fn draw(ctx: &egui::Context) {
         let state = guard.get_or_insert_with(State::new);
         hao_egui_overlay::set_scale(state.config.ui_scale);
 
-        filter::draw(ctx, &state.config, state.in_game);
         esp::draw(ctx, &state.frame, &state.config);
         grenade::draw(ctx, &state.frame, &state.config);
 
